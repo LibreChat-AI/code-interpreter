@@ -243,6 +243,20 @@ export async function mapWithConcurrency<T, R>(
   return results;
 }
 
+/** `CODEAPI_MIME_TYPES` ("ext=type" pairs, comma/space separated, e.g.
+ *  `.epub=application/epub+zip,mp4=video/mp4`) adds to or overrides the map below. */
+function parseEnvMimeTypes(raw: string | undefined): Array<[string, string]> {
+  const out: Array<[string, string]> = [];
+  for (const pair of (raw ?? '').split(/[,\s]+/)) {
+    const eq = pair.indexOf('=');
+    if (eq <= 0) continue;
+    const ext = pair.slice(0, eq).toLowerCase();
+    const type = pair.slice(eq + 1);
+    if (type) out.push([ext.startsWith('.') ? ext : `.${ext}`, type]);
+  }
+  return out;
+}
+
 /**
  * Extension → MIME map covering the file types that come out of code
  * execution on this sandbox: images, documents, plain text / config, code,
@@ -365,6 +379,7 @@ const MIME_TYPE_BY_EXTENSION: ReadonlyMap<string, string> = new Map([
   ['.parquet', 'application/vnd.apache.parquet'],
   ['.bson', 'application/bson'],
   ['.wasm', 'application/wasm'],
+  ...parseEnvMimeTypes(process.env.CODEAPI_MIME_TYPES),
 ]);
 
 /**
@@ -531,7 +546,15 @@ export function filterExtraEnvVars(
   return out;
 }
 
-const SUPPORTED_EXTENSIONS = new Set([
+/** `CODEAPI_SUPPORTED_EXTENSIONS` (comma/space separated, leading dot optional,
+ *  case-insensitive) replaces the built-in output allow-list below. */
+function parseEnvExtensions(raw: string | undefined): string[] | undefined {
+  const list = (raw ?? '').split(/[,\s]+/).filter(Boolean)
+    .map(e => e.toLowerCase()).map(e => (e.startsWith('.') ? e : `.${e}`));
+  return list.length > 0 ? list : undefined;
+}
+
+const SUPPORTED_EXTENSIONS = new Set(parseEnvExtensions(process.env.CODEAPI_SUPPORTED_EXTENSIONS) ?? [
   '.c', '.cs', '.cpp', '.go', '.java', '.js', '.kt', '.kts', '.lua',
   '.php', '.pl', '.ps1', '.py', '.r', '.rb', '.rs', '.scala', '.sh',
   '.sql', '.swift', '.ts', '.jsx', '.tsx', '.groovy',
