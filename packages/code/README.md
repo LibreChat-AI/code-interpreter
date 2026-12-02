@@ -951,7 +951,11 @@ worktree. Sibling lanes run concurrently up to the negotiated slot count. A
 lane and its checkout never run at the same time: requests without a
 `worktree`, including `git worktree add` or `remove` run at the root, wait for
 every lane beneath the checkout, and a waiting root request holds back newer
-lanes so it cannot be starved.
+lanes so it cannot be starved. For immediate removal on Linux, run the
+standalone `git worktree remove .worktrees/<name>` from the checkout root.
+Git checks the worktree in the sandbox. If Git removes the checkout but hits a
+read-only metadata mount, the worker finishes removing the verified leftover
+files while holding the lane reservation.
 
 Before admission the worker verifies, without running Git, that the directory
 is a real linked worktree of that checkout: no symlinks on the path, a `.git`

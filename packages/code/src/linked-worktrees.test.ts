@@ -409,3 +409,56 @@ test('a detached lane command runs in its own executor while the lane keeps work
   assert.deepEqual(executors.map((executor) => executor.closed), [true, true]);
   await pool.close();
 });
+
+test('Linux removal finishes when Git leaves ordinary metadata beside the busy mount', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const { parent, root } = await checkout();
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  const lane = await verifyLinkedWorktree(root, 'task-a');
+  const metadata = join(lane.commonGitDir, 'worktrees', 'task-a');
+  const local = await LocalWorkspaceTools.create({
+    repositoryInstructions: false,
+    workspaces: [{ id: 'repo', root, writable: true }],
+  });
+
+  const tools = new LinkedWorktreeWorkspaceTools({
+    delegate: {
+      capabilities: local.capabilities,
+      async execute(request) {
+        assert.equal(request.operation, 'execute_command');
+        assert.equal(request.command, 'LC_ALL=C git worktree remove -- .worktrees/task-a');
+        await rm(lane.root, { recursive: true });
+        await stat(join(metadata, 'gitdir'));
+        await stat(join(metadata, 'logs', 'HEAD'));
+        return {
+          operation: 'execute_command',
+          protocolVersion: 1,
+          workspaceId: 'repo',
+          exitCode: 255,
+          stdout: '',
+          stderr: "error: failed to delete '.git/worktrees/task-a': Device or resource busy\n",
+          truncated: false,
+          timedOut: false,
+        };
+      },
+    },
+    sources: new Map([['repo', {
+      root,
+      command: { workspaceRoot: root },
+      repositoryInstructions: false,
+      writable: true,
+    }]]),
+  });
+
+  const result = await tools.execute({
+    protocolVersion: 1,
+    operation: 'execute_command',
+    workspaceId: 'repo',
+    command: 'git worktree remove .worktrees/task-a',
+  });
+  assert.equal(result.operation, 'execute_command');
+  assert.equal(result.exitCode, 0, result.stderr);
+  await assert.rejects(stat(metadata), { code: 'ENOENT' });
+  await git(root, 'rev-parse', '--verify', 'task-a');
+});
