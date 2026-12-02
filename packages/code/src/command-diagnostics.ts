@@ -58,6 +58,7 @@ const stages = new Set<string>([
     'cleanup',
 ]);
 const osCodes = new Set([
+    'E2BIG',
     'ENOSPC',
     'EDQUOT',
     'EACCES',
