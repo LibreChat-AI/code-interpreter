@@ -219,17 +219,28 @@ export async function verifyLinkedWorktree(
   return { root, identity, checkoutRoot: checkout, commonGitDir, writableGitPaths };
 }
 
-const protectedRemovalFiles = ['commondir', 'config.worktree'] as const;
+const removalEntriesLimit = 256;
+const quote = String.raw`'(?:[^'\r\n]|'"'"')*'`;
+const identityPrefix = new RegExp(
+  `^export GIT_AUTHOR_NAME=${quote} GIT_AUTHOR_EMAIL=${quote} GIT_COMMITTER_NAME=${quote} GIT_COMMITTER_EMAIL=${quote}; `,
+);
 
-async function signature(path: string): Promise<string | undefined> {
-  try {
-    const stat = await rootedLstat(path);
-    if (!stat.isFile()) return undefined;
-    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    return undefined;
+async function entryIdentity(path: string): Promise<string> {
+  const stat = await rootedLstat(path);
+  return `${stat.dev}:${stat.ino}:${stat.mode}`;
+}
+
+/** The selected metadata handle confines this traversal; symlinks are unlinked as entries. */
+async function removeMetadata(path: string, budget: { remaining: number }): Promise<void> {
+  if (--budget.remaining < 0) throw new Error('Worktree metadata exceeds the cleanup limit');
+  if (!(await rootedLstat(path)).isDirectory()) {
+    await unlink(path);
+    return;
   }
+  for (const entry of await readdir(path, budget.remaining)) {
+    await removeMetadata(join(path, entry), budget);
+  }
+  await rmdir(path);
 }
 
 async function missing(path: string): Promise<boolean> {
@@ -252,7 +263,8 @@ function removalName(request: WorkspaceToolRequest): string | undefined {
     request.workspaceInstanceId != null ||
     (request.cwd != null && request.cwd !== '.')
   ) return;
-  const name = /^git worktree remove (?:-- )?\.worktrees\/([^\s]+)$/.exec(request.command.trim())?.[1];
+  const command = request.command.trim().replace(identityPrefix, '');
+  const name = /^git worktree remove (?:-- )?\.worktrees\/([^\s]+)$/.exec(command)?.[1];
   return isValidLinkedWorktreeName(name) ? name : undefined;
 }
 
@@ -523,9 +535,18 @@ export class LinkedWorktreeWorkspaceTools implements WorkspaceToolExecutor, Link
       const metadata = join(lane.commonGitDir, 'worktrees', name);
       const git = await captureWorkspaceRootIdentity(lane.commonGitDir);
       const original = await captureWorkspaceRootIdentity(metadata);
-      const files = await Promise.all(protectedRemovalFiles.map((file) => signature(join(metadata, file))));
+      const files = await withWorkspaceRoot(metadata, original, async () => {
+        const entries = await readdir(metadata, removalEntriesLimit);
+        return new Map(await Promise.all(entries.map(async (name) =>
+          [name, await entryIdentity(join(metadata, name))] as const,
+        )));
+      });
       signal?.throwIfAborted();
-      const result = await this.options.delegate.execute(request, signal);
+      const result = await this.options.delegate.execute({
+        ...request,
+        operation: 'execute_command',
+        command: `LC_ALL=C git worktree remove -- .worktrees/${name}`,
+      }, signal);
       const busy = `error: failed to delete '.git/worktrees/${name}': Device or resource busy`;
       if (
         result.operation !== 'execute_command' ||
@@ -540,21 +561,22 @@ export class LinkedWorktreeWorkspaceTools implements WorkspaceToolExecutor, Link
       try {
         if (!(await missing(lane.root))) return result;
         const finished = await withWorkspaceRoot(lane.commonGitDir, git, async () => {
-          // Git already removed the checkout and unprotected metadata. Finish
-          // only the remaining original, sandbox-mounted files. Any additional
-          // entry or replacement keeps the error and the remaining directory.
+          // Git versions differ in whether they continue deleting entries after
+          // a busy mount. Finish only the verified lane's original metadata.
           if (!(await matchesWorkspaceRoot(metadata, original))) return false;
-          const entries = await readdir(metadata, protectedRemovalFiles.length + 1);
-          if (entries.length === 0 || !entries.includes('commondir')) return false;
-          const paths = [];
-          for (const entry of entries) {
-            const index = protectedRemovalFiles.findIndex((file) => file === entry);
-            const path = join(metadata, entry);
-            if (index < 0 || files[index] == null || await signature(path) !== files[index]) return false;
-            paths.push(path);
-          }
-          if (signal?.aborted) return false;
-          for (const path of paths) await unlink(path);
+          const clean = await withWorkspaceRoot(metadata, original, async () => {
+            const entries = await readdir(metadata, removalEntriesLimit);
+            if (!entries.includes('commondir')) return false;
+            const paths = entries.map((entry) => join(metadata, entry));
+            for (const [index, entry] of entries.entries()) {
+              if (await entryIdentity(paths[index]) !== files.get(entry)) return false;
+            }
+            if (signal?.aborted) return false;
+            const budget = { remaining: removalEntriesLimit };
+            for (const path of paths) await removeMetadata(path, budget);
+            return true;
+          });
+          if (!clean) return false;
           await rmdir(metadata);
           return true;
         });

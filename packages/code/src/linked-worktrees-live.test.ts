@@ -143,7 +143,7 @@ test('Linux removal checks Git cleanliness and cleans only the selected worktree
     protocolVersion: 1,
     workspaceId: 'repo',
     operation: 'execute_command',
-    command: 'git worktree remove .worktrees/disposable',
+    command: `export GIT_AUTHOR_NAME='Lia O'"'"'Neil' GIT_AUTHOR_EMAIL='lia@example.com' GIT_COMMITTER_NAME='Lia O'"'"'Neil' GIT_COMMITTER_EMAIL='lia@example.com'; git worktree remove .worktrees/disposable`,
   });
   const dirty = join(root, '.worktrees', 'disposable', 'untracked');
   await writeFile(dirty, 'keep');
