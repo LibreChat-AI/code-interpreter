@@ -216,6 +216,25 @@ export interface NativeSrtWorkspaceCommandSandboxOptions {
   };
 }
 
+function linuxLaunchArgs(argv: string[]): string[] {
+  const [shell, flag, script] = argv;
+  if (argv.length !== 3 || basename(shell) !== 'bash' || flag !== '-c' ||
+      Buffer.byteLength(script) <= 64 * 1024) {
+    return argv;
+  }
+  // Linux also limits each exec argument (128 KiB on a 4 KiB page host).
+  // SRT embeds every mount in one Bash program. Split on Unicode code points
+  // so each piece stays under 64 KiB and reconstruct it without using stdin.
+  const chunks = script.match(/[\s\S]{1,16384}/gu)!;
+  return [
+    shell,
+    '-c',
+    'printf -v __lc_launch "%s" "$@"; set --; eval "unset __lc_launch; $__lc_launch"',
+    shell,
+    ...chunks,
+  ];
+}
+
 function isWithin(root: string, candidate: string): boolean {
   const path = relative(root, candidate);
   return (
@@ -1295,9 +1314,10 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
       (resolvePromise, reject) => {
         let child: ChildProcessWithoutNullStreams;
         try {
+                    const argv = this.platform === 'linux' ? linuxLaunchArgs(wrapped.argv) : wrapped.argv;
                     child = spawnWithinWorkspace(this.spawnCommand,
-                        wrapped.argv[0],
-                        wrapped.argv.slice(1),
+                        argv[0],
+                        argv.slice(1),
                         {
             cwd,
             env: {
