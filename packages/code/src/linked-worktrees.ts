@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 
+import { lstat as rootedLstat, readdir, rmdir, unlink, withWorkspaceRoot } from './root-access.js';
 import { isValidLinkedWorktreeName } from './protocol.js';
 import {
   captureWorkspaceRootIdentity,
@@ -216,6 +217,43 @@ export async function verifyLinkedWorktree(
     metadata,
   ];
   return { root, identity, checkoutRoot: checkout, commonGitDir, writableGitPaths };
+}
+
+const protectedRemovalFiles = ['commondir', 'config.worktree'] as const;
+
+async function signature(path: string): Promise<string | undefined> {
+  try {
+    const stat = await rootedLstat(path);
+    if (!stat.isFile()) return undefined;
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return undefined;
+  }
+}
+
+async function missing(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return true;
+  }
+}
+
+function removalName(request: WorkspaceToolRequest): string | undefined {
+  // Keep command admission, approvals, and Git's dirty/locked checks on the
+  // normal path. Only this standalone, root-scoped form can finish on the host.
+  if (
+    request.operation !== 'execute_command' ||
+    request.environmentAction ||
+    request.detached ||
+    request.workspaceInstanceId != null ||
+    (request.cwd != null && request.cwd !== '.')
+  ) return;
+  const name = /^git worktree remove (?:-- )?\.worktrees\/([^\s]+)$/.exec(request.command.trim())?.[1];
+  return isValidLinkedWorktreeName(name) ? name : undefined;
 }
 
 function publicResult(result: WorkspaceToolResult, workspaceId: string): WorkspaceToolResult {
@@ -474,8 +512,71 @@ export class LinkedWorktreeWorkspaceTools implements WorkspaceToolExecutor, Link
     }, true);
   }
 
+  private async remove(
+    request: WorkspaceToolRequest,
+    source: LinkedWorktreeSource,
+    name: string,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceToolResult> {
+    const reservation = await this.whileIdle(request.workspaceId, name, async () => {
+      const lane = await verifyLinkedWorktree(source.root, name, source.identity);
+      const metadata = join(lane.commonGitDir, 'worktrees', name);
+      const git = await captureWorkspaceRootIdentity(lane.commonGitDir);
+      const original = await captureWorkspaceRootIdentity(metadata);
+      const files = await Promise.all(protectedRemovalFiles.map((file) => signature(join(metadata, file))));
+      signal?.throwIfAborted();
+      const result = await this.options.delegate.execute(request, signal);
+      const busy = `error: failed to delete '.git/worktrees/${name}': Device or resource busy`;
+      if (
+        result.operation !== 'execute_command' ||
+        result.exitCode == null ||
+        result.exitCode === 0 ||
+        result.timedOut ||
+        result.signal ||
+        signal?.aborted ||
+        !result.stderr.split('\n').includes(busy)
+      ) return result;
+
+      try {
+        if (!(await missing(lane.root))) return result;
+        const finished = await withWorkspaceRoot(lane.commonGitDir, git, async () => {
+          // Git already removed the checkout and unprotected metadata. Finish
+          // only the remaining original, sandbox-mounted files. Any additional
+          // entry or replacement keeps the error and the remaining directory.
+          if (!(await matchesWorkspaceRoot(metadata, original))) return false;
+          const entries = await readdir(metadata, protectedRemovalFiles.length + 1);
+          if (entries.length === 0 || !entries.includes('commondir')) return false;
+          const paths = [];
+          for (const entry of entries) {
+            const index = protectedRemovalFiles.findIndex((file) => file === entry);
+            const path = join(metadata, entry);
+            if (index < 0 || files[index] == null || await signature(path) !== files[index]) return false;
+            paths.push(path);
+          }
+          if (signal?.aborted) return false;
+          for (const path of paths) await unlink(path);
+          await rmdir(metadata);
+          return true;
+        });
+        if (finished) {
+          return { ...result, exitCode: 0, stderr: result.stderr.split('\n').filter((line) => line !== busy).join('\n') };
+        }
+      } catch {
+        // A failed cleanup must never turn a partially removed lane into success.
+      }
+      return result;
+    });
+    if (!reservation.ran) throw rejected('Worktree or checkout is busy; retry removal when it is idle');
+    return reservation.value;
+  }
+
   async execute(request: WorkspaceToolRequest, signal?: AbortSignal): Promise<WorkspaceToolResult> {
     if (request.worktree == null) {
+      const source = this.options.sources.get(request.workspaceId);
+      const name = process.platform === 'linux' ? removalName(request) : undefined;
+      if (source?.writable && source.command && name) {
+        return await this.remove(request, source, name, signal);
+      }
       return await this.inCheckout(
         request.workspaceId,
         () => this.options.delegate.execute(request, signal),

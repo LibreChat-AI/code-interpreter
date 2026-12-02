@@ -6,9 +6,11 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import test from 'node:test';
 
-import { verifyLinkedWorktree } from './linked-worktrees.js';
+import { LinkedWorktreeWorkspaceTools, verifyLinkedWorktree } from './linked-worktrees.js';
 import { NativeSrtWorkspaceCommandSandbox } from './native-sandbox.js';
 import { resolveNativeSrtCommandPolicy } from './native-policy.js';
+import { captureWorkspaceRootIdentity } from './root-identity.js';
+import { LocalWorkspaceTools, SandboxWorkspaceTools } from './workspace.js';
 
 const execFileAsync = promisify(execFile);
 const IDENTITY = ['-c', 'user.name=lane', '-c', 'user.email=lane@example.com', '-c', 'commit.gpgsign=false'];
@@ -106,3 +108,56 @@ for (const [location, parent] of [
     await assert.rejects(stat(join(commonGitDir, 'MERGE_HEAD')), { code: 'ENOENT' });
   });
 }
+
+test('Linux removal checks Git cleanliness and cleans only the selected worktree metadata', {
+  skip: process.platform !== 'linux' || process.env.LIBRECHAT_CODE_LIVE_SRT_TESTS !== '1',
+  timeout: 60_000,
+}, async (t) => {
+  const root = await realpath(await mkdtemp(join(homedir(), 'lane-remove-live-')));
+  const identity = await captureWorkspaceRootIdentity(root);
+  const command = {
+    workspaceRoot: root,
+    workspaceIdentity: identity,
+    commandPolicy: resolveNativeSrtCommandPolicy('trusted-vm'),
+  };
+  const sandbox = new NativeSrtWorkspaceCommandSandbox(command);
+  t.after(async () => {
+    await sandbox.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await git(root, 'init', '-q', '-b', 'main');
+  await writeFile(join(root, 'test.txt'), 'original');
+  await git(root, 'add', 'test.txt');
+  await git(root, 'commit', '-qm', 'initial');
+  await git(root, 'worktree', 'add', '-qb', 'disposable', '.worktrees/disposable');
+  await git(root, 'worktree', 'add', '-qb', 'sibling', '.worktrees/sibling');
+  const files = await LocalWorkspaceTools.create({
+    repositoryInstructions: false,
+    workspaces: [{ id: 'repo', root, writable: true }],
+  });
+  const tools = new LinkedWorktreeWorkspaceTools({
+    delegate: new SandboxWorkspaceTools({ workspaceTools: files, commandWorkspaces: ['repo'], commandSandbox: sandbox }),
+    sources: new Map([['repo', { root, identity, command, writable: true, repositoryInstructions: false }]]),
+  });
+  const remove = () => tools.execute({
+    protocolVersion: 1,
+    workspaceId: 'repo',
+    operation: 'execute_command',
+    command: 'git worktree remove .worktrees/disposable',
+  });
+  const dirty = join(root, '.worktrees', 'disposable', 'untracked');
+  await writeFile(dirty, 'keep');
+  const rejected = await remove();
+  assert.equal(rejected.operation, 'execute_command');
+  assert.notEqual(rejected.exitCode, 0);
+  assert.equal(await readFile(dirty, 'utf8'), 'keep');
+
+  await rm(dirty);
+  const removed = await remove();
+  assert.equal(removed.operation, 'execute_command');
+  assert.equal(removed.exitCode, 0, removed.stderr);
+  await assert.rejects(stat(join(root, '.worktrees', 'disposable')), { code: 'ENOENT' });
+  await assert.rejects(stat(join(root, '.git', 'worktrees', 'disposable')), { code: 'ENOENT' });
+  await verifyLinkedWorktree(root, 'sibling', identity);
+  await git(root, 'rev-parse', '--verify', 'disposable');
+});
