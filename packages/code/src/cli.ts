@@ -42,6 +42,7 @@ import {
 import { BridgeWorker } from './worker.js';
 import { LocalWorkspaceTools, SandboxWorkspaceTools } from './workspace.js';
 import { createWorkspaceFileImporter } from './workspace-import.js';
+import { repositoryInstructionsEnabled } from './instructions.js';
 import {
   DockerRuntimeSupervisor,
   EndpointRuntimeSupervisor,
@@ -924,6 +925,10 @@ async function run(
     : undefined;
   // A chat upload reaches the workspace only through the same relay upstream
   // programmatic inputs use; without one the worker never advertises import_file.
+  const repositoryInstructions = repositoryInstructionsEnabled({
+    optOut: args.includes('--no-repository-instructions'),
+    enabled: process.env.LIBRECHAT_CODE_REPOSITORY_INSTRUCTIONS,
+  });
   const workspaceImporter = createWorkspaceFileImporter({
     optOut: args.includes('--no-workspace-imports'),
     enabled: process.env.LIBRECHAT_CODE_ALLOW_WORKSPACE_IMPORTS,
@@ -939,7 +944,7 @@ async function run(
   const localWorkspaceTools = workerDirectory
     ? await LocalWorkspaceTools.create({
         workspaces: roots,
-        repositoryInstructions: args.includes('--repository-instructions'),
+        repositoryInstructions,
         importer: workspaceImporter,
       })
     : undefined;
@@ -1326,7 +1331,7 @@ async function run(
               workspaceIdentity: root.identity,
               workspaceRoot: root.root,
             },
-            repositoryInstructions: args.includes('--repository-instructions'),
+            repositoryInstructions,
             writable: root.writable ?? false,
             importer: workspaceImporter,
           },
@@ -1362,7 +1367,7 @@ async function run(
             root: root.root,
             identity: root.identity,
             command: nativeOptionsForWorkspace(root.id),
-            repositoryInstructions: args.includes('--repository-instructions'),
+            repositoryInstructions,
             writable: root.writable ?? false,
             importer: workspaceImporter,
           },
