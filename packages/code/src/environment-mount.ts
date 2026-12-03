@@ -34,9 +34,14 @@ export function createEnvironmentMountIsolation(
                 !/^\d+:\d+$/.test(fields[2] ?? '')
             )
                 throw new Error('Invalid environment mount table');
+            const root = fields[3] ?? '';
+            // nsfs file mounts report a namespace handle rather than a path.
+            // Preserve its identity so repeated mounts of the handle still alias.
+            const namespace =
+                fields[separator + 1] === 'nsfs' && /^[a-z][a-z0-9_]*:\[\d+\]$/.test(root);
             return {
                 device: fields[2],
-                root: decode(fields[3] ?? ''),
+                root: namespace ? `/${root}` : decode(root),
                 point: decode(fields[4] ?? ''),
             };
         });
