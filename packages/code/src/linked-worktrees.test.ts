@@ -410,55 +410,74 @@ test('a detached lane command runs in its own executor while the lane keeps work
   await pool.close();
 });
 
-test('Linux removal finishes when Git leaves ordinary metadata beside the busy mount', {
+test('Linux removal recovers only the verified metadata of a removed worktree', {
   skip: process.platform !== 'linux',
 }, async (t) => {
-  const { parent, root } = await checkout();
-  t.after(() => rm(parent, { recursive: true, force: true }));
-  const lane = await verifyLinkedWorktree(root, 'task-a');
-  const metadata = join(lane.commonGitDir, 'worktrees', 'task-a');
-  const local = await LocalWorkspaceTools.create({
-    repositoryInstructions: false,
-    workspaces: [{ id: 'repo', root, writable: true }],
-  });
+  const cases = [
+    { name: 'relative Git path', error: "error: failed to delete '.git/worktrees/task-a': Device or resource busy" },
+    { name: 'absolute Git path', error: "error: failed to delete '$metadata': Device or resource busy" },
+    { name: 'localized Git error', error: "error: no se pudo eliminar '$metadata': Dispositivo o recurso ocupado" },
+    { name: 'checkout still exists', error: "error: failed to delete '.git/worktrees/task-a': Device or resource busy", keepCheckout: true },
+    { name: 'metadata changed', error: "error: failed to delete '.git/worktrees/task-a': Device or resource busy", changeMetadata: true },
+  ];
+  for (const scenario of cases) {
+    await t.test(scenario.name, async (t) => {
+      const { parent, root } = await checkout();
+      t.after(() => rm(parent, { recursive: true, force: true }));
+      const lane = await verifyLinkedWorktree(root, 'task-a');
+      const metadata = join(lane.commonGitDir, 'worktrees', 'task-a');
+      const stderr = `${scenario.error.replace('$metadata', () => metadata)}\n`;
+      const local = await LocalWorkspaceTools.create({
+        repositoryInstructions: false,
+        workspaces: [{ id: 'repo', root, writable: true }],
+      });
 
-  const tools = new LinkedWorktreeWorkspaceTools({
-    delegate: {
-      capabilities: local.capabilities,
-      async execute(request) {
-        assert.equal(request.operation, 'execute_command');
-        assert.equal(request.command, 'LC_ALL=C git worktree remove -- .worktrees/task-a');
-        await rm(lane.root, { recursive: true });
+      const tools = new LinkedWorktreeWorkspaceTools({
+        delegate: {
+          capabilities: local.capabilities,
+          async execute(request) {
+            assert.equal(request.operation, 'execute_command');
+            assert.equal(request.command, 'LC_ALL=C git worktree remove -- .worktrees/task-a');
+            if (!scenario.keepCheckout) await rm(lane.root, { recursive: true });
+            if (scenario.changeMetadata) await writeFile(join(metadata, 'unexpected'), 'new entry');
+            return {
+              operation: 'execute_command',
+              protocolVersion: 1,
+              workspaceId: 'repo',
+              exitCode: 255,
+              stdout: '',
+              stderr,
+              truncated: false,
+              timedOut: false,
+            };
+          },
+        },
+        sources: new Map([['repo', {
+          root,
+          command: { workspaceRoot: root },
+          repositoryInstructions: false,
+          writable: true,
+        }]]),
+      });
+
+      const result = await tools.execute({
+        protocolVersion: 1,
+        operation: 'execute_command',
+        workspaceId: 'repo',
+        command: 'git worktree remove .worktrees/task-a',
+      });
+      assert.equal(result.operation, 'execute_command');
+      if (scenario.keepCheckout || scenario.changeMetadata) {
+        assert.equal(result.exitCode, 255);
+        assert.equal(result.stderr, stderr);
         await stat(join(metadata, 'gitdir'));
-        await stat(join(metadata, 'logs', 'HEAD'));
-        return {
-          operation: 'execute_command',
-          protocolVersion: 1,
-          workspaceId: 'repo',
-          exitCode: 255,
-          stdout: '',
-          stderr: "error: failed to delete '.git/worktrees/task-a': Device or resource busy\n",
-          truncated: false,
-          timedOut: false,
-        };
-      },
-    },
-    sources: new Map([['repo', {
-      root,
-      command: { workspaceRoot: root },
-      repositoryInstructions: false,
-      writable: true,
-    }]]),
-  });
-
-  const result = await tools.execute({
-    protocolVersion: 1,
-    operation: 'execute_command',
-    workspaceId: 'repo',
-    command: 'git worktree remove .worktrees/task-a',
-  });
-  assert.equal(result.operation, 'execute_command');
-  assert.equal(result.exitCode, 0, result.stderr);
-  await assert.rejects(stat(metadata), { code: 'ENOENT' });
-  await git(root, 'rev-parse', '--verify', 'task-a');
+        if (scenario.keepCheckout) await stat(lane.root);
+        if (scenario.changeMetadata) await stat(join(metadata, 'unexpected'));
+      } else {
+        assert.equal(result.exitCode, 0, result.stderr);
+        await assert.rejects(stat(metadata), { code: 'ENOENT' });
+      }
+      await git(root, 'rev-parse', '--verify', 'task-a');
+    });
+  }
 });
