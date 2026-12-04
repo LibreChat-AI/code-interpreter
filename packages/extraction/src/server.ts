@@ -11,7 +11,6 @@ export const capabilities = Object.freeze({
     version: 1,
     operation: 'document.extract-text',
     formats: ['pdf', 'docx'],
-    pdfPageCount,
     structure: {
         pdf: 'ordered pages, one-based index',
         docx: 'document body, paragraphs and tables',
@@ -157,13 +156,23 @@ export function extractionServer(
         res: ServerResponse
     ): Promise<void> {
         if (!authorized(req)) return unauthorized(res);
-        if (req.method === 'GET' && req.url === '/v1/capabilities') {
-            reply(
-                res,
-                backend.healthy ? 200 : 503,
-                Buffer.from(JSON.stringify(capabilities))
-            );
-            return;
+        if (req.method === 'GET') {
+            if (req.url === '/v1/capabilities') {
+                reply(
+                    res,
+                    backend.healthy ? 200 : 503,
+                    Buffer.from(JSON.stringify(capabilities))
+                );
+                return;
+            }
+            if (req.url === '/v1/pdf-page-count/capabilities') {
+                reply(
+                    res,
+                    backend.healthy ? 200 : 503,
+                    Buffer.from(JSON.stringify({ version: 1, ...pdfPageCount }))
+                );
+                return;
+            }
         }
         const countPages = req.url === '/v1/pdf-page-count';
         if (

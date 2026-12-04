@@ -58,7 +58,7 @@ async function send(port: number, overrides = {}, path = '/v1/extract-text') {
                 host: '127.0.0.1',
                 port,
                 path,
-                method: path === '/v1/capabilities' ? 'GET' : 'POST',
+                method: path.endsWith('/capabilities') ? 'GET' : 'POST',
                 headers: Object.fromEntries(
                     Object.entries({ ...headers, ...overrides }).filter(
                         ([, value]) => value !== undefined
@@ -356,6 +356,22 @@ test('uses the guarded backend counting mode only for authenticated PDF requests
     const f = await fixture();
     try {
         const path = '/v1/pdf-page-count';
+        const legacyCaps = await send(f.port, {}, '/v1/capabilities');
+        const countCaps = await send(f.port, {}, `${path}/capabilities`);
+        assert.equal(legacyCaps.status, 200);
+        assert.deepEqual(Object.keys(JSON.parse(legacyCaps.body)).sort(), [
+            'formats',
+            'limitations',
+            'limits',
+            'operation',
+            'structure',
+            'version',
+        ]);
+        assert.equal(countCaps.status, 200);
+        assert.equal(
+            JSON.parse(countCaps.body).operation,
+            'document.pdf-page-count'
+        );
         assert.equal(
             (await send(f.port, { Authorization: undefined }, path)).status,
             401
