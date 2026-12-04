@@ -7,6 +7,8 @@ import {
   isBridgeWorkspaceProgrammaticRequest,
   isSupportedBridgeArtifactName,
   isValidBridgeWorkerCapabilities,
+  isValidBridgeWorkspaceToolCapabilities,
+  isWorkspaceMutationOperation,
   isValidBridgeWorkerId,
   isWorkspaceToolErrorCode,
   isWorkspaceToolRequest,
@@ -53,6 +55,7 @@ test('settled command failures keep only allowlisted, bounded fields', () => {
     ['osCode', 'eagain'],
     ['osCode', 11],
     ['nodeCode', 'ERR_'],
+    ['nodeCode', 'ERR_PRIVATE_VALUE'],
     ['nodeCode', `ERR_${'A'.repeat(61)}`],
     ['nodeCode', 'ERR_/private/path'],
     ['nodeCode', 'ERR_A\nsecret'],
@@ -62,8 +65,6 @@ test('settled command failures keep only allowlisted, bounded fields', () => {
     const { [field]: _dropped, ...rest } = complete;
     assert.deepEqual(readBridgeCommandFailure({ ...complete, [field]: invalid }), rest, `${field}: ${String(invalid)}`);
   }
-  assert.deepEqual(readBridgeCommandFailure({ ...complete, nodeCode: `ERR_${'A'.repeat(60)}` }),
-    { ...complete, nodeCode: `ERR_${'A'.repeat(60)}` });
   for (const invalid of [
     undefined,
     null,
@@ -92,6 +93,9 @@ test('settled command failures keep only allowlisted, bounded fields', () => {
       throw new Error('private proxy');
     },
   })), undefined);
+  const revoked = Proxy.revocable({}, {});
+  revoked.revoke();
+  assert.equal(readBridgeCommandFailure(revoked.proxy), undefined);
 });
 
 test('accepts gateway directory markers as artifacts', () => {
@@ -1176,4 +1180,47 @@ test('a detached command key never equals or nests with a checkout or lane key',
   for (const other of others.slice(0, -1)) {
     assert.equal(isWorkspaceDetachedCommandKey(other), false, JSON.stringify(other));
   }
+});
+
+test('worktree lifecycle requests and results are bound to one named lane', () => {
+  const target = { protocolVersion: 1, workspaceId: 'repo', worktree: 'review' } as const;
+  const create = { ...target, operation: 'create_worktree', commit: 'a'.repeat(40) } as const;
+  const remove = { ...target, operation: 'remove_worktree' } as const;
+
+  for (const request of [create, remove]) {
+    assert.equal(isWorkspaceToolRequest(request), true);
+    assert.equal(isWorkspaceMutationOperation(request.operation), true);
+    assert.equal(isWorkspaceToolResult(request, request), true);
+    for (const worktree of [undefined, '', '../review', 'review/child']) {
+      assert.equal(isWorkspaceToolRequest({ ...request, worktree }), false);
+    }
+    for (const extra of [{ workspaceInstanceId: 'a'.repeat(64) }, { command: 'git status' },
+      { cwd: '.' }, { detached: true }, { force: true }, { path: '.worktrees/review' }]) {
+      assert.equal(isWorkspaceToolRequest({ ...request, ...extra }), false);
+      assert.equal(isWorkspaceToolResult(request, { ...request, ...extra }), false);
+    }
+    assert.equal(isWorkspaceToolResult(request, { ...request, worktree: 'another' }), false);
+  }
+
+  assert.equal(isWorkspaceToolRequest({ ...create, commit: 'b'.repeat(64) }), true);
+  for (const commit of [undefined, 'HEAD', 'abc123', 'a'.repeat(41)]) {
+    assert.equal(isWorkspaceToolRequest({ ...create, commit }), false);
+  }
+  assert.equal(isWorkspaceToolResult(create, { ...create, commit: 'b'.repeat(40) }), false);
+  assert.equal(isWorkspaceToolRequest({ ...remove, commit: create.commit }), false);
+});
+
+test('worktree lifecycle can only be explicitly advertised on linked workspaces', () => {
+  const capabilities = {
+    protocolVersion: 1,
+    operations: ['read_file', 'create_worktree', 'remove_worktree'],
+    workspaces: [
+      { id: 'linked', workspaceScopes: ['git_linked_worktree'], operations: ['read_file', 'create_worktree'] },
+      { id: 'ordinary', operations: ['read_file'] },
+    ],
+  };
+  assert.equal(isValidBridgeWorkspaceToolCapabilities(capabilities), true);
+  assert.equal(isValidBridgeWorkspaceToolCapabilities({
+    ...capabilities, workspaces: [{ id: 'ordinary', operations: ['remove_worktree'] }],
+  }), false);
 });

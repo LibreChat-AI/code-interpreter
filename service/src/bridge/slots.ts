@@ -1,5 +1,6 @@
 import type Redis from 'ioredis';
-import { durableAdmissionFence } from './admission';
+import { durableAdmissionFence, durableQueuedClaimFence } from './admission';
+import type { DurableWorkspaceGuard } from './admission';
 
 /** Hard bound keeps every atomic scheduling scan constant-sized. */
 export const MAX_WORKSPACE_LEASE_SLOTS = 8;
@@ -172,9 +173,13 @@ export class BridgeWorkspaceSlots {
     workerId: string,
     incarnationId: string,
     assignmentId: string,
+    guard?: DurableWorkspaceGuard,
   ): Promise<void> {
+    const keys = this.keys(workerId).slice(0, 3);
+    if (guard != null) keys.push(guard.key, guard.claimKey);
     await this.redis.eval(
       [
+        ...(guard == null ? [] : durableQueuedClaimFence('KEYS[4]', 'KEYS[5]', 'ARGV[3]', 0)),
         'local latest = 0',
         `for slot = 0, ${MAX_WORKSPACE_LEASE_SLOTS - 1} do`,
         "  local entry = redis.call('HMGET', KEYS[1], 'a:' .. slot, 'i:' .. slot, 'e:' .. slot)",
@@ -186,16 +191,17 @@ export class BridgeWorkspaceSlots {
         "if redis.call('HLEN', KEYS[1]) == 0 and redis.call('GET', KEYS[2]) == 'workspace-slots:' .. ARGV[1] then",
         "  redis.call('DEL', KEYS[1], KEYS[2], KEYS[3])",
         "elseif latest > 0 and redis.call('GET', KEYS[2]) == 'workspace-slots:' .. ARGV[1] then",
-        '  for _, key in ipairs(KEYS) do',
-        "    redis.call('PEXPIREAT', key, latest)",
+        '  for i = 1, 3 do',
+        "    redis.call('PEXPIREAT', KEYS[i], latest)",
         '  end',
         'end',
         'return 1',
       ].join('\n'),
-      3,
-      ...this.keys(workerId).slice(0, 3),
+      keys.length,
+      ...keys,
       incarnationId,
       assignmentId,
+      guard?.token ?? '',
     );
   }
 }

@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import {
   BRIDGE_CANCELLED_WORKSPACE_SETTLEMENT_GRACE_MS,
   BRIDGE_PROTOCOL_VERSION,
+  BRIDGE_WORKSPACE_COMMAND_DEFAULT_TIMEOUT_MS,
   BridgeProtocolError,
   bridgeWorkerPath,
   isBridgeWorkspaceProgrammaticRequest,
@@ -117,6 +118,7 @@ export interface WorkspaceMutationQuarantine {
    * owns is in flight, not left behind, and does not make the workspace unavailable.
    */
   assertAvailable(isLive?: (assignmentId: string) => boolean): Promise<void>;
+  hasMarker?(assignmentId: string): Promise<boolean>;
   arm(reason: string, assignmentId?: string): Promise<void>;
   clear(assignmentId?: string): Promise<void>;
   quarantine(
@@ -1832,6 +1834,7 @@ export class BridgeWorker {
       | undefined;
     let sandboxRejectedExecution = false;
     let sandboxStarted = false;
+    let commandNotStarted = false;
     let workspaceMutationArmed = false;
     let workspaceMutationApplied = false;
     let runtimeLease: RuntimeLease | undefined;
@@ -2000,10 +2003,28 @@ export class BridgeWorker {
             );
           }
         }
+        // The native executor's timeout starts after worker-side setup. Never
+        // give it the time already spent delivering or preparing the assignment.
+        const commandBudgetMs = localDeadlineAtMs - Date.now() -
+          (assignment.commandSettlementReserveMs ?? 0);
+        if (workspaceRequest.operation === 'execute_command' && assignment.commandSettlementReserveMs != null && commandBudgetMs < 1) {
+          commandNotStarted = true;
+          throw new WorkspaceToolError('Insufficient time to start workspace command safely', 'COMMAND_TIMEOUT');
+        }
+        const executionRequest = workspaceRequest.operation === 'execute_command' && assignment.commandSettlementReserveMs != null
+          ? { ...workspaceRequest, timeoutMs: Math.min(
+              workspaceRequest.timeoutMs ?? BRIDGE_WORKSPACE_COMMAND_DEFAULT_TIMEOUT_MS,
+              commandBudgetMs,
+            ) }
+          : workspaceRequest;
         payload = await this.options.workspaceTools.execute(
-          workspaceRequest,
+          executionRequest,
           executionController.signal,
-          { deadlineAtMs: localDeadlineAtMs },
+          { deadlineAtMs: localDeadlineAtMs,
+            ...(assignment.commandSettlementReserveMs == null ? {} : {
+              commandDeadlineAtMs: localDeadlineAtMs - assignment.commandSettlementReserveMs,
+            }),
+          },
         );
         if (
           workspaceRequest.operation === 'list_files' &&
@@ -2263,6 +2284,7 @@ export class BridgeWorker {
       if (
         workspaceMutationApplied ||
         (workspaceMutationArmed &&
+          !commandNotStarted &&
           !knownAtomicWorkspaceToolFailure &&
           !knownAtomicProgrammaticFailure)
       ) {
@@ -2456,8 +2478,20 @@ export class BridgeWorker {
     signal?: AbortSignal,
   ): Promise<void> {
     try {
+      const durable = !this.assignmentDetached(assignment) && await (async () => {
+        try { return await (await this.workspaceGuard(assignment))?.hasMarker?.(assignment.assignmentId) === true; }
+        catch { return false; }
+      })();
       await this.reportWorkspaceOwnership(assignment, 'quarantine', signal);
       this.undeliveredQuarantineReceipts.delete(assignment.assignmentId);
+      // Redis now owns scheduling exclusion for this exact fenced workspace.
+      // Keep the on-disk integrity guard, but do not retain a second, unresettable
+      // in-memory fence after an authenticated operator clears the remote one.
+      // Detached receipts only fence the detached command, not its worktree.
+      if (durable) {
+        const workspace = this.assignmentWorkspaceId(assignment);
+        if (workspace != null) this.quarantinedWorkspaces.delete(workspace);
+      }
     } catch (error) {
       const refused =
         error instanceof BridgeProtocolError &&

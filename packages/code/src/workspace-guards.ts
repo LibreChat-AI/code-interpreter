@@ -69,6 +69,11 @@ export function workspaceMutationGuard(
           'WORKSPACE_QUARANTINED',
         );
     },
+    async hasMarker(assignmentId) {
+      const expectedOwner = owner(assignmentId);
+      return exclusive(path, async () => (await loadWorkspaceMutationQuarantines(path))
+        .some(record => record.ownerId === expectedOwner));
+    },
     async arm(reason, assignmentId) {
       const pending = record(reason, assignmentId);
       await exclusive(path, () => saveWorkspaceMutationQuarantine(path, pending));

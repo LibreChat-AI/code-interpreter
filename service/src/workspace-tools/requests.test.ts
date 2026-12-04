@@ -2,11 +2,11 @@ import { afterEach, expect, spyOn, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import RedisMock from 'ioredis-mock';
 import Redis from 'ioredis';
-import { RedisBridgeStore } from '../bridge/store';
+import { BRIDGE_DRAIN_KEY, RedisBridgeStore } from '../bridge/store';
 import { BridgeAdmissionQueue } from '../bridge/admission';
 import type { CodeBridgeAssignment } from '../bridge/store';
 import { workspaceDetachedCommandKey } from '../../../packages/code/src/protocol';
-import type { BridgeRejectedSettlement, WorkspaceToolRequest } from '../../../packages/code/src/protocol';
+import type { BridgeRejectedSettlement, BridgeWorkspaceToolOperation, WorkspaceToolRequest } from '../../../packages/code/src/protocol';
 import { RedisWorkspaceRequests } from './requests';
 import type { StoredWorkspaceRequest } from './requests';
 import { admissionTransitionAttributes } from './outcome';
@@ -17,7 +17,7 @@ const testRedisUrl = process.env.BRIDGE_TEST_REDIS_URL;
 const redis = testRedisUrl !== undefined && testRedisUrl.length > 0
   ? new Redis(testRedisUrl)
   : new RedisMock() as unknown as Redis;
-const bridge = new RedisBridgeStore(redis, 600, 1000, 2);
+const bridge = new RedisBridgeStore(redis, 600, 1000, 3);
 const owner = { tenantId: 'tenant', userId: 'user' };
 const workerId = 'durable-worker';
 const incarnationId = 'incarnation-00000001';
@@ -28,14 +28,25 @@ const queueKey = `codeapi:bridge:v1:worker:${workerId}:admission`;
 // Only a disposable test Redis may be supplied.
 afterEach(async () => { await redis.flushall(); });
 
-async function setup(slots = 1, lanes = false, detached = false): Promise<RedisWorkspaceRequests> {
+async function setup(
+  slots = 1,
+  lanes = false,
+  detached = false,
+  lifecycle?: 'explicit' | 'worker-only',
+): Promise<RedisWorkspaceRequests> {
+  const operations: BridgeWorkspaceToolOperation[] = ['read_file', 'execute_command', 'list_files', 'search_text', 'preview_edit'];
+  if (lifecycle) operations.push('create_worktree', 'remove_worktree');
   const generation = await bridge.register({ protocolVersion: 1, workerId, incarnationId,
     capabilities: {
       sandboxProfile: 'native-srt', statefulWorkspace: false, runtimes: ['bash'],
       ...(slots > 1 ? { workspaceLeaseSlots: slots, requiresReadyConfirmation: true } : {}),
-      workspaceTools: { protocolVersion: 1, operations: ['read_file', 'execute_command', 'list_files', 'search_text', 'preview_edit'],
+      workspaceTools: { protocolVersion: 1, operations,
         workspaces: [
-          { id: 'primary', ...(lanes ? { workspaceScopes: ['git_linked_worktree' as const] } : {}) },
+          {
+            id: 'primary',
+            ...(lanes ? { workspaceScopes: ['git_linked_worktree' as const] } : {}),
+            ...(lifecycle === 'explicit' ? { operations } : {}),
+          },
           { id: 'independent' },
         ],
         ...(detached ? { commandFeatures: ['detached' as const] } : {}) },
@@ -81,6 +92,7 @@ const commandFailure = { stage: 'dispatch', reason: 'executor_rejected', osCode:
 async function rejectCommand(
   extra: Record<string, unknown>,
   transitions: StoredWorkspaceRequest[] = [],
+  settle = true,
 ): Promise<{ requests: RedisWorkspaceRequests; assignment: CodeBridgeAssignment; rejection: BridgeRejectedSettlement }> {
   await setup();
   const requests = new RedisWorkspaceRequests(redis, bridge, record => { transitions.push(record); });
@@ -95,7 +107,7 @@ async function rejectCommand(
     protocolVersion: 1 as const, incarnationId, generation: assignment.generation, leaseToken: assignment.leaseToken,
     status: 'rejected' as const, errorCode: 'COMMAND_UNAVAILABLE' as const, error: 'Native executor request failed', ...extra,
   };
-  await bridge.settle(workerId, assignment.assignmentId, rejection);
+  if (settle) await bridge.settle(workerId, assignment.assignmentId, rejection);
   return { requests, assignment, rejection };
 }
 
@@ -145,7 +157,7 @@ test.each([
 
 test('a rejected command keeps the valid fields of its cause and drops the rest', async () => {
   const { requests, assignment } = await rejectCommand({
-    commandFailure: { ...commandFailure, osCode: 'EPRIVATE', nodeCode: '/private/path', message: 'token=secret' },
+    commandFailure: { ...commandFailure, osCode: 'EPRIVATE', nodeCode: 'ERR_PRIVATE_VALUE', message: 'token=secret' },
   });
   const kept = { stage: 'dispatch', reason: 'executor_rejected', errorName: 'Error' } as const;
   expect((await storedSettlement(assignment)).commandFailure).toEqual(kept);
@@ -168,6 +180,27 @@ test('a retried rejection is accepted whichever way each replica handled its cau
   await expect(bridge.settle(workerId, assignment.assignmentId, { ...rejection, error: 'different failure' }))
     .rejects.toMatchObject({ code: 'ASSIGNMENT_FENCED' });
   expect(await redis.get(key)).toBe(JSON.stringify(unvalidated));
+});
+
+test('a rejection racing a replica that retains the original cause still settles', async () => {
+  const { requests, assignment, rejection } = await rejectCommand({
+    commandFailure: { ...commandFailure, nodeCode: 'ERR_PRIVATE_VALUE' },
+  }, [], false);
+  const key = `codeapi:bridge:v1:assignment:${assignment.assignmentId}:settlement`;
+  const original = redis.eval.bind(redis);
+  const evaluation = spyOn(redis, 'eval').mockImplementation((async (...args: Parameters<Redis['eval']>) => {
+    if (args[3] === key && String(args[0]).includes("local existing = redis.call('GET', KEYS[2])")) {
+      await redis.set(key, JSON.stringify(rejection), 'EX', 60, 'NX');
+    }
+    return original(...args);
+  }) as Redis['eval']);
+  try {
+    await bridge.settle(workerId, assignment.assignmentId, rejection);
+  } finally {
+    evaluation.mockRestore();
+  }
+  await tick(requests);
+  expect((await requests.get(owner, requestId))?.error?.commandFailure).toEqual(commandFailure);
 });
 
 test('submission is idempotent across replicas, scoped by principal, and conflicts do not move FIFO position', async () => {
@@ -957,3 +990,151 @@ test.each(['active', 'completed', 'quarantined'].flatMap(state =>
     }
   },
 );
+
+test.each(['create_worktree', 'remove_worktree'] as const)(
+  'durable %s shares the target fence and can run beside a busy sibling', async operation => {
+    const requests = await setup(3, true, false, 'explicit');
+    const target = operation === 'create_worktree'
+      ? { operation, commit: 'a'.repeat(40) } as const
+      : { operation } as const;
+    const lease = (slot: number) => bridge.lease(workerId, incarnationId, 0, undefined, undefined, slot);
+    const operationId = 'request-00000000002';
+    const rootId = 'request-00000000003';
+    const sameLaneId = 'request-00000000004';
+    const newerSiblingId = 'request-00000000005';
+
+    await submitLane(requests, requestId, { operation: 'list_files', worktree: 'sibling' });
+    await tick(requests);
+    const sibling = (await lease(0))!;
+    expect(sibling.request).toMatchObject({ operation: 'list_files', worktree: 'sibling' });
+    await bridge.acknowledgeLease(workerId, incarnationId, sibling.assignmentId, sibling.generation, sibling.leaseToken);
+
+    await submitLane(requests, operationId, target);
+    await tick(requests);
+    const lifecycle = (await lease(1))!;
+    expect(lifecycle.request).toMatchObject({ ...target, ...lane });
+    expect(await redis.get(laneFence)).toBe(lifecycle.assignmentId);
+    expect((await requests.get(owner, requestId))?.state).toBe('admitted');
+
+    await submitLane(requests, sameLaneId, { operation: 'list_files' });
+    await tick(requests);
+    expect(await lease(2)).toBeUndefined();
+    expect((await requests.get(owner, sameLaneId))?.state).toBe('queued');
+    await requests.cancel(owner, sameLaneId);
+    await tick(requests);
+
+    await submit(requests, rootId);
+    await submitLane(requests, newerSiblingId, { operation: 'list_files', worktree: 'newer-sibling' });
+    await bridge.acknowledgeLease(workerId, incarnationId, lifecycle.assignmentId,
+      lifecycle.generation, lifecycle.leaseToken);
+    await bridge.settle(workerId, lifecycle.assignmentId, {
+      protocolVersion: 1, incarnationId, generation: lifecycle.generation, leaseToken: lifecycle.leaseToken,
+      status: 'fulfilled', result: { protocolVersion: 1, ...target, ...lane },
+    });
+    await bridge.confirmWorkspaceCleanup(workerId, lifecycle.assignmentId, rejection(lifecycle, 'local cleanup confirmed'));
+    await tick(requests); await tick(requests);
+
+    expect(await requests.get(owner, operationId)).toMatchObject({ state: 'completed', result: { ...target, ...lane } });
+    expect(await redis.get(laneFence)).toBeNull();
+    expect(await lease(1)).toBeUndefined();
+    expect((await requests.get(owner, rootId))?.state).toBe('queued');
+    expect(await lease(2)).toBeUndefined();
+    expect((await requests.get(owner, newerSiblingId))?.state).toBe('queued');
+
+    await settle(sibling, false);
+    await tick(requests); await tick(requests);
+    const checkout = (await lease(0))!;
+    expect(checkout.request).toMatchObject({ operation: 'read_file', workspaceId: 'primary' });
+    await bridge.acknowledgeLease(workerId, incarnationId, checkout.assignmentId, checkout.generation, checkout.leaseToken);
+    expect(await lease(1)).toBeUndefined();
+    expect((await requests.get(owner, newerSiblingId))?.state).toBe('queued');
+  },
+);
+
+test.each([undefined, 'worker-only'] as const)(
+  'a lifecycle request needs explicit support from the selected workspace (%s)', async lifecycle => {
+    const requests = await setup(2, true, false, lifecycle);
+    await expect(submitLane(requests, requestId, { operation: 'remove_worktree' }))
+      .rejects.toMatchObject({ code: 'WORKER_MISMATCH' });
+    expect(await redis.zcard(queueKey)).toBe(0);
+  },
+);
+
+
+test('maintenance drains admitted work and resumes queued work without changing request identity', async () => {
+  const requests = await setup();
+  await submit(requests);
+  await tick(requests);
+  const running = (await bridge.lease(workerId, incarnationId, 0))!;
+  const queuedId = 'request-00000000002';
+  await redis.set(BRIDGE_DRAIN_KEY, 'maintenance-owner', 'EX', 900);
+  await submit(requests, queuedId);
+  await expect(bridge.dispatchWorkspaceTool({
+    workerId, request: { protocolVersion: 1, operation: 'read_file', workspaceId: 'primary', path: 'README.md' },
+    deadlineAtMs: Date.now() + 3000, signal: new AbortController().signal,
+  })).rejects.toMatchObject({ code: 'WORKSPACE_QUEUE_TIMEOUT' });
+  await settle(running);
+  await tick(requests);
+  await tick(requests);
+  expect((await requests.get(owner, requestId))?.state).toBe('completed');
+  expect((await requests.get(owner, queuedId))?.state).toBe('queued');
+  expect(await bridge.lease(workerId, incarnationId, 0)).toBeUndefined();
+  await redis.del(BRIDGE_DRAIN_KEY);
+  await tick(requests);
+  const resumed = (await bridge.lease(workerId, incarnationId, 0))!;
+  expect(resumed.assignmentId).not.toBe(running.assignmentId);
+  await settle(resumed);
+  await tick(requests);
+  expect((await requests.get(owner, queuedId))?.state).toBe('completed');
+});
+
+for (const slots of [1, 2]) {
+  test(`drain fence rejects an enqueue racing maintenance and releases its reservation (slots=${slots})`, async () => {
+    const requests = await setup(slots);
+    await submit(requests);
+    const evalOriginal = redis.eval.bind(redis);
+    const lua = spyOn(redis, 'eval').mockImplementation(async (...args: Parameters<typeof redis.eval>) => {
+      if (typeof args[0] === 'string' && args[0].includes('local keyCount = tonumber(ARGV[10])')) {
+        await redis.set(BRIDGE_DRAIN_KEY, 'maintenance-owner', 'EX', 900);
+      }
+      return evalOriginal(...args);
+    });
+    try { await tick(requests); } finally { lua.mockRestore(); }
+    expect((await requests.get(owner, requestId))?.state).toBe('queued');
+    expect(await redis.exists(`codeapi:bridge:v1:worker:${workerId}:lock`)).toBe(0);
+    expect(await redis.exists(`codeapi:bridge:v1:worker:${workerId}:workspace-slots`)).toBe(0);
+    expect(await bridge.lease(workerId, incarnationId, 0, undefined, undefined, slots > 1 ? 0 : undefined)).toBeUndefined();
+  });
+}
+
+for (const slots of [1, 2]) {
+  test(`a stale drain rejection cannot release a replacement coordinator's admitted reservation (slots=${slots})`, async () => {
+    const requests = await setup(slots);
+    const replica = new RedisWorkspaceRequests(redis, new RedisBridgeStore(redis, 600, 1000, 3));
+    await submit(requests);
+    const [key] = await redis.zrange(activeKey, 0, -1);
+    const evalOriginal = redis.eval.bind(redis);
+    let intercepted = false;
+    const lua = spyOn(redis, 'eval').mockImplementation(async (...args: Parameters<typeof redis.eval>) => {
+      if (!intercepted && typeof args[0] === 'string' && args[0].includes('local keyCount = tonumber(ARGV[10])')) {
+        intercepted = true;
+        await redis.set(BRIDGE_DRAIN_KEY, 'maintenance-owner', 'EX', 900);
+        const rejected = await evalOriginal(...args);
+        await redis.del(BRIDGE_DRAIN_KEY, `${key}:claim`);
+        await tick(replica);
+        expect((await replica.get(owner, requestId))?.state).toBe('admitted');
+        return rejected;
+      }
+      return evalOriginal(...args);
+    });
+    try { await tick(requests); } finally { lua.mockRestore(); }
+    expect(intercepted).toBe(true);
+    const running = (await bridge.lease(workerId, incarnationId, 0, undefined, undefined, slots > 1 ? 0 : undefined))!;
+    const workerKey = `codeapi:bridge:v1:worker:${workerId}`;
+    if (slots === 1) expect(await redis.get(`${workerKey}:lock`)).toBe(running.assignmentId);
+    else expect(await redis.hget(`${workerKey}:workspace-slots`, 'a:0')).toBe(running.assignmentId);
+    await settle(running);
+    await tick(replica);
+    expect((await replica.get(owner, requestId))?.state).toBe('completed');
+  });
+}

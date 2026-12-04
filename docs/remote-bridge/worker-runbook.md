@@ -567,7 +567,7 @@ To keep every worktree, add `--no-worktree-retirement` (or
     one JSON record for a rejected command or programmatic assignment, with
     `stage`, `reason`, workspace/worker/incarnation IDs, mutation uncertainty,
     quarantine requirement, and, when available, an allowlisted errno
-    `osCode`, a Node.js `nodeCode` (`ERR_*`) and a built-in `errorName`.
+    `osCode`, a known Node.js `nodeCode` and a built-in `errorName`.
     Stages distinguish allocation, sandbox startup, programmatic
     prerequisites, credential resolution, command wrapping, dispatch, executor
     transport, and cleanup. For example, `sandbox_startup` with

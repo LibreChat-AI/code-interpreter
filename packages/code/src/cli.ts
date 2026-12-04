@@ -42,6 +42,7 @@ import {
 import { BridgeWorker } from './worker.js';
 import { LocalWorkspaceTools, SandboxWorkspaceTools } from './workspace.js';
 import { createWorkspaceFileImporter } from './workspace-import.js';
+import { repositoryInstructionsEnabled } from './instructions.js';
 import {
   DockerRuntimeSupervisor,
   EndpointRuntimeSupervisor,
@@ -52,6 +53,7 @@ import { NativeWorkspaceCommandPool, detachedCommandsEnabled } from './native-po
 import { GitWorktreeWorkspaceTools, internalWorkspaceId } from './workspace-instances.js';
 import { LaneGitWorkspaceTools, ownsGitMetadata, ownsLinkedWorktreeMetadata } from './lane-git.js';
 import { LINKED_WORKTREE_DIRECTORY, LinkedWorktreeWorkspaceTools, verifyLinkedWorktree } from './linked-worktrees.js';
+import { WorktreeLifecycle } from './worktree-lifecycle.js';
 import { GitWorktreeManager } from './worktrees.js';
 import {
   WorktreeRetirementScheduler,
@@ -924,6 +926,10 @@ async function run(
     : undefined;
   // A chat upload reaches the workspace only through the same relay upstream
   // programmatic inputs use; without one the worker never advertises import_file.
+  const repositoryInstructions = repositoryInstructionsEnabled({
+    optOut: args.includes('--no-repository-instructions'),
+    enabled: process.env.LIBRECHAT_CODE_REPOSITORY_INSTRUCTIONS,
+  });
   const workspaceImporter = createWorkspaceFileImporter({
     optOut: args.includes('--no-workspace-imports'),
     enabled: process.env.LIBRECHAT_CODE_ALLOW_WORKSPACE_IMPORTS,
@@ -939,7 +945,7 @@ async function run(
   const localWorkspaceTools = workerDirectory
     ? await LocalWorkspaceTools.create({
         workspaces: roots,
-        repositoryInstructions: args.includes('--repository-instructions'),
+        repositoryInstructions,
         importer: workspaceImporter,
       })
     : undefined;
@@ -1326,7 +1332,7 @@ async function run(
               workspaceIdentity: root.identity,
               workspaceRoot: root.root,
             },
-            repositoryInstructions: args.includes('--repository-instructions'),
+            repositoryInstructions,
             writable: root.writable ?? false,
             importer: workspaceImporter,
           },
@@ -1340,9 +1346,14 @@ async function run(
     if (!(nativeCommandSandbox instanceof NativeWorkspaceCommandPool)) {
       throw new Error('Linked worktree lanes require a native command pool');
     }
+    const lifecycle = process.platform === 'linux' &&
+      process.env.LIBRECHAT_CODE_WORKTREE_LIFECYCLE === 'true'
+      ? new WorktreeLifecycle()
+      : undefined;
     linkedWorktreeTools = new LinkedWorktreeWorkspaceTools({
       commandPool: nativeCommandSandbox,
       delegate: workspaceTools,
+      lifecycle,
       programmaticDelegate: conversationWorkspaceTools ?? nativeCommandSandbox,
       onResolve(workspaceId, root) {
         if (admittedGitHubRepositories) {
@@ -1355,19 +1366,23 @@ async function run(
       onRelease(root) {
         admittedGitHubRepositories?.delete(root);
       },
-      sources: new Map(
-        roots.map((root) => [
-          root.id,
-          {
-            root: root.root,
-            identity: root.identity,
-            command: nativeOptionsForWorkspace(root.id),
-            repositoryInstructions: args.includes('--repository-instructions'),
-            writable: root.writable ?? false,
-            importer: workspaceImporter,
-          },
-        ]),
-      ),
+      sources: new Map(await Promise.all(roots.map(async (root) => {
+        const gitDirectory = lifecycle && root.writable
+          ? await lstat(join(root.root, '.git')).catch(() => undefined)
+          : undefined;
+        const lifecycleEligible = gitDirectory?.isDirectory() === true;
+        return [root.id, {
+          root: root.root,
+          identity: root.identity ?? (lifecycleEligible
+            ? await captureWorkspaceRootIdentity(root.root)
+            : undefined),
+          command: nativeOptionsForWorkspace(root.id),
+          repositoryInstructions,
+          writable: root.writable ?? false,
+          importer: workspaceImporter,
+          lifecycleEligible,
+        }] as const;
+      }))),
     });
     workspaceTools = linkedWorktreeTools;
   }

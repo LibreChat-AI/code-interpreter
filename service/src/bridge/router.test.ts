@@ -589,6 +589,8 @@ describe('paired bridge HTTP API', () => {
         'preview_edit',
         'edit_file',
         'execute_command',
+        'create_worktree',
+        'remove_worktree',
       ],
       supportedWorkspaceWriteFileModes: ['replace', 'create'],
       supportedWorkspaceEditFileModes: ['single', 'batch'],

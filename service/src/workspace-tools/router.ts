@@ -14,9 +14,11 @@ import { BridgeStoreError } from '../bridge/store';
 import { checkServiceShutDown } from '../lifecycle';
 import {
   isWorkspaceToolRequest,
+  isWorkspaceLifecycleOperation,
   isBridgeWorkspaceImportFileRequest,
   readBridgeCommandFailure,
   BRIDGE_WORKSPACE_COMMAND_DEFAULT_TIMEOUT_MS,
+  BRIDGE_WORKSPACE_COMMAND_SETTLEMENT_RESERVE_MS,
   BRIDGE_WORKSPACE_IMPORT_FILE_TIMEOUT_MS,
 } from '../../../packages/code/src/protocol';
 import {
@@ -92,6 +94,7 @@ export function createWorkspaceToolsRouter(options: WorkspaceToolsRouterOptions)
     }
     if (
       !isWorkspaceToolRequest(req.body) ||
+      (!durable && isWorkspaceLifecycleOperation(req.body.operation)) ||
       (req.body.operation === 'import_file' && !isBridgeWorkspaceImportFileRequest(req.body))
     ) {
       outcome.errorCode = 'INVALID_WORKSPACE_TOOL_REQUEST';
@@ -145,7 +148,7 @@ export function createWorkspaceToolsRouter(options: WorkspaceToolsRouterOptions)
       ) }
       : principalRequest;
     let executionBudgetMs = Math.min(options.timeoutMs ?? 30_000, 30_000);
-    if (request.operation === 'execute_command') executionBudgetMs = request.timeoutMs! + 5_000;
+    if (request.operation === 'execute_command') executionBudgetMs = request.timeoutMs! + BRIDGE_WORKSPACE_COMMAND_SETTLEMENT_RESERVE_MS;
     if (request.operation === 'import_file') {
       executionBudgetMs = Math.min(
         options.timeoutMs ?? BRIDGE_WORKSPACE_IMPORT_FILE_TIMEOUT_MS,

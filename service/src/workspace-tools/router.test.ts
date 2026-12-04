@@ -63,6 +63,12 @@ test('binds instance admission to the authenticated tenant and user while preser
     });
     await response.json();
   }
+  const lifecycle = await fetch(`http://127.0.0.1:${address.port}/workspace-tools/execute`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ protocolVersion: 1, operation: 'remove_worktree', workspaceId: 'primary', worktree: 'review' }),
+  });
+  expect(lifecycle.status).toBe(400);
+  expect(dispatched).toHaveLength(2);
   expect(dispatched[0]?.workspaceInstanceId).toBe(principalWorkspaceInstanceId({ instanceId: 'a'.repeat(64), tenantId: 'tenant-1', principalId: 'user-1' }));
   expect(dispatched[1]?.workspaceInstanceId).toBeUndefined();
 });

@@ -216,6 +216,25 @@ export interface NativeSrtWorkspaceCommandSandboxOptions {
   };
 }
 
+function linuxLaunchArgs(argv: string[]): string[] {
+  const [shell, flag, script] = argv;
+  if (argv.length !== 3 || basename(shell) !== 'bash' || flag !== '-c' ||
+      Buffer.byteLength(script) <= 64 * 1024) {
+    return argv;
+  }
+  // Linux also limits each exec argument (128 KiB on a 4 KiB page host).
+  // SRT embeds every mount in one Bash program. Split on Unicode code points
+  // so each piece stays under 64 KiB and reconstruct it without using stdin.
+  const chunks = script.match(/[\s\S]{1,16384}/gu)!;
+  return [
+    shell,
+    '-c',
+    'printf -v __lc_launch "%s" "$@"; set --; eval "unset __lc_launch; $__lc_launch"',
+    shell,
+    ...chunks,
+  ];
+}
+
 function isWithin(root: string, candidate: string): boolean {
   const path = relative(root, candidate);
   return (
@@ -793,6 +812,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
   async execute(
     request: WorkspaceExecuteCommandRequest,
     signal?: AbortSignal,
+    context?: { commandDeadlineAtMs?: number },
   ): Promise<WorkspaceExecuteCommandResult> {
     if (this.execution || this.closing) {
       throw new WorkspaceToolError(
@@ -800,7 +820,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         'COMMAND_UNAVAILABLE',
       );
     }
-    const execution = this.executeExclusive(request, signal);
+    const execution = this.executeExclusive(request, signal, undefined, undefined, undefined, undefined, context?.commandDeadlineAtMs);
     this.execution = execution;
     try {
       return await execution;
@@ -1088,10 +1108,11 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         customConfig?: Partial<SandboxRuntimeConfig>,
         sandboxScratchDirectory?: string,
         workspaceRoot?: string,
+        commandDeadlineAtMs?: number,
   ): Promise<WorkspaceExecuteCommandResult> {
     try {
       return await withWorkspaceRoot(this.options.workspaceRoot, workspaceRoot ? undefined : this.options.workspaceIdentity,
-        () => this.executeBound(request, signal, trustedEnvironment, customConfig, sandboxScratchDirectory, workspaceRoot));
+        () => this.executeBound(request, signal, trustedEnvironment, customConfig, sandboxScratchDirectory, workspaceRoot, commandDeadlineAtMs));
     } catch (error) {
       if (error instanceof WorkspaceRootAccessError) throw new WorkspaceToolError(error.message, 'REGISTRATION_INVALID');
       throw error;
@@ -1139,6 +1160,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     customConfig?: Partial<SandboxRuntimeConfig>,
     sandboxScratchDirectory?: string,
     workspaceRoot?: string,
+    commandDeadlineAtMs?: number,
   ): Promise<WorkspaceExecuteCommandResult> {
     if (this.options.workspaceIdentity && !await matchesWorkspaceRoot(this.options.workspaceRoot, this.options.workspaceIdentity)) {
       throw new WorkspaceToolError('Selected project changed after sandbox admission', 'REGISTRATION_INVALID');
@@ -1241,6 +1263,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         commandId,
         signal,
         trustedEnvironment,
+        commandDeadlineAtMs,
       );
     } finally {
       // A successful wrap owns command state even when no child is spawned.
@@ -1285,19 +1308,22 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     commandId: string,
     signal?: AbortSignal,
     trustedEnvironment?: NodeJS.ProcessEnv,
+    commandDeadlineAtMs?: number,
   ): Promise<WorkspaceExecuteCommandResult> {
     const outputLimit =
             request.maxOutputBytes ??
             BRIDGE_WORKSPACE_COMMAND_DEFAULT_OUTPUT_BYTES;
-    const timeoutMs =
-      request.timeoutMs ?? BRIDGE_WORKSPACE_COMMAND_DEFAULT_TIMEOUT_MS;
+    const timeoutMs = Math.min(request.timeoutMs ?? BRIDGE_WORKSPACE_COMMAND_DEFAULT_TIMEOUT_MS,
+      commandDeadlineAtMs == null ? Infinity : commandDeadlineAtMs - Date.now());
+    if (timeoutMs < 1) throw new WorkspaceToolError('Command deadline elapsed before spawn', 'COMMAND_TIMEOUT');
     return await new Promise<WorkspaceExecuteCommandResult>(
       (resolvePromise, reject) => {
         let child: ChildProcessWithoutNullStreams;
         try {
+                    const argv = this.platform === 'linux' ? linuxLaunchArgs(wrapped.argv) : wrapped.argv;
                     child = spawnWithinWorkspace(this.spawnCommand,
-                        wrapped.argv[0],
-                        wrapped.argv.slice(1),
+                        argv[0],
+                        argv.slice(1),
                         {
             cwd,
             env: {
