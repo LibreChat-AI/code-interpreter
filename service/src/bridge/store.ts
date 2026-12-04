@@ -1083,9 +1083,6 @@ export class RedisBridgeStore {
     args: BridgeDispatchArgs,
     workspaceValidationOnly = false,
   ): Promise<CodeBridgeSettlement> {
-    if (await this.dispatchCommand(() => this.isDraining(), args, 'Bridge admission drain check')) {
-      throw new BridgeDrainError();
-    }
     if (args.workspaceRequest != null && args.workspaceId != null) {
       throw new BridgeStoreError(
         'ASSIGNMENT_INVALID',
@@ -1107,6 +1104,9 @@ export class RedisBridgeStore {
     let dispatchable: Awaited<ReturnType<typeof this.dispatchableRegistration>>;
     try {
       this.assertDispatchActive(args.signal, args.deadlineAtMs);
+      if (await this.dispatchCommand(() => this.isDraining(), args, 'Bridge admission drain check')) {
+        throw new BridgeDrainError();
+      }
       dispatchable = await this.dispatchCommand(
         () => this.dispatchableRegistration(args.workerId),
         args,
