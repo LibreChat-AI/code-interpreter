@@ -548,6 +548,7 @@ export class LinkedWorktreeWorkspaceTools implements WorkspaceToolExecutor, Link
     source: LinkedWorktreeSource,
     name: string,
     signal?: AbortSignal,
+    context?: Parameters<WorkspaceToolExecutor['execute']>[2],
   ): Promise<WorkspaceToolResult> {
     const reservation = await this.whileIdle(request.workspaceId, name, async () => {
       const lane = await verifyLinkedWorktree(source.root, name, source.identity);
@@ -565,7 +566,7 @@ export class LinkedWorktreeWorkspaceTools implements WorkspaceToolExecutor, Link
         ...request,
         operation: 'execute_command',
         command: `LC_ALL=C git worktree remove -- .worktrees/${name}`,
-      }, signal);
+      }, signal, context);
       const busy = `error: failed to delete '.git/worktrees/${name}': Device or resource busy`;
       if (
         result.operation !== 'execute_command' ||
@@ -682,7 +683,11 @@ export class LinkedWorktreeWorkspaceTools implements WorkspaceToolExecutor, Link
     return reservation.value;
   }
 
-  async execute(request: WorkspaceToolRequest, signal?: AbortSignal): Promise<WorkspaceToolResult> {
+  async execute(
+    request: WorkspaceToolRequest,
+    signal?: AbortSignal,
+    context?: Parameters<WorkspaceToolExecutor['execute']>[2],
+  ): Promise<WorkspaceToolResult> {
     if (request.operation === 'create_worktree' || request.operation === 'remove_worktree') {
       if (!isWorkspaceToolRequest(request)) throw rejected('Invalid worktree lifecycle request');
       return await this.runLifecycle(request, signal);
@@ -691,11 +696,11 @@ export class LinkedWorktreeWorkspaceTools implements WorkspaceToolExecutor, Link
       const source = this.options.sources.get(request.workspaceId);
       const name = process.platform === 'linux' ? removalName(request) : undefined;
       if (source?.writable && source.command && name) {
-        return await this.remove(request, source, name, signal);
+        return await this.remove(request, source, name, signal, context);
       }
       return await this.inCheckout(
         request.workspaceId,
-        () => this.options.delegate.execute(request, signal),
+        () => this.options.delegate.execute(request, signal, context),
         signal,
       );
     }
@@ -713,7 +718,7 @@ export class LinkedWorktreeWorkspaceTools implements WorkspaceToolExecutor, Link
       if (request.operation === 'execute_command') {
         const pool = await this.registerCommandRoot(internalId, lane, source);
         return publicResult(
-          await pool.execute(laneRequest as WorkspaceExecuteCommandRequest, signal),
+          await pool.execute(laneRequest as WorkspaceExecuteCommandRequest, signal, context),
           request.workspaceId,
         );
       }
