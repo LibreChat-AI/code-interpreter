@@ -212,7 +212,7 @@ export async function captureWorktreeCheckpoint(
                         'diff-index',
                         '--cached',
                         visibility,
-                        '--name-only',
+                        '--raw',
                         '-z',
                         '--no-renames',
                         '--no-ext-diff',

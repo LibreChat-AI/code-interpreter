@@ -355,6 +355,16 @@ test('refuses an intent-to-add entry rather than inventing a staged empty file',
     );
 });
 
+test('refuses a HEAD path re-added with intent-to-add', async t => {
+    const { root, current, owner, git, setup } = await fixture(t);
+    setup(root, 'rm', '--cached', 'file');
+    setup(root, 'add', '-N', 'file');
+    assert.equal(
+        await captureWorktreeCheckpoint(owner, current, git),
+        undefined,
+    );
+});
+
 test('requires a direct baseline retention ref and does not silently recreate one', async t => {
     const { root, current, owner, git, setup, pin } = await fixture(t);
     const head = setup(root, 'rev-parse', 'HEAD');
