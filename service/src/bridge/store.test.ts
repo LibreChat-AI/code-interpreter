@@ -2259,3 +2259,38 @@ describe('RedisBridgeStore', () => {
     ).resolves.toBe(1);
   });
 });
+
+test('confirmed-stop recovery fences an old worker without waiting for its lock TTL', async () => {
+  const workerId = 'managed-restart';
+  const capabilities = { statefulWorkspace: true, sandboxProfile: 'nsjail', runtimes: ['bash'] };
+  const registration = { protocolVersion: BRIDGE_PROTOCOL_VERSION, workerId, incarnationId, capabilities };
+  await store.register(registration);
+  const pending = store.dispatch({ workerId, runtimeSessionId: 'uncertain-root',
+    body: { language: 'bash' } as t.PayloadBody, headers: {},
+    deadlineAtMs: Date.now() + 5000, signal: new AbortController().signal,
+  });
+  void pending.catch(() => undefined);
+  const assignment = (await store.lease(workerId, incarnationId, 1000))!;
+  await store.acknowledgeLease(workerId, incarnationId, assignment.assignmentId, assignment.generation, assignment.leaseToken);
+  const replacement = { ...registration, incarnationId: 'incarnation-replacement' };
+  await expect(store.register(replacement)).rejects.toMatchObject({ code: 'WORKER_BUSY' });
+  await store.recoverStoppedWorker(workerId, incarnationId);
+  await store.register(replacement);
+  await expect(pending).resolves.toMatchObject({ status: 'rejected', error: expect.stringContaining('Do not replay') });
+  await expect(store.register(registration)).rejects.toMatchObject({ code: 'WORKER_FENCED' });
+  await expect(store.recoverStoppedWorker(workerId, incarnationId)).rejects.toMatchObject({ code: 'WORKER_FENCED' });
+  await expect(store.acknowledgeLease(workerId, incarnationId, assignment.assignmentId, assignment.generation, assignment.leaseToken)).rejects.toMatchObject({ code: 'ASSIGNMENT_FENCED' });
+  await expect(store.dispatch({ workerId, runtimeSessionId: 'uncertain-root',
+    body: { language: 'bash' } as t.PayloadBody, headers: {},
+    deadlineAtMs: Date.now() + 1000, signal: new AbortController().signal,
+  })).rejects.toMatchObject({ code: 'WORKSPACE_QUARANTINED' });
+  const controller = new AbortController();
+  const healthy = store.dispatch({ workerId, runtimeSessionId: 'independent-root',
+    body: { language: 'bash' } as t.PayloadBody, headers: {},
+    deadlineAtMs: Date.now() + 2000, signal: controller.signal,
+  });
+  void healthy.catch(() => undefined);
+  expect((await store.lease(workerId, replacement.incarnationId, 1000))?.incarnationId).toBe(replacement.incarnationId);
+  controller.abort();
+  await expect(healthy).rejects.toMatchObject({ code: 'ASSIGNMENT_EXPIRED' });
+});

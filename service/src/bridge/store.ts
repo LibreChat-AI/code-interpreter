@@ -676,6 +676,79 @@ export class RedisBridgeStore {
     };
   }
 
+  /** Requires an operator-confirmed stop of the old worker and its executor tree. */
+  async recoverStoppedWorker(workerId: string, incarnationId: string): Promise<void> {
+    const lock = lockKey(workerId);
+    const slots = `${workerKey(workerId)}:workspace-slots`;
+    const lockOwner = await boundedCommand(this.redis.get(lock), this.redisCommandTimeoutMs, 'Restart recovery lock read');
+    const concurrent = lockOwner === `workspace-slots:${incarnationId}`;
+    const ids = concurrent
+      ? Object.entries(await boundedCommand(this.redis.hgetall(slots), this.redisCommandTimeoutMs, 'Restart recovery slots read'))
+          .filter(([field]) => /^a:[0-7]$/.test(field)).map(([, id]) => id)
+      : lockOwner == null ? [] : [lockOwner];
+    const keys = [workerIncarnationKey(workerId), lock, lockIncarnationKey(workerId), slots,
+      incarnationFenceKey(workerId, incarnationId), workerKey(workerId), workerReadyKey(workerId)];
+    const args = [incarnationId, lockOwner ?? '', concurrent ? '1' : '0', String(ids.length)];
+    for (const id of ids) {
+      const raw = await boundedCommand(this.redis.get(assignmentKey(id)), this.redisCommandTimeoutMs, 'Restart recovery assignment read');
+      const assignment = raw == null ? undefined : JSON.parse(raw) as StoredAssignment;
+      if (assignment != null && (assignment.workerId !== workerId || assignment.incarnationId !== incarnationId)) {
+        throw new BridgeStoreError('WORKER_FENCED', 'Restart recovery assignment owner changed');
+      }
+      // A detached command is not indexed under the checkout fence. Do not
+      // bypass its worker-side recovery until the affected root can be proven.
+      if (assignment != null && isDetachedCommandFence(assignment.workspaceFence)) {
+        throw new BridgeStoreError('WORKER_BUSY', 'Detached work requires normal recovery');
+      }
+      const workspace = assignment == null ? undefined : assignmentWorkspace(assignment);
+      keys.push(assignmentKey(id), settlementKey(id), assignmentDeadlineKey(id), cancellationKey(id),
+        workspace == null ? `${assignmentKey(id)}:no-workspace` : workspaceQuarantineKey(workerId, workspace));
+      args.push(id, raw ?? '', workspace == null ? '0' : '1', JSON.stringify({
+        protocolVersion: BRIDGE_PROTOCOL_VERSION, incarnationId,
+        generation: assignment?.generation, leaseToken: assignment?.leaseToken,
+        status: 'rejected', error: 'Worker was stopped before a result could be confirmed. Do not replay automatically.',
+      }));
+    }
+    const accepted = await boundedCommand(this.redis.eval([
+      "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end",
+      "if (redis.call('GET', KEYS[2]) or '') ~= ARGV[2] then return 0 end",
+      "if ARGV[2] ~= '' and redis.call('GET', KEYS[3]) ~= ARGV[1] then return 0 end",
+      'local n = tonumber(ARGV[4])',
+      "if ARGV[3] == '1' then",
+      '  local count = 0',
+      '  for slot = 0, 7 do',
+      "    local id = redis.call('HGET', KEYS[4], 'a:' .. slot)",
+      '    if id then',
+      "      if redis.call('HGET', KEYS[4], 'i:' .. slot) ~= ARGV[1] then return 0 end",
+      '      local found = false',
+      '      for i = 0, n-1 do if ARGV[5+i*4] == id then found = true end end',
+      '      if not found then return 0 end',
+      '      count = count + 1',
+      '    end',
+      '  end',
+      '  if count ~= n then return 0 end',
+      "elseif redis.call('EXISTS', KEYS[4]) == 1 then return 0 end",
+      'for i = 0, n-1 do',
+      "  if (redis.call('GET', KEYS[8+i*5]) or '') ~= ARGV[6+i*4] then return 0 end",
+      'end',
+      "redis.call('SET', KEYS[5], '1')",
+      'for i = 0, n-1 do',
+      '  local k = 8+i*5',
+      '  local a = 5+i*4',
+      // No confirmed local cleanup: preserve the root fence even if the result won.
+      "  if ARGV[a+2] == '1' and redis.call('GET', KEYS[k+4]) == ARGV[a] then",
+      "    redis.call('SET', KEYS[k+4], 'quarantined:' .. ARGV[a])",
+      '  end',
+      "  if ARGV[a+1] ~= '' then redis.call('SET', KEYS[k+1], ARGV[a+3], 'EX', 86400, 'NX') end",
+      "  redis.call('SET', KEYS[k+3], '1', 'EX', 86400)",
+      "  redis.call('DEL', KEYS[k+2])",
+      'end',
+      "redis.call('DEL', KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[6], KEYS[7])",
+      'return 1',
+    ].join('\n'), keys.length, ...keys, ...args), this.redisCommandTimeoutMs, 'Restart recovery commit');
+    if (Number(accepted) !== 1) throw new BridgeStoreError('WORKER_FENCED', 'Restart recovery ownership changed');
+  }
+
   async register(
     registration: RegisteredBridgeWorker,
     authorization?:
@@ -1740,14 +1813,17 @@ export class RedisBridgeStore {
         this.redis.eval(
           [
             "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end",
+            "if redis.call('GET', KEYS[3]) ~= ARGV[3] then return 0 end",
             "redis.call('SET', KEYS[2], ARGV[1], 'EX', ARGV[2])",
             'return 1',
           ].join('\n'),
-          2,
+          3,
           leaseClaimKey(workerId, incarnationId, assignment.workspaceLeaseSlot),
           leaseAckKey(workerId, incarnationId, assignment.workspaceLeaseSlot),
+          workerIncarnationKey(workerId),
           assignmentId,
           String(ttlSeconds),
+          incarnationId,
         ),
         signal,
         'Bridge lease acknowledgement',
