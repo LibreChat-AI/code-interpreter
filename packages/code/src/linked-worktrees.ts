@@ -567,18 +567,17 @@ export class LinkedWorktreeWorkspaceTools implements WorkspaceToolExecutor, Link
         operation: 'execute_command',
         command: `LC_ALL=C git worktree remove -- .worktrees/${name}`,
       }, signal, context);
-      const busy = `error: failed to delete '.git/worktrees/${name}': Device or resource busy`;
       if (
         result.operation !== 'execute_command' ||
         result.exitCode == null ||
         result.exitCode === 0 ||
         result.timedOut ||
         result.signal ||
-        signal?.aborted ||
-        !result.stderr.split('\n').includes(busy)
+        signal?.aborted
       ) return result;
 
       try {
+        // Git's error text varies; only a missing checkout permits host cleanup.
         if (!(await missing(lane.root))) return result;
         const finished = await withWorkspaceRoot(lane.commonGitDir, git, async () => {
           // Git versions differ in whether they continue deleting entries after
@@ -601,7 +600,7 @@ export class LinkedWorktreeWorkspaceTools implements WorkspaceToolExecutor, Link
           return true;
         });
         if (finished) {
-          return { ...result, exitCode: 0, stderr: result.stderr.split('\n').filter((line) => line !== busy).join('\n') };
+          return { ...result, exitCode: 0 };
         }
       } catch {
         // A failed cleanup must never turn a partially removed lane into success.
