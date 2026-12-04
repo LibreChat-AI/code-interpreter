@@ -2,7 +2,13 @@ import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import { mkdtemp, open, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { ExtractionError, policy, validateResult } from './protocol.js';
+import {
+    ExtractionError,
+    pdfPageCount,
+    policy,
+    validatePdfPageCount,
+    validateResult,
+} from './protocol.js';
 import type { Format } from './protocol.js';
 
 export interface Backend {
@@ -12,7 +18,8 @@ export interface Backend {
         job: string,
         format: Format,
         digest: string,
-        signal: AbortSignal
+        signal: AbortSignal,
+        countPages?: boolean
     ): Promise<Buffer>;
     cleanup(job: string): Promise<void>;
 }
@@ -138,29 +145,30 @@ export class RestrictedBackend implements Backend {
         job: string,
         format: Format,
         digest: string,
-        signal: AbortSignal
+        signal: AbortSignal,
+        countPages = false
     ): Promise<Buffer> {
-        await this.execute(job, format, signal);
+        await this.execute(job, countPages ? 'pdf-page-count' : format, signal);
+        const resultBytes = countPages
+            ? pdfPageCount.resultBytes
+            : policy.resultBytes;
         const file = await open(
             join(job, 'result'),
             constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
         );
         try {
             const stat = await file.stat();
-            if (
-                !stat.isFile() ||
-                stat.nlink !== 1 ||
-                stat.size > policy.resultBytes
-            ) {
+            if (!stat.isFile() || stat.nlink !== 1 || stat.size > resultBytes) {
                 throw new ExtractionError('OUTPUT_LIMIT');
             }
             const buffer = Buffer.alloc(stat.size + 1);
             const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
-            if (bytesRead > policy.resultBytes)
+            if (bytesRead > resultBytes)
                 throw new ExtractionError('OUTPUT_LIMIT');
             const bytes = buffer.subarray(0, bytesRead);
             signal.throwIfAborted();
-            validateResult(bytes, format, digest);
+            if (countPages) validatePdfPageCount(bytes, digest);
+            else validateResult(bytes, format, digest);
             return bytes;
         } finally {
             await file.close();
