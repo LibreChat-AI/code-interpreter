@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import RedisMock from 'ioredis-mock';
 import Redis from 'ioredis';
-import { RedisBridgeStore } from '../bridge/store';
+import { BRIDGE_DRAIN_KEY, RedisBridgeStore } from '../bridge/store';
 import { BridgeAdmissionQueue } from '../bridge/admission';
 import type { CodeBridgeAssignment } from '../bridge/store';
 import { workspaceDetachedCommandKey } from '../../../packages/code/src/protocol';
@@ -941,3 +941,82 @@ test.each([undefined, 'worker-only'] as const)(
     expect(await redis.zcard(queueKey)).toBe(0);
   },
 );
+
+
+test('maintenance drains admitted work and resumes queued work without changing request identity', async () => {
+  const requests = await setup();
+  await submit(requests);
+  await tick(requests);
+  const running = (await bridge.lease(workerId, incarnationId, 0))!;
+  const queuedId = 'request-00000000002';
+  await redis.set(BRIDGE_DRAIN_KEY, 'maintenance-owner', 'EX', 900);
+  await submit(requests, queuedId);
+  await expect(bridge.dispatchWorkspaceTool({
+    workerId, request: { protocolVersion: 1, operation: 'read_file', workspaceId: 'primary', path: 'README.md' },
+    deadlineAtMs: Date.now() + 3000, signal: new AbortController().signal,
+  })).rejects.toMatchObject({ code: 'WORKSPACE_QUEUE_TIMEOUT' });
+  await settle(running);
+  await tick(requests);
+  await tick(requests);
+  expect((await requests.get(owner, requestId))?.state).toBe('completed');
+  expect((await requests.get(owner, queuedId))?.state).toBe('queued');
+  expect(await bridge.lease(workerId, incarnationId, 0)).toBeUndefined();
+  await redis.del(BRIDGE_DRAIN_KEY);
+  await tick(requests);
+  const resumed = (await bridge.lease(workerId, incarnationId, 0))!;
+  expect(resumed.assignmentId).not.toBe(running.assignmentId);
+  await settle(resumed);
+  await tick(requests);
+  expect((await requests.get(owner, queuedId))?.state).toBe('completed');
+});
+
+for (const slots of [1, 2]) {
+  test(`drain fence rejects an enqueue racing maintenance and releases its reservation (slots=${slots})`, async () => {
+    const requests = await setup(slots);
+    await submit(requests);
+    const evalOriginal = redis.eval.bind(redis);
+    const lua = spyOn(redis, 'eval').mockImplementation(async (...args: Parameters<typeof redis.eval>) => {
+      if (typeof args[0] === 'string' && args[0].includes('local keyCount = tonumber(ARGV[10])')) {
+        await redis.set(BRIDGE_DRAIN_KEY, 'maintenance-owner', 'EX', 900);
+      }
+      return evalOriginal(...args);
+    });
+    try { await tick(requests); } finally { lua.mockRestore(); }
+    expect((await requests.get(owner, requestId))?.state).toBe('queued');
+    expect(await redis.exists(`codeapi:bridge:v1:worker:${workerId}:lock`)).toBe(0);
+    expect(await redis.exists(`codeapi:bridge:v1:worker:${workerId}:workspace-slots`)).toBe(0);
+    expect(await bridge.lease(workerId, incarnationId, 0, undefined, undefined, slots > 1 ? 0 : undefined)).toBeUndefined();
+  });
+}
+
+for (const slots of [1, 2]) {
+  test(`a stale drain rejection cannot release a replacement coordinator's admitted reservation (slots=${slots})`, async () => {
+    const requests = await setup(slots);
+    const replica = new RedisWorkspaceRequests(redis, new RedisBridgeStore(redis, 600, 1000, 3));
+    await submit(requests);
+    const [key] = await redis.zrange(activeKey, 0, -1);
+    const evalOriginal = redis.eval.bind(redis);
+    let intercepted = false;
+    const lua = spyOn(redis, 'eval').mockImplementation(async (...args: Parameters<typeof redis.eval>) => {
+      if (!intercepted && typeof args[0] === 'string' && args[0].includes('local keyCount = tonumber(ARGV[10])')) {
+        intercepted = true;
+        await redis.set(BRIDGE_DRAIN_KEY, 'maintenance-owner', 'EX', 900);
+        const rejected = await evalOriginal(...args);
+        await redis.del(BRIDGE_DRAIN_KEY, `${key}:claim`);
+        await tick(replica);
+        expect((await replica.get(owner, requestId))?.state).toBe('admitted');
+        return rejected;
+      }
+      return evalOriginal(...args);
+    });
+    try { await tick(requests); } finally { lua.mockRestore(); }
+    expect(intercepted).toBe(true);
+    const running = (await bridge.lease(workerId, incarnationId, 0, undefined, undefined, slots > 1 ? 0 : undefined))!;
+    const workerKey = `codeapi:bridge:v1:worker:${workerId}`;
+    if (slots === 1) expect(await redis.get(`${workerKey}:lock`)).toBe(running.assignmentId);
+    else expect(await redis.hget(`${workerKey}:workspace-slots`, 'a:0')).toBe(running.assignmentId);
+    await settle(running);
+    await tick(replica);
+    expect((await replica.get(owner, requestId))?.state).toBe('completed');
+  });
+}

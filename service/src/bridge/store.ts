@@ -27,11 +27,13 @@ import {
 import type { BridgeWorkerBinding } from './pairing';
 import logger from '../logger';
 import { hasLaneGit, laneGitPolicy } from './lane-git';
-import { BridgeAdmissionQueue, durableAdmissionFence } from './admission';
+import { BridgeAdmissionQueue, durableAdmissionFence, durableQueuedClaimFence } from './admission';
+import type { DurableWorkspaceGuard } from './admission';
 import { BridgeWorkspaceSlots } from './slots';
 import type { StoredWorkspaceRequest } from '../workspace-tools/requests';
 
 const PREFIX = 'codeapi:bridge:v1';
+export const BRIDGE_DRAIN_KEY = `${PREFIX}:maintenance:drain`;
 const POLL_INTERVAL_MS = 100;
 const DEFAULT_WORKER_TTL_SECONDS = 60;
 const DEFAULT_REDIS_COMMAND_TIMEOUT_MS = 1_000;
@@ -70,6 +72,14 @@ export class BridgeStoreError extends Error {
   ) {
     super(message);
     this.name = 'BridgeStoreError';
+  }
+}
+
+/** The admission fence rejected this dispatch before any work was assigned. */
+class BridgeDrainError extends BridgeStoreError {
+  constructor() {
+    // Existing clients already retry this exact pre-admission 503.
+    super('WORKSPACE_QUEUE_TIMEOUT', 'Code environment admission is paused for maintenance. The operation was not started.');
   }
 }
 
@@ -121,11 +131,7 @@ interface StoredAssignment extends CodeBridgeAssignment {
 
 export type DurableWorkspaceAssignment = StoredAssignment;
 
-export interface DurableWorkspaceGuard {
-  key: string;
-  claimKey: string;
-  token: string;
-}
+export type { DurableWorkspaceGuard } from './admission';
 
 export interface DurableWorkspaceOutcome {
   state: 'completed' | 'failed' | 'cancelled';
@@ -925,6 +931,8 @@ export class RedisBridgeStore {
       if (Date.now() >= record.queueDeadlineAtMs) return {
         state: 'failed', error: { code: 'WORKSPACE_QUEUE_TIMEOUT', message: 'Workspace admission deadline expired. The operation was not started.' },
       };
+      // Keep existing durable submissions queued; admitted work still settles.
+      if (await this.isDraining()) return;
       const registration = await this.prepareDurableWorkspaceTool({
         ...record, queueWaitMs: Math.max(1, record.queueDeadlineAtMs - Date.now()),
       });
@@ -972,7 +980,14 @@ export class RedisBridgeStore {
         !supportsWorkspaceTool(ready.registration, record.request, this.detachedCommandsOffered)) {
         throw new BridgeStoreError('WORKER_FENCED', 'Code environment changed before admission');
       }
-      await this.enqueueForActiveIncarnation(assignment, assignmentTtlSeconds(Date.parse(assignment.expiresAt)), ready.readyToken, guard);
+      try {
+        await this.enqueueForActiveIncarnation(assignment, assignmentTtlSeconds(Date.parse(assignment.expiresAt)), ready.readyToken, guard);
+      } catch (error) {
+        // The atomic drain check rejected enqueue; release only our reservation.
+        if (!(error instanceof BridgeDrainError)) throw error;
+        if (slot === undefined) await this.releaseLock(record.workerId, record.id, guard);
+        else await new BridgeWorkspaceSlots(this.redis).release(record.workerId, registration.incarnationId, record.id, guard);
+      }
       return;
     }
     const assignment = record.assignment;
@@ -1012,6 +1027,10 @@ export class RedisBridgeStore {
       await this.cleanupUnassignedSlot(record.workerId, record.registration.incarnationId, record.id);
     }
     await new BridgeAdmissionQueue(this.redis).leave(record.workerId, record.id);
+  }
+
+  private async isDraining(): Promise<boolean> {
+    return (await boundedCommand(this.redis.exists(BRIDGE_DRAIN_KEY), this.redisCommandTimeoutMs, 'Bridge drain read')) === 1;
   }
 
   async dispatchWorkspaceTool(args: {
@@ -1082,6 +1101,9 @@ export class RedisBridgeStore {
     let dispatchable: Awaited<ReturnType<typeof this.dispatchableRegistration>>;
     try {
       this.assertDispatchActive(args.signal, args.deadlineAtMs);
+      if (await this.dispatchCommand(() => this.isDraining(), args, 'Bridge admission drain check')) {
+        throw new BridgeDrainError();
+      }
       dispatchable = await this.dispatchCommand(
         () => this.dispatchableRegistration(args.workerId),
         args,
@@ -2570,6 +2592,7 @@ export class RedisBridgeStore {
     guard?: DurableWorkspaceGuard,
   ): Promise<boolean> {
     const script = [
+      "if redis.call('EXISTS', KEYS[#KEYS]) == 1 then return -3 end",
       'local keyCount = tonumber(ARGV[10])',
       ...(guard == null ? [] : [
         ...durableAdmissionFence('KEYS[keyCount + 1]', 'KEYS[keyCount + 2]', 'ARGV[11]', -2),
@@ -2694,6 +2717,7 @@ export class RedisBridgeStore {
     if (guard != null) keys.push(guard.key, guard.claimKey,
       assignment.workspaceLeaseSlot === undefined ? lockKey(assignment.workerId)
         : `${workerKey(assignment.workerId)}:workspace-slots`);
+    keys.push(BRIDGE_DRAIN_KEY);
     const result = await this.redis.eval(
       script,
       keys.length,
@@ -2712,6 +2736,7 @@ export class RedisBridgeStore {
       guard == null ? ttlSeconds : assignmentOutcomeTtlSeconds(assignment),
       this.detachedFenceTtlSeconds(assignment),
     );
+    if (Number(result) === -3) throw new BridgeDrainError();
     if (Number(result) === -1) {
       throw new BridgeStoreError(
         'WORKSPACE_QUARANTINED',
@@ -2973,8 +2998,12 @@ export class RedisBridgeStore {
   private async releaseLock(
     workerId: string,
     assignmentId: string,
+    guard?: DurableWorkspaceGuard,
   ): Promise<void> {
+    const keys = [lockKey(workerId), lockIncarnationKey(workerId)];
+    if (guard != null) keys.push(guard.key, guard.claimKey);
     const script = [
+      ...(guard == null ? [] : durableQueuedClaimFence('KEYS[3]', 'KEYS[4]', 'ARGV[2]', 0)),
       'if redis.call(\'GET\', KEYS[1]) == ARGV[1] then',
       '  return redis.call(\'DEL\', KEYS[1], KEYS[2])',
       'end',
@@ -2982,10 +3011,10 @@ export class RedisBridgeStore {
     ].join('\n');
     await this.redis.eval(
       script,
-      2,
-      lockKey(workerId),
-      lockIncarnationKey(workerId),
+      keys.length,
+      ...keys,
       assignmentId,
+      guard?.token ?? '',
     );
   }
 }
