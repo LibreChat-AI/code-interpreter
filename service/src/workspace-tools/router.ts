@@ -14,6 +14,7 @@ import { BridgeStoreError } from '../bridge/store';
 import { checkServiceShutDown } from '../lifecycle';
 import {
   isWorkspaceToolRequest,
+  isWorkspaceLifecycleOperation,
   isBridgeWorkspaceImportFileRequest,
   BRIDGE_WORKSPACE_COMMAND_DEFAULT_TIMEOUT_MS,
   BRIDGE_WORKSPACE_IMPORT_FILE_TIMEOUT_MS,
@@ -91,6 +92,7 @@ export function createWorkspaceToolsRouter(options: WorkspaceToolsRouterOptions)
     }
     if (
       !isWorkspaceToolRequest(req.body) ||
+      (!durable && isWorkspaceLifecycleOperation(req.body.operation)) ||
       (req.body.operation === 'import_file' && !isBridgeWorkspaceImportFileRequest(req.body))
     ) {
       outcome.errorCode = 'INVALID_WORKSPACE_TOOL_REQUEST';

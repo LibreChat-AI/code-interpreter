@@ -1,6 +1,14 @@
 # Target-Lane Worktree Lifecycle Admission
 
-Status: proposed. No scheduling or sandbox policy changes are enabled by this PR.
+Status: implemented for opt-in Linux workers with linked worktree lanes enabled.
+The bridge accepts the operations through durable admission when the selected
+workspace explicitly advertises them. Set `LIBRECHAT_CODE_WORKTREE_LIFECYCLE=true`
+on the worker to enable them.
+
+The existing durable target quarantine records the operation and assignment owner
+before the first write. Interrupted mutations retain that fence. An operator
+inspects the registration, lane and any `.retired-<name>-<uuid>` directory
+before clearing the fence. Automatic phase reconciliation remains follow-up work.
 
 ## Failure
 
@@ -29,7 +37,7 @@ create(name, frozenCommit)
   target-lane reservation
   validate root identity, target absence, commit and branch policy
   metadata mutex → git worktree add --no-checkout --detach → unlock
-  target lane → git checkout frozenCommit → verify pointers and root identity
+  target lane → git read-tree --reset -u frozenCommit → verify pointers and root identity
   publish ready result, then release reservation
 
 remove(name)
@@ -41,10 +49,10 @@ remove(name)
   persist outcome, then release reservation
 ```
 
-A lifecycle journal outside untrusted roots records `reserved`, `registered`,
+The planned phase journal outside untrusted roots would record `reserved`, `registered`,
 `ready`, `retiring`, `detached` and `removed`, with assignment owner and captured
-identities. Worker recovery reconciles journal entries, never reruns uncertain
-shell commands. Creation is not published until checkout completes. Failed
+identities. Recovery would reconcile journal entries without rerunning uncertain shell
+commands. Creation is not published until checkout completes. Failed
 checkout retains the target fence until reconciled. Rename-before-detach must
 roll back only while registration still points to the captured original target;
 otherwise preserve the tombstone and require reconciliation. Never remove dirty
@@ -76,10 +84,14 @@ worktrees, force-remove, prune all registrations, or delete branches as recovery
 
 ## Compatibility and rollout
 
-Deploy the worker journal/guard first, then service capability and matching
+Deploy the bridge before enabling the worker capability, then deploy the matching
 client tools. Never send target-scoped lifecycle work to an older worker.
-Disable new submissions and drain lifecycle journals before rollback. Root
+Disable new submissions, drain admitted operations and inspect unresolved
+quarantines before rollback. Root
 shell operations and destructive object maintenance remain checkout-exclusive.
+Detached commands do not hold a normal bridge lane slot. The worker tracks
+them locally: lifecycle rejects while a detached command still uses the target,
+and a detached command arriving mid-lifecycle waits for the target to settle.
 Concurrent Git object/ref access still uses Git's own atomic locks; automatic
 maintenance stays disabled in lanes.
 

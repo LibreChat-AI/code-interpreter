@@ -6,7 +6,7 @@ import { RedisBridgeStore } from '../bridge/store';
 import { BridgeAdmissionQueue } from '../bridge/admission';
 import type { CodeBridgeAssignment } from '../bridge/store';
 import { workspaceDetachedCommandKey } from '../../../packages/code/src/protocol';
-import type { BridgeRejectedSettlement, WorkspaceToolRequest } from '../../../packages/code/src/protocol';
+import type { BridgeRejectedSettlement, BridgeWorkspaceToolOperation, WorkspaceToolRequest } from '../../../packages/code/src/protocol';
 import { RedisWorkspaceRequests } from './requests';
 import { workspaceRequestCoordinationScope } from './coordination';
 import type { WorkspaceRequestCoordinationPolicy } from './coordination';
@@ -15,7 +15,7 @@ const testRedisUrl = process.env.BRIDGE_TEST_REDIS_URL;
 const redis = testRedisUrl !== undefined && testRedisUrl.length > 0
   ? new Redis(testRedisUrl)
   : new RedisMock() as unknown as Redis;
-const bridge = new RedisBridgeStore(redis, 600, 1000, 2);
+const bridge = new RedisBridgeStore(redis, 600, 1000, 3);
 const owner = { tenantId: 'tenant', userId: 'user' };
 const workerId = 'durable-worker';
 const incarnationId = 'incarnation-00000001';
@@ -26,14 +26,25 @@ const queueKey = `codeapi:bridge:v1:worker:${workerId}:admission`;
 // Only a disposable test Redis may be supplied.
 afterEach(async () => { await redis.flushall(); });
 
-async function setup(slots = 1, lanes = false, detached = false): Promise<RedisWorkspaceRequests> {
+async function setup(
+  slots = 1,
+  lanes = false,
+  detached = false,
+  lifecycle?: 'explicit' | 'worker-only',
+): Promise<RedisWorkspaceRequests> {
+  const operations: BridgeWorkspaceToolOperation[] = ['read_file', 'execute_command', 'list_files', 'search_text', 'preview_edit'];
+  if (lifecycle) operations.push('create_worktree', 'remove_worktree');
   const generation = await bridge.register({ protocolVersion: 1, workerId, incarnationId,
     capabilities: {
       sandboxProfile: 'native-srt', statefulWorkspace: false, runtimes: ['bash'],
       ...(slots > 1 ? { workspaceLeaseSlots: slots, requiresReadyConfirmation: true } : {}),
-      workspaceTools: { protocolVersion: 1, operations: ['read_file', 'execute_command', 'list_files', 'search_text', 'preview_edit'],
+      workspaceTools: { protocolVersion: 1, operations,
         workspaces: [
-          { id: 'primary', ...(lanes ? { workspaceScopes: ['git_linked_worktree' as const] } : {}) },
+          {
+            id: 'primary',
+            ...(lanes ? { workspaceScopes: ['git_linked_worktree' as const] } : {}),
+            ...(lifecycle === 'explicit' ? { operations } : {}),
+          },
           { id: 'independent' },
         ],
         ...(detached ? { commandFeatures: ['detached' as const] } : {}) },
@@ -859,5 +870,74 @@ test.each(['active', 'completed', 'quarantined'].flatMap(state =>
       await settle(successor, false); await tick(requests);
       expect((await requests.get(owner, 'request-00000000002'))?.state).toBe('failed');
     }
+  },
+);
+
+test.each(['create_worktree', 'remove_worktree'] as const)(
+  'durable %s shares the target fence and can run beside a busy sibling', async operation => {
+    const requests = await setup(3, true, false, 'explicit');
+    const target = operation === 'create_worktree'
+      ? { operation, commit: 'a'.repeat(40) } as const
+      : { operation } as const;
+    const lease = (slot: number) => bridge.lease(workerId, incarnationId, 0, undefined, undefined, slot);
+    const operationId = 'request-00000000002';
+    const rootId = 'request-00000000003';
+    const sameLaneId = 'request-00000000004';
+    const newerSiblingId = 'request-00000000005';
+
+    await submitLane(requests, requestId, { operation: 'list_files', worktree: 'sibling' });
+    await tick(requests);
+    const sibling = (await lease(0))!;
+    expect(sibling.request).toMatchObject({ operation: 'list_files', worktree: 'sibling' });
+    await bridge.acknowledgeLease(workerId, incarnationId, sibling.assignmentId, sibling.generation, sibling.leaseToken);
+
+    await submitLane(requests, operationId, target);
+    await tick(requests);
+    const lifecycle = (await lease(1))!;
+    expect(lifecycle.request).toMatchObject({ ...target, ...lane });
+    expect(await redis.get(laneFence)).toBe(lifecycle.assignmentId);
+    expect((await requests.get(owner, requestId))?.state).toBe('admitted');
+
+    await submitLane(requests, sameLaneId, { operation: 'list_files' });
+    await tick(requests);
+    expect(await lease(2)).toBeUndefined();
+    expect((await requests.get(owner, sameLaneId))?.state).toBe('queued');
+    await requests.cancel(owner, sameLaneId);
+    await tick(requests);
+
+    await submit(requests, rootId);
+    await submitLane(requests, newerSiblingId, { operation: 'list_files', worktree: 'newer-sibling' });
+    await bridge.acknowledgeLease(workerId, incarnationId, lifecycle.assignmentId,
+      lifecycle.generation, lifecycle.leaseToken);
+    await bridge.settle(workerId, lifecycle.assignmentId, {
+      protocolVersion: 1, incarnationId, generation: lifecycle.generation, leaseToken: lifecycle.leaseToken,
+      status: 'fulfilled', result: { protocolVersion: 1, ...target, ...lane },
+    });
+    await bridge.confirmWorkspaceCleanup(workerId, lifecycle.assignmentId, rejection(lifecycle, 'local cleanup confirmed'));
+    await tick(requests); await tick(requests);
+
+    expect(await requests.get(owner, operationId)).toMatchObject({ state: 'completed', result: { ...target, ...lane } });
+    expect(await redis.get(laneFence)).toBeNull();
+    expect(await lease(1)).toBeUndefined();
+    expect((await requests.get(owner, rootId))?.state).toBe('queued');
+    expect(await lease(2)).toBeUndefined();
+    expect((await requests.get(owner, newerSiblingId))?.state).toBe('queued');
+
+    await settle(sibling, false);
+    await tick(requests); await tick(requests);
+    const checkout = (await lease(0))!;
+    expect(checkout.request).toMatchObject({ operation: 'read_file', workspaceId: 'primary' });
+    await bridge.acknowledgeLease(workerId, incarnationId, checkout.assignmentId, checkout.generation, checkout.leaseToken);
+    expect(await lease(1)).toBeUndefined();
+    expect((await requests.get(owner, newerSiblingId))?.state).toBe('queued');
+  },
+);
+
+test.each([undefined, 'worker-only'] as const)(
+  'a lifecycle request needs explicit support from the selected workspace (%s)', async lifecycle => {
+    const requests = await setup(2, true, false, lifecycle);
+    await expect(submitLane(requests, requestId, { operation: 'remove_worktree' }))
+      .rejects.toMatchObject({ code: 'WORKER_MISMATCH' });
+    expect(await redis.zcard(queueKey)).toBe(0);
   },
 );
