@@ -693,3 +693,61 @@ test('post-settlement fences are authenticated, idempotent, and invalidated by r
   await settle(nextAssignment);
   await next;
 });
+
+for (const mode of ['validated', 'invalid', 'external finalizer'] as const) {
+  test(`cleanup without the original dispatch waiter: ${mode}`, async () => {
+    await register();
+    // Pause only the API caller, not the replica handling worker settlements.
+    const caller = store as unknown as { waitForSettlement: (...args: unknown[]) => Promise<unknown> };
+    const wait = caller.waitForSettlement;
+    let resume!: () => void;
+    const paused = new Promise<void>((resolve) => { resume = resolve; });
+    caller.waitForSettlement = async (...args) => {
+      await paused;
+      return wait.apply(store, args);
+    };
+    const pending = mode === 'external finalizer'
+      ? store.dispatch({
+          workerId,
+          signal: new AbortController().signal,
+          deadlineAtMs: Date.now() + 3000,
+          body: {} as never,
+          headers: {},
+          workspaceRequest: {
+            protocolVersion: BRIDGE_PROTOCOL_VERSION,
+            operation: 'read_file', workspaceId: 'a', path: 'file.txt',
+          },
+          finalize: async () => { throw new Error('external finalization failed'); },
+        })
+      : dispatch('a');
+    void pending.catch(() => undefined);
+    try {
+      const replica = new RedisBridgeStore(redis, 60, 1000, 2);
+      const assignment = (await replica.lease(workerId, incarnationId, 1000, undefined, undefined, 0))!;
+      const { assignmentId, leaseToken, generation } = assignment;
+      await replica.acknowledgeLease(workerId, incarnationId, assignmentId, generation, leaseToken);
+      const owner = { protocolVersion: BRIDGE_PROTOCOL_VERSION, incarnationId, generation, leaseToken };
+      await replica.settle(workerId, assignmentId, {
+        ...owner,
+        status: 'fulfilled',
+        result: {
+          protocolVersion: BRIDGE_PROTOCOL_VERSION,
+          operation: 'read_file',
+          workspaceId: 'a', path: mode === 'invalid' ? 'wrong.txt' : 'file.txt', content: 'fixture',
+          startLine: 1, endLine: 1, truncated: false,
+        },
+      });
+      const pattern = `codeapi:bridge:v1:worker:${workerId}:workspace:*:quarantined`;
+      expect(await redis.keys(pattern)).toHaveLength(1);
+      await replica.confirmWorkspaceCleanup(workerId, assignmentId, {
+        ...owner, status: 'rejected', error: 'local cleanup confirmed',
+      });
+      expect(await redis.keys(pattern)).toHaveLength(mode === 'validated' ? 0 : 1);
+    } finally {
+      caller.waitForSettlement = wait;
+      resume();
+      if (mode === 'validated') await expect(pending).resolves.toMatchObject({ status: 'fulfilled' });
+      else await expect(pending).rejects.toThrow();
+    }
+  });
+}
