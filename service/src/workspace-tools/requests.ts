@@ -36,6 +36,9 @@ export interface StoredWorkspaceRequest {
   executionTimeoutMs: number;
   assignment?: DurableWorkspaceAssignment;
   settlement?: CodeBridgeWorkspaceSettlement;
+  checkpointSettlementDigest?: string;
+  rawOutcome?: string;
+  rawAssignment?: string;
   admittedAtMs?: number;
   finishedAtMs?: number;
   state: 'queued' | 'admitted' | 'completed' | 'failed' | 'cancelled';
@@ -194,6 +197,8 @@ export class RedisWorkspaceRequests {
       ...JSON.parse(fields.record) as StoredWorkspaceRequest,
       ...(fields.outcome == null ? {} : JSON.parse(fields.outcome)),
       state: fields.state as StoredWorkspaceRequest['state'],
+      rawOutcome: fields.outcome,
+      rawAssignment: fields.assignment,
       assignment: fields.assignment == null ? undefined : JSON.parse(fields.assignment),
       admittedAtMs: fields.admittedAtMs == null ? undefined : Number(fields.admittedAtMs),
       cancelRequested: fields.cancelRequested === '1',
