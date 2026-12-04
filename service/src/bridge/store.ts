@@ -27,7 +27,8 @@ import {
 import type { BridgeWorkerBinding } from './pairing';
 import logger from '../logger';
 import { hasLaneGit, laneGitPolicy } from './lane-git';
-import { BridgeAdmissionQueue, durableAdmissionFence } from './admission';
+import { BridgeAdmissionQueue, durableAdmissionFence, durableQueuedClaimFence } from './admission';
+import type { DurableWorkspaceGuard } from './admission';
 import { BridgeWorkspaceSlots } from './slots';
 import type { StoredWorkspaceRequest } from '../workspace-tools/requests';
 
@@ -130,11 +131,7 @@ interface StoredAssignment extends CodeBridgeAssignment {
 
 export type DurableWorkspaceAssignment = StoredAssignment;
 
-export interface DurableWorkspaceGuard {
-  key: string;
-  claimKey: string;
-  token: string;
-}
+export type { DurableWorkspaceGuard } from './admission';
 
 export interface DurableWorkspaceOutcome {
   state: 'completed' | 'failed' | 'cancelled';
@@ -988,8 +985,8 @@ export class RedisBridgeStore {
       } catch (error) {
         // The atomic drain check rejected enqueue; release only our reservation.
         if (!(error instanceof BridgeDrainError)) throw error;
-        if (slot === undefined) await this.releaseLock(record.workerId, record.id);
-        else await new BridgeWorkspaceSlots(this.redis).release(record.workerId, registration.incarnationId, record.id);
+        if (slot === undefined) await this.releaseLock(record.workerId, record.id, guard);
+        else await new BridgeWorkspaceSlots(this.redis).release(record.workerId, registration.incarnationId, record.id, guard);
       }
       return;
     }
@@ -3001,8 +2998,12 @@ export class RedisBridgeStore {
   private async releaseLock(
     workerId: string,
     assignmentId: string,
+    guard?: DurableWorkspaceGuard,
   ): Promise<void> {
+    const keys = [lockKey(workerId), lockIncarnationKey(workerId)];
+    if (guard != null) keys.push(guard.key, guard.claimKey);
     const script = [
+      ...(guard == null ? [] : durableQueuedClaimFence('KEYS[3]', 'KEYS[4]', 'ARGV[2]', 0)),
       'if redis.call(\'GET\', KEYS[1]) == ARGV[1] then',
       '  return redis.call(\'DEL\', KEYS[1], KEYS[2])',
       'end',
@@ -3010,10 +3011,10 @@ export class RedisBridgeStore {
     ].join('\n');
     await this.redis.eval(
       script,
-      2,
-      lockKey(workerId),
-      lockIncarnationKey(workerId),
+      keys.length,
+      ...keys,
       assignmentId,
+      guard?.token ?? '',
     );
   }
 }
