@@ -3532,3 +3532,38 @@ test('worker rejects legacy replacement writes outside its advertised mode', asy
   assert.equal(settlement?.status, 'rejected');
   assert.match(String(settlement?.error), /write mode is not advertised/i);
 });
+
+test('native command timeout preserves leased settlement headroom', async () => {
+  const capabilities = {
+    protocolVersion: 1 as const,
+    operations: ['execute_command' as const],
+    workspaces: [{ id: 'primary' }],
+  };
+  let actualTimeout: number | undefined;
+  let status: string | undefined;
+  const worker = new BridgeWorker({
+    codeApiUrl: 'https://code.example/v1', token: 'worker-secret', workerId: 'vm-1', incarnationId,
+    sandboxEndpoint: 'http://127.0.0.1:2000/api/v2',
+    capabilities: { statefulWorkspace: false, sandboxProfile: 'anthropic-srt', runtimes: [], workspaceTools: capabilities },
+    workspaceTools: {
+      capabilities,
+      async execute(request) {
+        if (request.operation === 'execute_command') actualTimeout = request.timeoutMs;
+        return { protocolVersion: 1, operation: 'execute_command', workspaceId: 'primary', stdout: 'ok', stderr: '', exitCode: 0, timedOut: false, truncated: false };
+      },
+    },
+    workspaceQuarantines: new Map([['primary', mutationQuarantine()]]),
+    fetchImpl: async (input, init) => {
+      if (String(input).endsWith('/settle')) status = JSON.parse(String(init?.body)).status;
+      return Response.json({ protocolVersion: 1, accepted: true });
+    },
+  });
+  await worker.executeAndSettle({
+    protocolVersion: 1, assignmentId: 'assignment-1', workerId: 'vm-1', incarnationId, generation: 4,
+    leaseToken: 'lease-token-that-is-long-enough-for-testing', expiresAt: new Date(Date.now() + 6000).toISOString(),
+    remainingMs: 6000, commandSettlementReserveMs: 5000, executionKind: 'workspace_tool',
+    request: { protocolVersion: 1, operation: 'execute_command', workspaceId: 'primary', command: 'echo ok', timeoutMs: 5000 },
+  });
+  assert.ok(actualTimeout != null && actualTimeout > 0 && actualTimeout <= 1000);
+  assert.equal(status, 'fulfilled');
+});

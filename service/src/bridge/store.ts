@@ -13,6 +13,7 @@ import type {
 import {
   BRIDGE_CANCELLED_WORKSPACE_SETTLEMENT_GRACE_MS,
   BRIDGE_PROTOCOL_VERSION,
+  BRIDGE_WORKSPACE_COMMAND_SETTLEMENT_RESERVE_MS,
   isValidBridgeWorkerCapabilities,
   isValidBridgeWorkerId,
     isWorkspaceDetachedCommandKey,
@@ -971,6 +972,10 @@ export class RedisBridgeStore {
         workspaceLeaseSlot: slot, executionKind: 'workspace_tool', durableRequestKey: record.key,
         expiresAt: new Date(Date.now() + record.executionTimeoutMs).toISOString(),
         request: record.request,
+        ...(record.request.operation === 'execute_command' && record.executionTimeoutMs ===
+          (record.request.timeoutMs ?? 0) + BRIDGE_WORKSPACE_COMMAND_SETTLEMENT_RESERVE_MS
+          ? { commandSettlementReserveMs: BRIDGE_WORKSPACE_COMMAND_SETTLEMENT_RESERVE_MS }
+          : {}),
       };
       const ready = await this.dispatchableRegistration(record.workerId);
       if (ready == null) throw new BridgeStoreError('WORKER_OFFLINE', 'Code environment is temporarily unavailable');
@@ -1391,6 +1396,10 @@ export class RedisBridgeStore {
               executionKind: 'workspace_tool' as const,
               ...(workspaceValidationOnly ? { workspaceValidationOnly: true as const } : {}),
               request: args.workspaceRequest,
+              ...(args.workspaceRequest.operation === 'execute_command' && args.executionTimeoutMs ===
+                (args.workspaceRequest.timeoutMs ?? 0) + BRIDGE_WORKSPACE_COMMAND_SETTLEMENT_RESERVE_MS
+                ? { commandSettlementReserveMs: BRIDGE_WORKSPACE_COMMAND_SETTLEMENT_RESERVE_MS }
+                : {}),
             }
           : args.workspaceId != null
             ? {
