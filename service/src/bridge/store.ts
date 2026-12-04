@@ -1086,6 +1086,9 @@ export class RedisBridgeStore {
         workspaceLeaseSlot: slot, executionKind: 'workspace_tool', durableRequestKey: record.key,
         expiresAt: new Date(Date.now() + record.executionTimeoutMs).toISOString(),
         request: record.request,
+        ...(record.request.operation === 'create_worktree' && record.worktreeOwnerScope != null &&
+          registration.capabilities.workspaceTools?.worktreeOwnerScope === true
+          ? { worktreeOwnerScope: record.worktreeOwnerScope } : {}),
         ...(record.request.operation === 'execute_command' && record.executionTimeoutMs ===
           (record.request.timeoutMs ?? 0) + BRIDGE_WORKSPACE_COMMAND_SETTLEMENT_RESERVE_MS
           ? { commandSettlementReserveMs: BRIDGE_WORKSPACE_COMMAND_SETTLEMENT_RESERVE_MS }
@@ -1808,10 +1811,13 @@ export class RedisBridgeStore {
           workerIdentityId: _workerIdentityId,
           workspaceFence: _workspaceFence,
           durableRequestKey: _durableRequestKey,
+          worktreeOwnerScope,
           ...wireAssignment
         } = assignment;
         return {
           ...wireAssignment,
+          ...(worktreeOwnerScope != null && registration.capabilities.workspaceTools?.worktreeOwnerScope === true
+            ? { worktreeOwnerScope } : {}),
           remainingMs: Math.max(
             0,
             Date.parse(assignment.expiresAt) - Date.now(),

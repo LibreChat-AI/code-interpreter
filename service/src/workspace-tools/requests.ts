@@ -18,6 +18,7 @@ export class WorkspaceRequestConflict extends Error {}
 export interface WorkspaceRequestOwner {
   tenantId: string;
   userId: string;
+  principalSource?: string;
 }
 
 export interface StoredWorkspaceRequest {
@@ -26,6 +27,7 @@ export interface StoredWorkspaceRequest {
   fingerprint: string;
   workerId: string;
   tenantId: string;
+  worktreeOwnerScope?: string;
   requireTenantBinding: boolean;
   request: WorkspaceToolRequest;
   registration: RegisteredBridgeWorker;
@@ -129,12 +131,20 @@ export class RedisWorkspaceRequests {
     const prepared = args.prepare == null ? undefined : await args.prepare();
     const release = async (): Promise<void> => { await prepared?.release?.().catch(() => undefined); };
     const request = prepared?.request ?? args.request;
+    // Local auth mode accepts a caller-supplied User-Id; it cannot establish ownership.
+    const worktreeOwnerScope = args.request.operation === 'create_worktree' &&
+      (args.owner.principalSource === 'librechat_jwt' || args.owner.principalSource === 'openid_reuse')
+      ? createHash('sha256').update(canonical([
+        'codeapi-worktree-owner-v1', args.owner.tenantId, args.owner.userId,
+      ])).digest('hex')
+      : undefined;
     const now = Date.now();
     const record: StoredWorkspaceRequest = {
       id: `durable-${randomBytes(18).toString('base64url')}`, key, fingerprint,
       workerId: args.workerId, tenantId: args.owner.tenantId,
       requireTenantBinding: args.requireTenantBinding,
       request, registration, createdAtMs: now,
+      ...(worktreeOwnerScope == null ? {} : { worktreeOwnerScope }),
       queueDeadlineAtMs: now + args.queueWaitMs,
       executionTimeoutMs: args.executionTimeoutMs, state: 'queued',
     };

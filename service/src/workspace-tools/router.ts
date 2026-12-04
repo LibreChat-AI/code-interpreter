@@ -210,7 +210,13 @@ export function createWorkspaceToolsRouter(options: WorkspaceToolsRouterOptions)
       try {
         const prepare = prepareImport;
         const status = await options.requests.submit({
-          owner: principal, requestId: req.header('X-LibreChat-Workspace-Request-Id') ?? '',
+          owner: {
+            tenantId: principal.tenantId,
+            userId: principal.userId,
+            // Legacy auth context can default to a JWT source without proving it.
+            principalSource: req.codeApiPrincipal?.principalSource,
+          },
+          requestId: req.header('X-LibreChat-Workspace-Request-Id') ?? '',
           workerId: selection.workerId,
           requireTenantBinding: selection.explicit && (options.dynamicWorkers || selection.workerId !== options.configuredWorkerId),
           request, queueWaitMs: queueBudgetMs, executionTimeoutMs: executionBudgetMs,

@@ -629,6 +629,7 @@ router.post(
           'remove_worktree',
           ...(options.workspaceImportFile === true ? ['import_file' as const] : []),
         ],
+        supportedWorktreeOwnerScope: true,
         supportedWorkspaceWriteFileModes: ['replace', 'create'],
         supportedWorkspaceEditFileModes: ['single', 'batch'],
         supportedWorkspaceEditFileFeatures: [...WORKSPACE_EDIT_FILE_FEATURES],
