@@ -93,11 +93,30 @@ function classifyPreEnqueueExpiry(
   return error;
 }
 
+interface BridgeDispatchArgs {
+  workerId: string;
+  tenantId?: string;
+  requireTenantBinding?: boolean;
+  body: t.PayloadBody;
+  headers: Record<string, string>;
+  workspaceRequest?: WorkspaceToolRequest;
+  workspaceId?: string;
+  runtimeSessionId?: string;
+  deadlineAtMs: number;
+  executionTimeoutMs?: number;
+  signal: AbortSignal;
+  finalize?: (
+    settlement: CodeBridgeSettlement,
+    registration: RegisteredBridgeWorker,
+  ) => Promise<CodeBridgeSettlement>;
+}
+
 interface StoredAssignment extends CodeBridgeAssignment {
   leaseTokenHash: string;
   workerIdentityId?: string;
   workspaceFence?: string;
   durableRequestKey?: string;
+  workspaceValidationOnly?: true;
 }
 
 export type DurableWorkspaceAssignment = StoredAssignment;
@@ -1010,7 +1029,7 @@ export class RedisBridgeStore {
         'Invalid workspace tool request',
       );
     }
-    return (await this.dispatch({
+    return (await this.dispatchAssignment({
       ...args,
       body: {} as t.PayloadBody,
       headers: {},
@@ -1031,26 +1050,17 @@ export class RedisBridgeStore {
         }
         return settlement;
       },
-    })) as unknown as CodeBridgeWorkspaceSettlement;
+    }, true)) as unknown as CodeBridgeWorkspaceSettlement;
   }
 
-  async dispatch(args: {
-    workerId: string;
-    tenantId?: string;
-    requireTenantBinding?: boolean;
-    body: t.PayloadBody;
-    headers: Record<string, string>;
-    workspaceRequest?: WorkspaceToolRequest;
-    workspaceId?: string;
-    runtimeSessionId?: string;
-    deadlineAtMs: number;
-    executionTimeoutMs?: number;
-    signal: AbortSignal;
-    finalize?: (
-      settlement: CodeBridgeSettlement,
-      registration: RegisteredBridgeWorker,
-    ) => Promise<CodeBridgeSettlement>;
-  }): Promise<CodeBridgeSettlement> {
+  async dispatch(args: BridgeDispatchArgs): Promise<CodeBridgeSettlement> {
+    return this.dispatchAssignment(args);
+  }
+
+  private async dispatchAssignment(
+    args: BridgeDispatchArgs,
+    workspaceValidationOnly = false,
+  ): Promise<CodeBridgeSettlement> {
     if (args.workspaceRequest != null && args.workspaceId != null) {
       throw new BridgeStoreError(
         'ASSIGNMENT_INVALID',
@@ -1357,6 +1367,7 @@ export class RedisBridgeStore {
         ...(args.workspaceRequest != null
           ? {
               executionKind: 'workspace_tool' as const,
+              ...(workspaceValidationOnly ? { workspaceValidationOnly: true as const } : {}),
               request: args.workspaceRequest,
             }
           : args.workspaceId != null
@@ -1960,6 +1971,19 @@ export class RedisBridgeStore {
       serializedSettlement = JSON.stringify(settlement);
     }
     const ttlSeconds = assignmentOutcomeTtlSeconds(assignment);
+    // This synchronous tool path has no external finalizer. A worker cleanup
+    // acknowledgement can finish its commit even after the dispatch waiter dies.
+    const validatedWorkspaceTool =
+      assignment.workspaceValidationOnly === true &&
+      assignment.workspaceLeaseSlot !== undefined &&
+      assignment.durableRequestKey == null &&
+      settlement.status === 'fulfilled' &&
+      isWorkspaceToolRequest(assignment.request) &&
+      isWorkspaceToolResult(
+        assignment.request,
+        settlement.result,
+        registration.capabilities.workspaceTools,
+      );
     const settlementKeys = [
       assignmentKey(assignmentId),
       settlementKey(assignmentId),
@@ -1985,6 +2009,9 @@ export class RedisBridgeStore {
       `${PREFIX}:stable-identity:${workerId}`,
       workerIncarnationKey(workerId),
     );
+    if (validatedWorkspaceTool) {
+      settlementKeys.push(workspaceFenceReceiptKey(assignmentId));
+    }
     const script = [
       "local existing = redis.call('GET', KEYS[2])",
       'if existing then',
@@ -1994,16 +2021,20 @@ export class RedisBridgeStore {
       "if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end",
       'if ARGV[6] == "1" and redis.call(\'GET\', KEYS[6]) ~= ARGV[3] then return -2 end',
       'if ARGV[4] ~= "rejected" and redis.call(\'EXISTS\', KEYS[5]) == 0 then return -3 end',
-      'local stableIdentityKey = KEYS[#KEYS - 1]',
+      'local last = #KEYS - tonumber(ARGV[9])',
+      'local stableIdentityKey = KEYS[last - 1]',
       'if ARGV[5] ~= "" then',
       "  if redis.call('GET', stableIdentityKey) ~= ARGV[5] then return -4 end",
       "elseif redis.call('EXISTS', stableIdentityKey) == 1 then return -4",
       'end',
-      "if redis.call('GET', KEYS[#KEYS]) ~= ARGV[7] then return -4 end",
+      "if redis.call('GET', KEYS[last]) ~= ARGV[7] then return -4 end",
       'redis.call(\'SET\', KEYS[2], ARGV[1], \"EX\", ARGV[2])',
       "if redis.call('GET', KEYS[3]) == ARGV[3] then redis.call('DEL', KEYS[3], KEYS[4]) end",
       'if ARGV[6] == "1" and ARGV[4] == "rejected" and ARGV[8] ~= "1" then',
       "  redis.call('DEL', KEYS[6])",
+      'end',
+      "if ARGV[9] == '1' and redis.call('EXISTS', KEYS[#KEYS]) == 1 then",
+      "  redis.call('HSET', KEYS[#KEYS], 'validatedWorkspaceTool', '1')",
       'end',
       'return 1',
     ].join('\n');
@@ -2021,6 +2052,7 @@ export class RedisBridgeStore {
           hasWorkspace ? '1' : '0',
           settlement.incarnationId,
           assignment.workspaceLeaseSlot === undefined ? '0' : '1',
+          validatedWorkspaceTool ? '1' : '0',
         ),
         signal,
         'Bridge settlement commit',
@@ -2245,6 +2277,9 @@ export class RedisBridgeStore {
             "  local fence = redis.call('GET', KEYS[5])",
             "  if fence and string.sub(fence, 1, 12) == 'quarantined:' then return 0 end",
             "  redis.call('HSET', KEYS[1], 'localCleanup', '1')",
+            "  if fence == ARGV[5] and redis.call('HGET', KEYS[1], 'validatedWorkspaceTool') == '1' and redis.call('EXISTS', KEYS[6]) == 1 then",
+            "    redis.call('HSET', KEYS[1], 'resultCommitted', '1')",
+            '  end',
             "  if redis.call('HGET', KEYS[1], 'resultCommitted') == '1' and fence == ARGV[5] then redis.call('DEL', KEYS[5]) end",
             'end',
             "if redis.call('GET', KEYS[7]) == ARGV[5] then redis.call('DEL', KEYS[7]) end",
