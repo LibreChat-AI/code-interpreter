@@ -215,7 +215,15 @@ test('lifecycle creates and removes a lane during a running sibling command', {
     await assert.rejects(tools.execute(remove), /changes or untracked files/);
     assert.equal(await readFile(untracked, 'utf8'), 'keep');
     await rm(untracked);
+    const lane = join(root, '.worktrees', 'target');
+    await git(lane, 'commit', '--allow-empty', '-qm', 'worktree-local commit');
+    const detached = await git(lane, 'rev-parse', 'HEAD');
+    await git(lane, 'update-ref', 'refs/worktree/keep', detached);
+    await assert.rejects(tools.execute(remove), /not reachable from a shared branch or tag/);
+    assert.equal(await git(lane, 'rev-parse', 'HEAD'), detached);
+    await git(lane, 'branch', 'preserve-target', detached);
     assert.deepEqual(await tools.execute(remove), remove);
+    assert.equal(await git(root, 'rev-parse', 'refs/heads/preserve-target'), detached);
     await assert.rejects(stat(join(root, '.worktrees', 'target')), { code: 'ENOENT' });
     await assert.rejects(stat(join(root, '.git', 'worktrees', 'target')), { code: 'ENOENT' });
     await assert.rejects(tools.execute({ ...remove, worktree: 'sibling' }), /busy/);

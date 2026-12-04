@@ -661,8 +661,10 @@ export class LinkedWorktreeWorkspaceTools implements WorkspaceToolExecutor, Link
             'git --no-optional-locks -c core.fsmonitor=false -c core.untrackedCache=false status --porcelain=v1 --untracked-files=all --ignored --ignore-submodules=none',
           ].join(' && '));
           if (status !== '') throw rejected('Worktree has changes or untracked files, including ignored files');
-          const head = await execute('git for-each-ref --count=1 --contains=HEAD --format="%(objectname)"');
-          if (!head.trim()) throw rejected('Worktree HEAD is not reachable from a Git ref');
+          const survivingRef = await execute(
+            'GIT_NO_LAZY_FETCH=1 git --no-replace-objects for-each-ref --count=1 --contains=HEAD --format="%(refname)" refs/heads/ refs/remotes/ refs/tags/',
+          );
+          if (!survivingRef.trim()) throw rejected('Worktree HEAD is not reachable from a shared branch or tag');
           for (const name of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-apply', 'rebase-merge', 'sequencer', 'BISECT_START', 'index.lock']) {
             if (!(await missing(join(lane.commonGitDir, 'worktrees', worktree, name)))) {
               throw rejected('Worktree has an in-progress Git operation');
