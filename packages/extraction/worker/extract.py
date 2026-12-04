@@ -13,6 +13,7 @@ import zipfile
 import zlib
 
 INPUT_BYTES = 10 * 1024 * 1024
+PDF_COUNT_INPUT_BYTES = 32 * 1024 * 1024
 TEXT_BYTES = 1024 * 1024
 RESULT_BYTES = 3 * 1024 * 1024
 EXPANDED_BYTES = 32 * 1024 * 1024
@@ -472,10 +473,27 @@ def main():
     if sys.argv[1] == "probe":
         probe()
         return
-    data = open("input", "rb").read(INPUT_BYTES + 1)
-    if not data or len(data) > INPUT_BYTES:
-        raise Rejected("INPUT_LIMIT")
     mode = sys.argv[1]
+    limit = PDF_COUNT_INPUT_BYTES if mode == "pdf-page-count" else INPUT_BYTES
+    with open("input", "rb") as source:
+        data = source.read(limit + 1)
+    if not data or len(data) > limit:
+        raise Rejected("INPUT_LIMIT")
+    if mode == "pdf-page-count":
+        from pypdf import PdfReader
+        if not data.startswith(b"%PDF-"):
+            raise Rejected("INVALID_DOCUMENT")
+        reader = PdfReader(io.BytesIO(data), strict=True)
+        if reader.is_encrypted:
+            raise Rejected("ENCRYPTED_DOCUMENT")
+        pages = len(reader.pages)
+        if pages < 1:
+            raise Rejected("INVALID_DOCUMENT")
+        result = {"version": 1, "operation": "document.pdf-page-count",
+                  "inputSha256": hashlib.sha256(data).hexdigest(), "pages": pages}
+        with open("result", "x", encoding="utf-8") as target:
+            json.dump(result, target, separators=(",", ":"))
+        return
     if mode == "pdf":
         if not data.startswith(b"%PDF-"):
             raise Rejected("INVALID_DOCUMENT")

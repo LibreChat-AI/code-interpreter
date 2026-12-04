@@ -351,3 +351,31 @@ test('unauthenticated expectations and stalled bodies close without admission', 
         await f.close();
     }
 });
+
+test('uses the guarded backend counting mode only for authenticated PDF requests', async () => {
+    const f = await fixture();
+    try {
+        const path = '/v1/pdf-page-count';
+        assert.equal(
+            (await send(f.port, { Authorization: undefined }, path)).status,
+            401
+        );
+        assert.equal(
+            (await send(f.port, { 'X-Extraction-Format': 'docx' }, path))
+                .status,
+            400
+        );
+        assert.deepEqual(f.events, []);
+        f.backend.run = async (_job, format, _digest, _signal, countPages) => {
+            assert.equal(format, 'pdf');
+            assert.equal(countPages, true);
+            f.events.push('count');
+            return Buffer.from('{"pages":601}');
+        };
+        assert.equal((await send(f.port, {}, path)).status, 200);
+        assert.deepEqual(f.events, ['create', 'count', 'cleanup']);
+        assert.deepEqual(await readdir(f.root), []);
+    } finally {
+        await f.close();
+    }
+});
