@@ -266,6 +266,24 @@ test('saved profile startup never merges legacy identity or permission settings'
   );
 });
 
+test('saved profiles accept repository instruction settings without dropping profile arguments', async t => {
+  const { options, pair } = await fixture(t);
+  const saved = await setupWorker(options, { pair });
+  const selected = await profileRunConfiguration(
+    ['--profile', saved.profilePath, '--no-repository-instructions'],
+    {},
+  );
+  assert.equal(selected.profilePath, saved.profilePath);
+  assert.deepEqual(selected.args, ['--default-workspace', '--no-repository-instructions']);
+
+  const configured = await profileRunConfiguration([], {
+    LIBRECHAT_CODE_PROFILE_FILE: saved.profilePath,
+    LIBRECHAT_CODE_REPOSITORY_INSTRUCTIONS: 'false',
+  });
+  assert.equal(configured.profilePath, saved.profilePath);
+  assert.deepEqual(configured.args, ['--default-workspace']);
+});
+
 test('explicit profile parse rejects missing, repeated, absent, or corrupt profiles', async t => {
   const { options } = await fixture(t);
   await assert.rejects(

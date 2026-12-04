@@ -1860,7 +1860,8 @@ async function main(): Promise<void> {
 Run lc-code setup --help for setup options.
 librechat-code remains available as a compatibility alias.
 Legacy LIBRECHAT_CODE_* configuration takes precedence over the default profile.
-Explicit profiles cannot be mixed with legacy settings or run options.
+Saved profiles accept repository instruction settings. Mixing a profile with
+other legacy settings or run options is unsupported.
 `);
     return;
   }
