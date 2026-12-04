@@ -6,12 +6,15 @@ import { promisify } from 'node:util';
 
 import { identityIsMountPoint, readLinuxMountInfo } from './identity-mount.js';
 import { systemGitExecutable } from './linked-worktree-git-guard.js';
+import { verifyLinkedWorktree } from './linked-worktrees.js';
 import { captureWorkspaceRootIdentity, matchesWorkspaceRoot } from './root-identity.js';
 import { WorkspaceToolError } from './workspace.js';
+import { bindCreatedWorktree, stageWorktreeBaseline, validManagedWorktreeCreationLease } from './worktree-baseline.js';
 
 import type { VerifiedLinkedWorktree } from './linked-worktrees.js';
 import type { WorkspaceCreateWorktreeRequest, WorkspaceRemoveWorktreeRequest } from './protocol.js';
 import type { WorkspaceRootIdentity } from './root-identity.js';
+import type { ManagedWorktreeBaseline, ManagedWorktreeCreationLease } from './worktree-baseline.js';
 
 const execFileAsync = promisify(execFile);
 const gitEnvironment = {
@@ -83,13 +86,19 @@ export class WorktreeLifecycle {
     source: WorkspaceRootIdentity,
     checkout: () => Promise<void>,
     signal?: AbortSignal,
-  ): Promise<void> {
+    // No production caller supplies this until the bridge can prove durable publication.
+    baselineLease?: ManagedWorktreeCreationLease,
+  ): Promise<ManagedWorktreeBaseline | undefined> {
+    const lease = baselineLease != null && validManagedWorktreeCreationLease(baselineLease)
+      ? { ...baselineLease }
+      : undefined;
     const common = await directory(join(source.path, '.git'));
     const base = join(source.path, '.worktrees');
     const root = join(base, request.worktree);
     const registrations = join(common.path, 'worktrees');
     const registration = join(registrations, request.worktree);
     let mutated = false;
+    let creation: Awaited<ReturnType<typeof bindCreatedWorktree>> | undefined;
     try {
       await this.metadata(common, async () => {
         if (!(await matchesWorkspaceRoot(source.path, source)) ||
@@ -110,6 +119,9 @@ export class WorktreeLifecycle {
         if (await absent(base)) await mkdir(base);
         // --no-guess-remote and an exact commit prevent branch creation or fetching.
         await this.git(source.path, ['worktree', 'add', '--no-checkout', '--detach', '--no-guess-remote', '--', root, request.commit]);
+        if (lease != null) {
+          creation = await bindCreatedWorktree(source, common, root, registration).catch(() => undefined);
+        }
       });
       await checkout();
       signal?.throwIfAborted();
@@ -117,6 +129,14 @@ export class WorktreeLifecycle {
       if (mutated) throw new WorkspaceToolError('Worktree creation interrupted; inspect the target and its Git registration before reset', 'COMMAND_UNAVAILABLE', true);
       if (error instanceof WorkspaceToolError) throw error;
       throw rejected('Cannot validate worktree creation or resolve the local commit');
+    }
+    if (creation == null || lease == null || signal?.aborted) return;
+    try {
+      await verifyLinkedWorktree(source.path, request.worktree, source);
+      const candidate = await stageWorktreeBaseline(creation, lease, request.commit);
+      if (!signal?.aborted) return candidate;
+    } catch {
+      // Advisory capture must not change the outcome of a successful checkout.
     }
   }
 
