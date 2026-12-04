@@ -751,3 +751,16 @@ for (const mode of ['validated', 'invalid', 'external finalizer'] as const) {
     }
   });
 }
+
+test('confirmed-stop recovery releases slot capacity but keeps the uncertain root fenced', async () => {
+  await register();
+  const pending = dispatch('a');
+  const running = (await store.lease(workerId, incarnationId, 1000, undefined, undefined, 0))!;
+  await store.acknowledgeLease(workerId, incarnationId, running.assignmentId, running.generation, running.leaseToken);
+  await store.recoverStoppedWorker(workerId, incarnationId);
+  await expect(pending).resolves.toMatchObject({ status: 'rejected' });
+  expect(await redis.exists(`codeapi:bridge:v1:worker:${workerId}:workspace-slots`)).toBe(0);
+  const fences = await redis.keys(`codeapi:bridge:v1:worker:${workerId}:workspace:*:quarantined`);
+  expect(fences).toHaveLength(1);
+  expect(await redis.get(fences[0])).toBe(`quarantined:${running.assignmentId}`);
+});

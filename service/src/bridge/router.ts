@@ -510,6 +510,23 @@ export function createBridgeRouter(options: BridgeRouterOptions): Router {
     }),
   );
 
+  router.post('/workers/:workerId/recover-stopped', adminAuth, asyncRoute(async (req, res) => {
+    const workerId = req.params.workerId;
+    const body = req.body;
+    if (!validWorkerId(workerId) || !configuredWorker(workerId) || !isRecord(body) ||
+      !validIncarnationId(body.incarnationId) || body.confirmStopped !== true) {
+      res.status(400).json({ error: 'Restart recovery requires the previous incarnation and explicit confirmation it stopped' });
+      return;
+    }
+    try {
+      await options.store.recoverStoppedWorker(workerId, body.incarnationId);
+      res.json({ protocolVersion: BRIDGE_PROTOCOL_VERSION, recovered: true });
+    } catch (error) {
+      if (!(error instanceof BridgeStoreError)) throw error;
+      res.status(409).json({ error: error.message, code: error.code });
+    }
+  }));
+
   router.get(
     '/workers/:workerId/status',
     adminAuth,
