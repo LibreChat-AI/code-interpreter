@@ -592,6 +592,7 @@ describe('paired bridge HTTP API', () => {
         'create_worktree',
         'remove_worktree',
       ],
+      supportedWorktreeOwnerScope: true,
       supportedWorkspaceWriteFileModes: ['replace', 'create'],
       supportedWorkspaceEditFileModes: ['single', 'batch'],
       supportedWorkspaceEditFileFeatures: [

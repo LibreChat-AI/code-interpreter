@@ -220,6 +220,7 @@ function workspaceCapabilitiesMatch(
 ): boolean {
   return (
     advertised.protocolVersion === executor.protocolVersion &&
+    advertised.worktreeOwnerScope === executor.worktreeOwnerScope &&
     advertised.operations.length === executor.operations.length &&
     advertised.operations.every(
       (operation, index) => operation === executor.operations[index],
@@ -353,6 +354,7 @@ function registrationCompatibleCapabilities(
     commandResultFeatures: _commandResultFeatures,
     commandFeatures: _commandFeatures,
     programmaticLanguages: _programmaticLanguages,
+    worktreeOwnerScope: _worktreeOwnerScope,
     ...compatibleWorkspaceTools
   } = workspaceTools;
   return {
@@ -457,6 +459,10 @@ function supportedWorkspaceCapabilities(
     (language) =>
       registration.supportedWorkspaceProgrammaticLanguages?.includes(language),
   );
+  const supportsWorktreeOwnerScope = desired.worktreeOwnerScope === true &&
+    registration.supportedWorktreeOwnerScope === true &&
+    workspaces.some((workspace) => workspace.workspaceScopes?.includes('git_linked_worktree') &&
+      workspace.operations?.includes('create_worktree'));
   const {
     writeFileModes: _writeFileModes,
     editFileModes: _editFileModes,
@@ -465,6 +471,7 @@ function supportedWorkspaceCapabilities(
     commandResultFeatures: _commandResultFeatures,
     commandFeatures: _commandFeatures,
     programmaticLanguages: _programmaticLanguages,
+    worktreeOwnerScope: _worktreeOwnerScope,
     ...compatibleDesired
   } = desired;
   return {
@@ -473,6 +480,7 @@ function supportedWorkspaceCapabilities(
       ...compatibleDesired,
       operations,
       workspaces,
+      ...(supportsWorktreeOwnerScope ? { worktreeOwnerScope: true } : {}),
       ...(operations.includes('write_file') && writeFileModes?.length
         ? { writeFileModes }
         : {}),
@@ -2021,6 +2029,9 @@ export class BridgeWorker {
           executionRequest,
           executionController.signal,
           { deadlineAtMs: localDeadlineAtMs,
+            ...(workspaceRequest.operation === 'create_worktree' && advertised.worktreeOwnerScope === true &&
+              typeof assignment.worktreeOwnerScope === 'string' && /^[a-f0-9]{64}$/.test(assignment.worktreeOwnerScope)
+              ? { worktreeOwnerScope: assignment.worktreeOwnerScope } : {}),
             ...(assignment.commandSettlementReserveMs == null ? {} : {
               commandDeadlineAtMs: localDeadlineAtMs - assignment.commandSettlementReserveMs,
             }),

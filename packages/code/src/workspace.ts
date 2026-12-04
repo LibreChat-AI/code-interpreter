@@ -124,8 +124,13 @@ export interface WorkspaceToolExecutor {
   execute(
     request: WorkspaceToolRequest,
     signal?: AbortSignal,
-    /** Local epoch ms after which the worker aborts this execution. Advisory work must finish well before it. */
-    context?: { deadlineAtMs?: number; commandDeadlineAtMs?: number },
+    context?: {
+      /** Local epoch ms after which the worker aborts this execution. Advisory work must finish well before it. */
+      deadlineAtMs?: number;
+      commandDeadlineAtMs?: number;
+      /** Trusted lease context only; absent for unscoped or non-create requests. */
+      worktreeOwnerScope?: string;
+    },
   ): Promise<WorkspaceToolResult>;
 }
 

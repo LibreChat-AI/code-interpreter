@@ -33,6 +33,7 @@ async function setup(
   lanes = false,
   detached = false,
   lifecycle?: 'explicit' | 'worker-only',
+  worktreeOwnerScope?: true,
 ): Promise<RedisWorkspaceRequests> {
   const operations: BridgeWorkspaceToolOperation[] = ['read_file', 'execute_command', 'list_files', 'search_text', 'preview_edit'];
   if (lifecycle) operations.push('create_worktree', 'remove_worktree');
@@ -40,7 +41,7 @@ async function setup(
     capabilities: {
       sandboxProfile: 'native-srt', statefulWorkspace: false, runtimes: ['bash'],
       ...(slots > 1 ? { workspaceLeaseSlots: slots, requiresReadyConfirmation: true } : {}),
-      workspaceTools: { protocolVersion: 1, operations,
+      workspaceTools: { protocolVersion: 1, operations, worktreeOwnerScope,
         workspaces: [
           {
             id: 'primary',
@@ -988,6 +989,50 @@ test.each(['active', 'completed', 'quarantined'].flatMap(state =>
       await settle(successor, false); await tick(requests);
       expect((await requests.get(owner, 'request-00000000002'))?.state).toBe('failed');
     }
+  },
+);
+
+test('only explicit creation leases carry the authenticated tenant and caller scope', async () => {
+  const create = { protocolVersion: 1, ...lane, operation: 'create_worktree', commit: 'a'.repeat(40) } as const;
+  const scopes: Array<string | undefined> = [];
+  for (const [tenantId, userId, source, request, expected] of [
+    ['tenant', 'first', 'librechat_jwt', create, true],
+    ['tenant', 'first', 'openid_reuse', { ...create, worktree: 'other-name' }, true],
+    ['tenant', 'second', 'librechat_jwt', create, true],
+    ['other', 'first', 'librechat_jwt', create, true],
+    ['local', 'first', 'none', create, false],
+    ['legacy', 'first', undefined, create, false],
+    ['tenant', 'shell', 'librechat_jwt', { ...lane, protocolVersion: 1, operation: 'execute_command', command: 'git worktree add example' }, false],
+    ['tenant', 'remove', 'librechat_jwt', { ...lane, protocolVersion: 1, operation: 'remove_worktree' }, false],
+  ] as const) {
+    // Reset disposable Redis so the same lane can be leased without fake cleanup.
+    await redis.flushall();
+    const requests = await setup(2, true, false, 'explicit', true);
+    const status = await requests.submit({ owner: { tenantId, userId, principalSource: source }, requestId, workerId,
+      requireTenantBinding: false, request, queueWaitMs: 300_000, executionTimeoutMs: 30_000 });
+    expect(status).not.toHaveProperty('worktreeOwnerScope');
+    await tick(requests);
+    const assignment = (await leaseAnySlot())!;
+    expect(assignment.request).toEqual(request);
+    if (expected) expect(assignment.worktreeOwnerScope).toMatch(/^[a-f0-9]{64}$/);
+    else expect(assignment).not.toHaveProperty('worktreeOwnerScope');
+    scopes.push(assignment.worktreeOwnerScope);
+  }
+  expect(scopes[0]).toBe(scopes[1]);
+  expect(new Set(scopes.slice(0, 4)).size).toBe(3);
+});
+
+test.each(['old worker', 'old queued record'] as const)(
+  'explicit creation still leases without scope for %s', async legacy => {
+    const requests = await setup(2, true, false, 'explicit', legacy === 'old worker' ? undefined : true);
+    const request = { protocolVersion: 1, ...lane, operation: 'create_worktree', commit: 'a'.repeat(40) } as const;
+    await requests.submit({ owner: { ...owner, principalSource: 'librechat_jwt' }, requestId, workerId,
+      requireTenantBinding: false, request, queueWaitMs: 300_000, executionTimeoutMs: 30_000 });
+    if (legacy === 'old queued record') await mutateRecord(record => { delete record.worktreeOwnerScope; });
+    await tick(requests);
+    const assignment = (await leaseAnySlot())!;
+    expect(assignment.request).toEqual(request);
+    expect(assignment).not.toHaveProperty('worktreeOwnerScope');
   },
 );
 

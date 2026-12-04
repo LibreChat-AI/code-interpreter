@@ -1210,6 +1210,13 @@ test('worktree lifecycle requests and results are bound to one named lane', () =
   assert.equal(isWorkspaceToolRequest({ ...remove, commit: create.commit }), false);
 });
 
+test('a caller cannot include bridge owner scope in a create request', () => {
+  assert.equal(isWorkspaceToolRequest({
+    protocolVersion: 1, workspaceId: 'project', worktree: 'lane', operation: 'create_worktree',
+    commit: 'a'.repeat(40), worktreeOwnerScope: 'b'.repeat(64),
+  }), false);
+});
+
 test('worktree lifecycle can only be explicitly advertised on linked workspaces', () => {
   const capabilities = {
     protocolVersion: 1,
@@ -1220,6 +1227,11 @@ test('worktree lifecycle can only be explicitly advertised on linked workspaces'
     ],
   };
   assert.equal(isValidBridgeWorkspaceToolCapabilities(capabilities), true);
+  assert.equal(isValidBridgeWorkspaceToolCapabilities({ ...capabilities, worktreeOwnerScope: true }), true);
+  assert.equal(isValidBridgeWorkspaceToolCapabilities({ ...capabilities, worktreeOwnerScope: false }), false);
+  assert.equal(isValidBridgeWorkspaceToolCapabilities({
+    ...capabilities, worktreeOwnerScope: true, workspaces: [capabilities.workspaces[1]],
+  }), false);
   assert.equal(isValidBridgeWorkspaceToolCapabilities({
     ...capabilities, workspaces: [{ id: 'ordinary', operations: ['remove_worktree'] }],
   }), false);

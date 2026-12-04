@@ -454,6 +454,8 @@ export interface BridgeWorkspaceToolCapabilities {
   protocolVersion: BridgeProtocolVersion;
   operations: BridgeWorkspaceToolOperation[];
   workspaces: BridgeWorkspaceDescriptor[];
+  /** Opt in to receiving authenticated owner scope on explicit creation leases. */
+  worktreeOwnerScope?: true;
   /** Omitted by legacy workers, which only accept replacement writes. */
   writeFileModes?: WorkspaceWriteFileMode[];
   /** Omitted by legacy workers, which only accept single exact replacements. */
@@ -1023,6 +1025,8 @@ export interface BridgeWorkerRegistrationResponse {
   leaseTtlMs: number;
   /** Operations this Code API can dispatch after the worker advertises them. */
   supportedWorkspaceToolOperations?: BridgeWorkspaceToolOperation[];
+  /** This bridge can bind a durable creation lease to its authenticated caller. */
+  supportedWorktreeOwnerScope?: true;
   /** Write modes this Code API can safely route to a capability-aware worker. */
   supportedWorkspaceWriteFileModes?: WorkspaceWriteFileMode[];
   /** Edit modes this Code API can safely route to a capability-aware worker. */
@@ -1155,6 +1159,8 @@ export interface BridgeAssignment<TBody = object> {
   /** Selected workspace for workspace-scoped programmatic execution. */
   workspaceId?: string;
   request: BridgeSandboxRequest<TBody> | WorkspaceToolRequest;
+  /** Bridge-derived principal scope for explicit creation, never caller request data. */
+  worktreeOwnerScope?: string;
 }
 
 export interface BridgeLeaseResponse<TBody = object> {
@@ -2353,6 +2359,14 @@ export function isValidBridgeWorkspaceToolCapabilities(
   ) {
     return false;
   }
+
+  if (capabilities.worktreeOwnerScope !== undefined && (
+    capabilities.worktreeOwnerScope !== true ||
+    !capabilities.operations.includes('create_worktree') ||
+    !capabilities.workspaces.some((workspace) =>
+      Array.isArray(workspace?.operations) && workspace.operations.includes('create_worktree') &&
+      Array.isArray(workspace.workspaceScopes) && workspace.workspaceScopes.includes('git_linked_worktree'))
+  )) return false;
 
   const workspaceIds = new Set<string>();
     return capabilities.workspaces.every(workspace => {

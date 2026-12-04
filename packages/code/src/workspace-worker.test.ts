@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { BridgeProtocolError } from './protocol.js';
-import type { WorkspaceExecuteCommandRequest, WorkspaceToolRequest } from './protocol.js';
+import type { BridgeWorkspaceToolCapabilities, WorkspaceExecuteCommandRequest, WorkspaceToolRequest } from './protocol.js';
 import { NativeProcessWorkspaceCommandSandbox } from './native-process.js';
 import { BridgeWorker, BridgeWorkspaceQuarantinedError } from './worker.js';
 import { SandboxWorkspaceTools, WorkspaceToolError } from './workspace.js';
@@ -3634,3 +3634,74 @@ test('native command timeout preserves leased settlement headroom', async () => 
   assert.ok(actualTimeout != null && actualTimeout > 0 && actualTimeout <= 1000);
   assert.equal(status, 'fulfilled');
 });
+
+for (const [workerOffered, bridgeOffered, operation, scope, expected] of [
+  [true, true, 'create_worktree', 'b'.repeat(64), true],
+  [true, true, 'create_worktree', 'malformed', false],
+  [true, true, 'create_worktree', undefined, false],
+  [true, true, 'remove_worktree', 'b'.repeat(64), false],
+  [false, true, 'create_worktree', 'b'.repeat(64), false],
+  [true, false, 'create_worktree', 'b'.repeat(64), false],
+] as const) {
+  test(`worker passes owner scope only on negotiated explicit creation (${workerOffered}/${bridgeOffered}/${operation}/${scope?.length})`, async () => {
+    const workspaceTools: BridgeWorkspaceToolCapabilities = {
+      protocolVersion: 1,
+      operations: ['read_file', 'create_worktree', 'remove_worktree'],
+      workspaces: [{ id: 'primary', workspaceScopes: ['git_linked_worktree'],
+        operations: ['read_file', 'create_worktree', 'remove_worktree'] }],
+      ...(workerOffered ? { worktreeOwnerScope: true } : {}),
+    };
+    const calls: string[] = [];
+    const registrations: BridgeWorkspaceToolCapabilities[] = [];
+    const guard = mutationQuarantine(undefined, () => calls.push('arm'), () => calls.push('clear'));
+    const worker = new BridgeWorker({
+      codeApiUrl: 'https://code.example/v1', token: 'worker-secret', workerId: 'vm-1', incarnationId,
+      sandboxEndpoint: 'http://127.0.0.1:2000/api/v2',
+      capabilities: { sandboxProfile: 'native-srt', statefulWorkspace: false, runtimes: [],
+        workspaceTools, workspaceLeaseSlots: 2, requiresReadyConfirmation: true },
+      workspaceQuarantines: new Map([['primary', guard]]),
+      linkedWorktreeQuarantineResolver: () => guard,
+      linkedWorktreeNames: async () => [],
+      workspaceTools: { capabilities: workspaceTools, mutationFailuresAreAtomic: true,
+        async execute(request, _signal, context) {
+          assert.equal(context?.worktreeOwnerScope, expected ? scope : undefined);
+          assert.ok(!Object.hasOwn(request, 'worktreeOwnerScope'));
+          assert.ok(request.operation === 'create_worktree' || request.operation === 'remove_worktree');
+          calls.push('execute');
+          return request;
+        },
+      },
+      fetchImpl: async (input, init) => {
+        const action = new URL(String(input)).pathname.split('/').at(-1);
+        if (action === 'register') {
+          registrations.push(JSON.parse(String(init?.body)).capabilities.workspaceTools);
+          return Response.json({ protocolVersion: 1, workerId: 'vm-1', incarnationId,
+            registrationGeneration: 1, registeredAt: new Date().toISOString(), leaseTtlMs: 60_000,
+            workspaceLeaseSlots: 2, supportedWorkspaceToolOperations: workspaceTools.operations,
+            supportedWorkspaceScopes: ['git_linked_worktree'], ...(bridgeOffered ? { supportedWorktreeOwnerScope: true } : {}),
+          });
+        }
+        if (action === 'settle') {
+          const settlement = JSON.parse(String(init?.body));
+          assert.equal(settlement.status, 'fulfilled');
+          assert.ok(!JSON.stringify(settlement).includes('worktreeOwnerScope'));
+          calls.push('settle');
+        }
+        if (action === 'workspace-cleanup') calls.push('cleanup');
+        return Response.json({ protocolVersion: 1, accepted: true, ready: true, cancelled: false });
+      },
+    });
+    await worker.register();
+    assert.equal(registrations[0]?.worktreeOwnerScope, undefined);
+    assert.equal(registrations.at(-1)?.worktreeOwnerScope, workerOffered && bridgeOffered ? true : undefined);
+    const target = { protocolVersion: 1, workspaceId: 'primary', worktree: 'lane' } as const;
+    await worker.executeAndSettle({
+      protocolVersion: 1, assignmentId: 'assignment-1', workerId: 'vm-1', incarnationId,
+      generation: 4, leaseToken: 'lease-token-that-is-long-enough-for-testing',
+      expiresAt: new Date(Date.now() + 5_000).toISOString(), executionKind: 'workspace_tool',
+      workspaceLeaseSlot: 0, worktreeOwnerScope: scope,
+      request: operation === 'create_worktree' ? { ...target, operation, commit: 'a'.repeat(40) } : { ...target, operation },
+    });
+    assert.deepEqual(calls, ['arm', 'execute', 'settle', 'clear', 'cleanup']);
+  });
+}
