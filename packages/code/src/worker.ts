@@ -116,6 +116,7 @@ export interface WorkspaceMutationQuarantine {
    * owns is in flight, not left behind, and does not make the workspace unavailable.
    */
   assertAvailable(isLive?: (assignmentId: string) => boolean): Promise<void>;
+  hasMarker?(assignmentId: string): Promise<boolean>;
   arm(reason: string, assignmentId?: string): Promise<void>;
   clear(assignmentId?: string): Promise<void>;
   quarantine(
@@ -2017,7 +2018,11 @@ export class BridgeWorker {
         payload = await this.options.workspaceTools.execute(
           executionRequest,
           executionController.signal,
-          { deadlineAtMs: localDeadlineAtMs },
+          { deadlineAtMs: localDeadlineAtMs,
+            ...(assignment.commandSettlementReserveMs == null ? {} : {
+              commandDeadlineAtMs: localDeadlineAtMs - assignment.commandSettlementReserveMs,
+            }),
+          },
         );
         if (
           workspaceRequest.operation === 'list_files' &&
@@ -2468,13 +2473,17 @@ export class BridgeWorker {
     signal?: AbortSignal,
   ): Promise<void> {
     try {
+      const durable = !this.assignmentDetached(assignment) && await (async () => {
+        try { return await (await this.workspaceGuard(assignment))?.hasMarker?.(assignment.assignmentId) === true; }
+        catch { return false; }
+      })();
       await this.reportWorkspaceOwnership(assignment, 'quarantine', signal);
       this.undeliveredQuarantineReceipts.delete(assignment.assignmentId);
       // Redis now owns scheduling exclusion for this exact fenced workspace.
       // Keep the on-disk integrity guard, but do not retain a second, unresettable
       // in-memory fence after an authenticated operator clears the remote one.
       // Detached receipts only fence the detached command, not its worktree.
-      if (!this.assignmentDetached(assignment)) {
+      if (durable) {
         const workspace = this.assignmentWorkspaceId(assignment);
         if (workspace != null) this.quarantinedWorkspaces.delete(workspace);
       }

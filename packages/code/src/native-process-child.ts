@@ -92,6 +92,7 @@ process.on('message', async (raw: unknown) => {
     workspaceId?: string;
     credentials?: Record<string, string>;
     wrappedCommand?: string;
+    commandDeadlineAtMs?: number;
     programmaticShellPath?: string;
     programmaticJqPath?: string;
   };
@@ -137,7 +138,7 @@ process.on('message', async (raw: unknown) => {
       credentials = message.credentials ?? {};
       wrappedCommand = message.wrappedCommand;
       mutationStarted = true;
-      result = await sandbox.execute(message.request, active.controller.signal);
+      result = await sandbox.execute(message.request, active.controller.signal, { commandDeadlineAtMs: message.commandDeadlineAtMs });
     } else if (
       message.type === 'programmatic' &&
       sandbox &&
