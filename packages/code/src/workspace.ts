@@ -125,7 +125,7 @@ export interface WorkspaceToolExecutor {
     request: WorkspaceToolRequest,
     signal?: AbortSignal,
     /** Local epoch ms after which the worker aborts this execution. Advisory work must finish well before it. */
-    context?: { deadlineAtMs?: number },
+    context?: { deadlineAtMs?: number; commandDeadlineAtMs?: number },
   ): Promise<WorkspaceToolResult>;
 }
 
@@ -143,6 +143,7 @@ export interface WorkspaceCommandSandbox {
   execute(
     request: WorkspaceExecuteCommandRequest,
     signal?: AbortSignal,
+    context?: { commandDeadlineAtMs?: number },
   ): Promise<unknown>;
 }
 
@@ -2654,6 +2655,7 @@ export class SandboxWorkspaceTools implements WorkspaceToolExecutor {
   async execute(
     request: WorkspaceToolRequest,
     signal?: AbortSignal,
+    context?: { deadlineAtMs?: number; commandDeadlineAtMs?: number },
   ): Promise<WorkspaceToolResult> {
     if (!isWorkspaceToolRequest(request)) {
       throw new WorkspaceToolError(
@@ -2662,7 +2664,7 @@ export class SandboxWorkspaceTools implements WorkspaceToolExecutor {
       );
     }
     if (request.operation !== 'execute_command') {
-      return this.options.workspaceTools.execute(request, signal);
+      return this.options.workspaceTools.execute(request, signal, context);
     }
     if (request.environmentAction) {
       throw new WorkspaceToolError('Environment action was not resolved by this worker', 'INVALID_REQUEST');
@@ -2684,7 +2686,7 @@ export class SandboxWorkspaceTools implements WorkspaceToolExecutor {
     }
     let result: unknown;
     try {
-      result = await this.options.commandSandbox.execute(request, signal);
+      result = await this.options.commandSandbox.execute(request, signal, context);
     } catch (error) {
       if (error instanceof WorkspaceToolError) {
         if (

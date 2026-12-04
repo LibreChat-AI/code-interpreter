@@ -385,6 +385,7 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
   async execute(
     request: WorkspaceExecuteCommandRequest,
     signal?: AbortSignal,
+    context?: { commandDeadlineAtMs?: number },
   ): Promise<WorkspaceExecuteCommandResult> {
     if (
       !isWorkspaceToolRequest(request) ||
@@ -397,7 +398,7 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
     }
     if (this.active || this.closing || this.failed)
       throw this.unavailable(false);
-    const active = this.executeOnce(request, signal);
+    const active = this.executeOnce(request, signal, context?.commandDeadlineAtMs);
     this.active = active;
     try {
       return await active;
@@ -544,6 +545,7 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
   private async executeOnce(
     request: WorkspaceExecuteCommandRequest,
     signal?: AbortSignal,
+    commandDeadlineAtMs?: number,
   ): Promise<WorkspaceExecuteCommandResult> {
     if (signal?.aborted)
             throw new WorkspaceToolError(
@@ -584,10 +586,12 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
             false, false, diagnostic,
           );
     }
+    const remaining = commandDeadlineAtMs == null ? Infinity : commandDeadlineAtMs - Date.now();
+    if (remaining < 1) throw new WorkspaceToolError('Command deadline elapsed before dispatch', 'COMMAND_TIMEOUT');
     const result = await this.rpc(
       'execute',
-      { request, credentials, wrappedCommand },
-      (request.timeoutMs ?? 30_000) + 5_000,
+      { request, credentials, wrappedCommand, commandDeadlineAtMs },
+      Math.min(request.timeoutMs ?? 30_000, remaining) + 5_000,
       true,
       signal,
     );

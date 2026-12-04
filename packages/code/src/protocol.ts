@@ -19,6 +19,8 @@ export const BRIDGE_WORKSPACE_LIST_MAX_RESULTS = 500;
 export const BRIDGE_WORKSPACE_COMMAND_MAX_BYTES = 32 * 1024;
 export const BRIDGE_WORKSPACE_COMMAND_DEFAULT_TIMEOUT_MS = 30_000;
 export const BRIDGE_WORKSPACE_COMMAND_MAX_TIMEOUT_MS = 5 * 60_000;
+/** Reserve within the assignment budget for native process cleanup and result settlement. */
+export const BRIDGE_WORKSPACE_COMMAND_SETTLEMENT_RESERVE_MS = 5_000;
 export const BRIDGE_WORKSPACE_COMMAND_DEFAULT_OUTPUT_BYTES = 256 * 1024;
 export const BRIDGE_WORKSPACE_COMMAND_MAX_OUTPUT_BYTES = 1024 * 1024;
 export const BRIDGE_WORKSPACE_COMMAND_SIGNAL_MAX_LENGTH = 32;
@@ -1146,6 +1148,8 @@ export interface BridgeAssignment<TBody = object> {
   expiresAt: string;
   /** Server-calculated execution budget at lease time; avoids VM clock skew. */
   remainingMs?: number;
+  /** Reserved time before lease expiry for command cleanup and settlement. */
+  commandSettlementReserveMs?: number;
   runtimeSessionId?: string;
   executionKind?: 'sandbox' | 'workspace_tool' | 'workspace_programmatic';
   /** Selected workspace for workspace-scoped programmatic execution. */

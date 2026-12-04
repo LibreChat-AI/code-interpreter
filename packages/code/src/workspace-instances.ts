@@ -144,9 +144,10 @@ export class GitWorktreeWorkspaceTools implements WorkspaceToolExecutor {
   async execute(
     request: WorkspaceToolRequest,
     signal?: AbortSignal,
+    context?: Parameters<WorkspaceToolExecutor['execute']>[2],
   ): Promise<WorkspaceToolResult> {
     if (!request.workspaceInstanceId) {
-      return await this.options.delegate.execute(request, signal);
+      return await this.options.delegate.execute(request, signal, context);
     }
     if (
       request.operation === 'read_file' &&
@@ -154,7 +155,7 @@ export class GitWorktreeWorkspaceTools implements WorkspaceToolExecutor {
     ) {
       const { workspaceInstanceId: _workspaceInstanceId, ...sourceRequest } =
         request;
-      return await this.options.delegate.execute(sourceRequest, signal);
+      return await this.options.delegate.execute(sourceRequest, signal, context);
     }
     const { workspaceInstanceId, ...baseRequest } = request;
     const source = this.options.sources.get(request.workspaceId);
@@ -183,6 +184,7 @@ export class GitWorktreeWorkspaceTools implements WorkspaceToolExecutor {
         await this.options.commandPool.execute(
           isolatedRequest as WorkspaceExecuteCommandRequest,
           signal,
+          context,
         ),
         request.workspaceId,
       );
