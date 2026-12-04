@@ -702,7 +702,7 @@ export class RedisBridgeStore {
       }
       const workspace = assignment == null ? undefined : assignmentWorkspace(assignment);
       keys.push(assignmentKey(id), settlementKey(id), assignmentDeadlineKey(id), cancellationKey(id),
-        workspace == null ? `${assignmentKey(id)}:no-workspace` : workspaceQuarantineKey(workerId, workspace));
+        workspace == null ? `${assignmentKey(id)}:no-workspace` : workspaceQuarantineKey(workerId, workspace), `${assignmentKey(id)}:stopped-recovery`);
       args.push(id, raw ?? '', workspace == null ? '0' : '1', JSON.stringify({
         protocolVersion: BRIDGE_PROTOCOL_VERSION, incarnationId,
         generation: assignment?.generation, leaseToken: assignment?.leaseToken,
@@ -710,7 +710,9 @@ export class RedisBridgeStore {
       }));
     }
     const accepted = await boundedCommand(this.redis.eval([
-      "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end",
+      "local current = redis.call('GET', KEYS[1])",
+      "if current and current ~= ARGV[1] then return 0 end",
+      "if not current and (ARGV[2] == '' or redis.call('EXISTS', KEYS[6]) == 1 or redis.call('GET', KEYS[3]) ~= ARGV[1]) then return 0 end",
       "if (redis.call('GET', KEYS[2]) or '') ~= ARGV[2] then return 0 end",
       "if ARGV[2] ~= '' and redis.call('GET', KEYS[3]) ~= ARGV[1] then return 0 end",
       'local n = tonumber(ARGV[4])',
@@ -729,16 +731,17 @@ export class RedisBridgeStore {
       '  if count ~= n then return 0 end',
       "elseif redis.call('EXISTS', KEYS[4]) == 1 then return 0 end",
       'for i = 0, n-1 do',
-      "  if (redis.call('GET', KEYS[8+i*5]) or '') ~= ARGV[6+i*4] then return 0 end",
+      "  if (redis.call('GET', KEYS[8+i*6]) or '') ~= ARGV[6+i*4] then return 0 end",
       'end',
       "redis.call('SET', KEYS[5], '1')",
       'for i = 0, n-1 do',
-      '  local k = 8+i*5',
+      '  local k = 8+i*6',
       '  local a = 5+i*4',
       // No confirmed local cleanup: preserve the root fence even if the result won.
       "  if ARGV[a+2] == '1' and redis.call('GET', KEYS[k+4]) == ARGV[a] then",
       "    redis.call('SET', KEYS[k+4], 'quarantined:' .. ARGV[a])",
       '  end',
+      "  if redis.call('EXISTS', KEYS[k+1]) == 1 then redis.call('SET', KEYS[k+5], '1', 'EX', 86400) end",
       "  if ARGV[a+1] ~= '' then redis.call('SET', KEYS[k+1], ARGV[a+3], 'EX', 86400, 'NX') end",
       "  redis.call('SET', KEYS[k+3], '1', 'EX', 86400)",
       "  redis.call('DEL', KEYS[k+2])",
@@ -2670,6 +2673,9 @@ export class RedisBridgeStore {
     const script = [
       "if redis.call('EXISTS', KEYS[#KEYS]) == 1 then return -3 end",
       'local keyCount = tonumber(ARGV[10])',
+      ...(guard != null ? [] : assignment.workspaceLeaseSlot === undefined
+        ? ["if redis.call('GET', KEYS[#KEYS-1]) ~= ARGV[4] then return -4 end"]
+        : [`if redis.call('HGET', KEYS[#KEYS-1], 'a:${assignment.workspaceLeaseSlot}') ~= ARGV[4] or redis.call('HGET', KEYS[#KEYS-1], 'i:${assignment.workspaceLeaseSlot}') ~= ARGV[1] then return -4 end`]),
       ...(guard == null ? [] : [
         ...durableAdmissionFence('KEYS[keyCount + 1]', 'KEYS[keyCount + 2]', 'ARGV[11]', -2),
         ...(assignment.workspaceLeaseSlot === undefined
@@ -2793,6 +2799,7 @@ export class RedisBridgeStore {
     if (guard != null) keys.push(guard.key, guard.claimKey,
       assignment.workspaceLeaseSlot === undefined ? lockKey(assignment.workerId)
         : `${workerKey(assignment.workerId)}:workspace-slots`);
+    if (guard == null) keys.push(assignment.workspaceLeaseSlot === undefined ? lockKey(assignment.workerId) : `${workerKey(assignment.workerId)}:workspace-slots`);
     keys.push(BRIDGE_DRAIN_KEY);
     const result = await this.redis.eval(
       script,
@@ -2812,6 +2819,7 @@ export class RedisBridgeStore {
       guard == null ? ttlSeconds : assignmentOutcomeTtlSeconds(assignment),
       this.detachedFenceTtlSeconds(assignment),
     );
+    if (Number(result) === -4) throw new BridgeStoreError('ASSIGNMENT_FENCED', 'Bridge assignment reservation was revoked before enqueue');
     if (Number(result) === -3) throw new BridgeDrainError();
     if (Number(result) === -1) {
       throw new BridgeStoreError(
@@ -2945,6 +2953,10 @@ export class RedisBridgeStore {
       ...(durableKey == null ? [] : [
         'if redis.call(\'EXISTS\', KEYS[2]) == 1 then return 1 end',
       ]),
+      "if redis.call('GET', KEYS[1]) == 'quarantined:' .. ARGV[1] and redis.call('EXISTS', KEYS[#KEYS]) == 1 then",
+      ...(durableKey == null ? [] : ["  redis.call('SET', KEYS[2], '1', 'PX', 86400000)"]),
+      '  return 1',
+      'end',
       "if redis.call('GET', KEYS[1]) == ARGV[1] then",
       ...(durableKey == null
         ? ['  return redis.call(\'DEL\', KEYS[1])']
@@ -2960,9 +2972,10 @@ export class RedisBridgeStore {
       await boundedCommand(
         this.redis.eval(
           script,
-          durableKey == null ? 1 : 2,
+          durableKey == null ? 2 : 3,
           workspaceQuarantineKey(assignment.workerId, runtimeSessionId),
           ...(durableKey == null ? [] : [`${durableKey}:committed:${assignment.assignmentId}`]),
+          `${assignmentKey(assignment.assignmentId)}:stopped-recovery`,
           assignment.assignmentId,
         ),
         // Once settlement wins, caller cancellation must not prevent its

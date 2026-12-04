@@ -1783,7 +1783,7 @@ describe('RedisBridgeStore', () => {
     await started;
     redis.eval = ((...args: Parameters<Redis['eval']>) => {
       if (
-        Number(args[1]) === 1 &&
+        Number(args[1]) === 2 &&
         String(args[0]).includes("return redis.call('DEL', KEYS[1])")
       ) {
         return new Promise<never>(() => {});
@@ -2274,6 +2274,7 @@ test('confirmed-stop recovery fences an old worker without waiting for its lock 
   await store.acknowledgeLease(workerId, incarnationId, assignment.assignmentId, assignment.generation, assignment.leaseToken);
   const replacement = { ...registration, incarnationId: 'incarnation-replacement' };
   await expect(store.register(replacement)).rejects.toMatchObject({ code: 'WORKER_BUSY' });
+  await redis.del(`codeapi:bridge:v1:worker:${workerId}`, `codeapi:bridge:v1:worker:${workerId}:incarnation`);
   await store.recoverStoppedWorker(workerId, incarnationId);
   await store.register(replacement);
   await expect(pending).resolves.toMatchObject({ status: 'rejected', error: expect.stringContaining('Do not replay') });
@@ -2293,4 +2294,51 @@ test('confirmed-stop recovery fences an old worker without waiting for its lock 
   expect((await store.lease(workerId, replacement.incarnationId, 1000))?.incarnationId).toBe(replacement.incarnationId);
   controller.abort();
   await expect(healthy).rejects.toMatchObject({ code: 'ASSIGNMENT_EXPIRED' });
+});
+
+test('recovery preserves an accepted fulfillment while finalization is paused', async () => {
+  const workerId = 'restart-finalizing';
+  await store.register({ protocolVersion: 1, workerId, incarnationId, capabilities: { statefulWorkspace: true, sandboxProfile: 'nsjail', runtimes: ['bash'] } });
+  let finish!: () => void;
+  let enter!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const paused = new Promise<void>(resolve => { finish = resolve; });
+  const pending = store.dispatch({ workerId, runtimeSessionId: 'root', body: { language: 'bash' } as t.PayloadBody, headers: {},
+    deadlineAtMs: Date.now() + 5000, signal: new AbortController().signal,
+    finalize: async outcome => { enter(); await paused; return outcome; },
+  });
+  const assignment = (await store.lease(workerId, incarnationId, 1000))!;
+  const { assignmentId, generation, leaseToken } = assignment;
+  await store.acknowledgeLease(workerId, incarnationId, assignmentId, generation, leaseToken);
+  await store.settle(workerId, assignmentId, { protocolVersion: 1, incarnationId, generation, leaseToken,
+    status: 'fulfilled', result: { language: 'bash', version: '5.2.0', session_id: 'result', files: [] },
+  });
+  await entered;
+  try { await store.recoverStoppedWorker(workerId, incarnationId); } finally { finish(); }
+  await expect(pending).resolves.toMatchObject({ status: 'fulfilled' });
+  const [fence] = await redis.keys(`codeapi:bridge:v1:worker:${workerId}:workspace:*:quarantined`);
+  expect(await redis.get(fence)).toBe(`quarantined:${assignmentId}`);
+});
+
+test('a dispatcher whose reservation was recovered cannot enqueue on a replacement', async () => {
+  const workerId = 'restart-before-enqueue';
+  const registration = { protocolVersion: BRIDGE_PROTOCOL_VERSION, workerId, incarnationId,
+    capabilities: { statefulWorkspace: false, sandboxProfile: 'nsjail', runtimes: [] },
+  };
+  await store.register(registration);
+  const replacement = { ...registration, incarnationId: 'incarnation-replacement' };
+  let intercepted = false;
+  redis.eval = (async (...args: Parameters<Redis['eval']>) => {
+    if (!intercepted && String(args[0]).includes("redis.call('RPUSH'")) {
+      intercepted = true;
+      await store.recoverStoppedWorker(workerId, incarnationId);
+      await store.register(replacement);
+    }
+    return redisEval(...args);
+  }) as Redis['eval'];
+  await expect(store.dispatch({ workerId, body: { language: 'bash' } as t.PayloadBody, headers: {},
+    deadlineAtMs: Date.now() + 5000, signal: new AbortController().signal,
+  })).rejects.toMatchObject({ code: 'ASSIGNMENT_FENCED' });
+  expect(intercepted).toBe(true);
+  expect(await store.lease(workerId, replacement.incarnationId, 0)).toBeUndefined();
 });
