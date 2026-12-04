@@ -27,13 +27,16 @@ import {
     workspaceIsolationKey,
     workspaceIsolationParent,
 } from '../../../packages/code/src/protocol';
-import type { BridgeWorkerBinding } from './pairing';
+import type { BridgeWorkerBinding, RedisBridgePairingStore } from './pairing';
+import { credentialDigestKey, workerIdentityKey } from './pairing';
 import logger from '../logger';
 import { hasLaneGit, laneGitPolicy } from './lane-git';
 import { BridgeAdmissionQueue, durableAdmissionFence, durableQueuedClaimFence } from './admission';
 import type { DurableWorkspaceGuard } from './admission';
 import { BridgeWorkspaceSlots } from './slots';
 import type { CheckpointCandidate, CheckpointContext } from './checkpoint';
+import type { CheckpointProof, CheckpointProofDurability, CheckpointProofRequest } from './checkpoint-proof';
+import { readCheckpointProof } from './checkpoint-proof';
 import { checkpointTransition, isCheckpointDigest, readCheckpointAdmission } from './checkpoint';
 import type { StoredWorkspaceRequest } from '../workspace-tools/requests';
 
@@ -607,6 +610,7 @@ export class RedisBridgeStore {
     private readonly detachedCommandsEnabled = true,
     /** Internal proof transitions only; not wired to deployment configuration or negotiation. */
     private readonly checkpointProofEnabled = false,
+    private readonly checkpointProofDurability?: CheckpointProofDurability,
   ) {
     if (
       !Number.isSafeInteger(maxWorkspaceLeaseSlots) ||
@@ -2415,6 +2419,36 @@ export class RedisBridgeStore {
       false,
       checkpointCandidate,
     );
+  }
+
+  get checkpointProofRetrievalEnabled(): boolean {
+    return this.checkpointProofEnabled && this.checkpointProofDurability != null;
+  }
+
+  async checkpointProof(
+    workerId: string,
+    assignmentId: string,
+    request: CheckpointProofRequest,
+    authorization: Awaited<ReturnType<RedisBridgePairingStore['authorize']>>,
+  ): Promise<CheckpointProof> {
+    const durability = this.checkpointProofDurability;
+    if (!this.checkpointProofEnabled || durability == null || authorization.workerId !== workerId ||
+      authorization.identityId == null || authorization.binding == null || !/^durable-[A-Za-z0-9_-]{24}$/.test(assignmentId)) {
+      return { state: 'unavailable' };
+    }
+    return readCheckpointProof(this.redis, workspaceFenceReceiptKey(assignmentId), request, assignmentId,
+      durability, this.redisCommandTimeoutMs, raw => {
+        if (raw.metadata == null || raw.epoch !== request.epoch) return;
+        const receipt = JSON.parse(raw.metadata) as AssignmentOwnership | null;
+        if (receipt == null || receipt.workerId !== workerId || receipt.assignmentId !== assignmentId ||
+          receipt.incarnationId !== request.originalIncarnationId || receipt.generation !== request.generation ||
+          receipt.workspaceLeaseSlot !== request.slot || receipt.workerIdentityId !== authorization.identityId) return;
+        const admission = readCheckpointAdmission(raw.checkpointAdmissionV1, raw.epoch);
+        if (admission == null || admission.pairingGeneration !== String(authorization.pairingGeneration) ||
+          admission.tenantId !== authorization.binding?.tenantId) return;
+        return this.checkpointContext(receipt, raw);
+      }, [incarnationFenceKey(workerId, request.incarnationId), quarantineKey(workerId, request.incarnationId),
+        workerIdentityKey(workerId), credentialDigestKey(authorization.credentialId)], authorization.activeCredentialId);
   }
 
   private checkpointContext(
