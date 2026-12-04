@@ -3,11 +3,12 @@ import { lstat, open, realpath } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 
 import { lstat as rootedLstat, readdir, rmdir, unlink, withWorkspaceRoot } from './root-access.js';
-import { isValidLinkedWorktreeName } from './protocol.js';
+import { isValidLinkedWorktreeName, isWorkspaceToolRequest } from './protocol.js';
 import {
   captureWorkspaceRootIdentity,
   matchesWorkspaceRoot,
 } from './root-identity.js';
+import type { WorktreeLifecycle } from './worktree-lifecycle.js';
 import { LocalWorkspaceTools, WorkspaceToolError } from './workspace.js';
 
 import type { NativeWorkspaceCommandPool } from './native-pool.js';
@@ -75,6 +76,7 @@ export interface VerifiedLinkedWorktree {
 
 export interface LinkedWorktreeWorkspaceToolsOptions {
   commandPool?: NativeWorkspaceCommandPool;
+  lifecycle?: WorktreeLifecycle;
   delegate: WorkspaceToolExecutor;
   /** Called with each verified lane root, e.g. to route credentials for its repository. */
   onResolve?: (workspaceId: string, root: string) => void;
@@ -301,12 +303,27 @@ export class LinkedWorktreeWorkspaceTools implements WorkspaceToolExecutor, Link
 
   constructor(private readonly options: LinkedWorktreeWorkspaceToolsOptions) {
     this.mutationFailuresAreAtomic = options.delegate.mutationFailuresAreAtomic;
+    const base = options.delegate.capabilities;
+    const lifecycle = ['create_worktree', 'remove_worktree'] as const;
+    const eligible = (id: string): boolean => {
+      const source = options.sources.get(id);
+      return options.lifecycle != null && options.commandPool != null &&
+        source?.writable === true && source.identity != null && source.command != null;
+    };
+    const enabled = base.workspaces.some(({ id }) => eligible(id));
     this.capabilities = {
-      ...options.delegate.capabilities,
-      workspaces: options.delegate.capabilities.workspaces.map((workspace) => ({
+      ...base,
+      operations: enabled ? [...base.operations, ...lifecycle] : base.operations,
+      workspaces: base.workspaces.map((workspace) => ({
         ...workspace,
         ...(options.sources.has(workspace.id)
           ? { workspaceScopes: ['git_linked_worktree' as const] }
+          : {}),
+        ...(enabled
+          ? { operations: [
+            ...(workspace.operations ?? base.operations),
+            ...(eligible(workspace.id) ? lifecycle : []),
+          ] }
           : {}),
       })),
     };
@@ -592,7 +609,80 @@ export class LinkedWorktreeWorkspaceTools implements WorkspaceToolExecutor, Link
     return reservation.value;
   }
 
+  private async runLifecycle(
+    request: Extract<WorkspaceToolRequest, { operation: 'create_worktree' | 'remove_worktree' }>,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceToolResult> {
+    const { workspaceId, worktree } = request;
+    const source = this.options.sources.get(workspaceId);
+    const lifecycle = this.options.lifecycle;
+    if (!lifecycle || !source?.writable || !source.command || !source.identity) {
+      throw rejected('Worktree lifecycle is unavailable for this workspace');
+    }
+    const identity = source.identity;
+    const pool = this.options.commandPool;
+    if (!pool) throw rejected('Worktree lifecycle requires a native command pool');
+    const internalId = linkedWorktreeWorkspaceId(workspaceId, worktree);
+    const reservation = await this.whileIdle(workspaceId, worktree, async () => {
+      const execute = async (command: string): Promise<string> => {
+        signal?.throwIfAborted();
+        const { lane, internalId } = await this.resolveLane(workspaceId, worktree, undefined);
+        await this.registerCommandRoot(internalId, lane, source);
+        const result = await pool.execute({
+          protocolVersion: 1, operation: 'execute_command', workspaceId: internalId, command,
+        }, signal);
+        if (result.exitCode !== 0 || result.truncated || result.timedOut) {
+          throw rejected('The sandbox could not verify or populate the worktree');
+        }
+        return result.stdout;
+      };
+      if (request.operation === 'create_worktree') {
+        await lifecycle.create(request, identity, async () => {
+          // This input has already passed the wire validator: a full hex object ID.
+          if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(request.commit)) {
+            throw rejected('Invalid worktree commit');
+          }
+          const result = await execute(
+            `export GIT_NO_LAZY_FETCH=1; git --no-replace-objects -c core.hooksPath=/dev/null -c core.fsmonitor=false read-tree --reset -u ${request.commit} && git rev-parse --verify HEAD`,
+          );
+          if (result.trim() !== request.commit) throw rejected('Created worktree has an unexpected HEAD');
+          await verifyLinkedWorktree(source.root, worktree, identity);
+        }, signal);
+      } else {
+        const lane = await verifyLinkedWorktree(source.root, worktree, identity);
+        await lifecycle.remove(request, lane, async () => {
+          const status = await execute([
+            'export GIT_NO_LAZY_FETCH=1',
+            'set -o pipefail',
+            // Ignore flags and submodule contents can hide local changes from status.
+            "git ls-files -v --stage | awk '/^[a-zS] |^. 160000 / { found = 1 } END { if (found) print \"hidden-index-state\" }'",
+            'git --no-optional-locks -c core.fsmonitor=false -c core.untrackedCache=false status --porcelain=v1 --untracked-files=all --ignored --ignore-submodules=none',
+          ].join(' && '));
+          if (status !== '') throw rejected('Worktree has changes or untracked files, including ignored files');
+          const head = await execute('git for-each-ref --count=1 --contains=HEAD --format="%(objectname)"');
+          if (!head.trim()) throw rejected('Worktree HEAD is not reachable from a Git ref');
+          for (const name of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-apply', 'rebase-merge', 'sequencer', 'BISECT_START', 'index.lock']) {
+            if (!(await missing(join(lane.commonGitDir, 'worktrees', worktree, name)))) {
+              throw rejected('Worktree has an in-progress Git operation');
+            }
+          }
+          // Release the target's sandbox mounts. A failed close must stop removal.
+          await pool.unregisterRoot(internalId);
+          this.commandRoots.delete(internalId);
+        }, signal);
+      }
+      this.touch(linkedWorktreeWorkspaceId(workspaceId, worktree));
+      return request;
+    });
+    if (!reservation.ran) throw rejected('Worktree or checkout is busy; retry the lifecycle operation after it settles');
+    return reservation.value;
+  }
+
   async execute(request: WorkspaceToolRequest, signal?: AbortSignal): Promise<WorkspaceToolResult> {
+    if (request.operation === 'create_worktree' || request.operation === 'remove_worktree') {
+      if (!isWorkspaceToolRequest(request)) throw rejected('Invalid worktree lifecycle request');
+      return await this.runLifecycle(request, signal);
+    }
     if (request.worktree == null) {
       const source = this.options.sources.get(request.workspaceId);
       const name = process.platform === 'linux' ? removalName(request) : undefined;

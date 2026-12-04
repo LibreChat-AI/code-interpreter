@@ -7,6 +7,8 @@ import { promisify } from 'node:util';
 import test from 'node:test';
 
 import { LinkedWorktreeWorkspaceTools, verifyLinkedWorktree } from './linked-worktrees.js';
+import { NativeWorkspaceCommandPool } from './native-pool.js';
+import { WorktreeLifecycle } from './worktree-lifecycle.js';
 import { NativeSrtWorkspaceCommandSandbox } from './native-sandbox.js';
 import { resolveNativeSrtCommandPolicy } from './native-policy.js';
 import { captureWorkspaceRootIdentity } from './root-identity.js';
@@ -160,4 +162,66 @@ test('Linux removal checks Git cleanliness and cleans only the selected worktree
   await assert.rejects(stat(join(root, '.git', 'worktrees', 'disposable')), { code: 'ENOENT' });
   await verifyLinkedWorktree(root, 'sibling', identity);
   await git(root, 'rev-parse', '--verify', 'disposable');
+});
+
+test('lifecycle creates and removes a lane during a running sibling command', {
+  skip: process.platform !== 'linux' || process.env.LIBRECHAT_CODE_LIVE_SRT_TESTS !== '1',
+  timeout: 60_000,
+}, async (t) => {
+  const root = await realpath(await mkdtemp(join(homedir(), 'lane-lifecycle-live-')));
+  const identity = await captureWorkspaceRootIdentity(root);
+  const command = {
+    workspaceRoot: root, workspaceIdentity: identity,
+    commandPolicy: resolveNativeSrtCommandPolicy('trusted-vm'),
+    environment: { PATH: process.env.PATH, LANG: 'C.UTF-8' },
+  };
+  const pool = new NativeWorkspaceCommandPool(new Map([['repo', command]]), 3);
+  t.after(async () => {
+    await pool.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await git(root, 'init', '-q', '-b', 'main');
+  await writeFile(join(root, 'tracked.txt'), 'seed');
+  await git(root, 'add', 'tracked.txt');
+  await git(root, 'commit', '-qm', 'initial');
+  const commit = await git(root, 'rev-parse', 'HEAD');
+  await git(root, 'worktree', 'add', '-qb', 'sibling', '.worktrees/sibling');
+  const delegate = await LocalWorkspaceTools.create({
+    repositoryInstructions: false, workspaces: [{ id: 'repo', root, writable: true }],
+  });
+  const tools = new LinkedWorktreeWorkspaceTools({
+    delegate, commandPool: pool, lifecycle: new WorktreeLifecycle(),
+    sources: new Map([['repo', { root, identity, command, writable: true, repositoryInstructions: false }]]),
+  });
+  const sibling = join(root, '.worktrees', 'sibling');
+  const running = tools.execute({
+    protocolVersion: 1, workspaceId: 'repo', operation: 'execute_command', worktree: 'sibling',
+    command: 'touch started; while [ ! -f release ]; do sleep 0.1; done',
+  });
+  void running.catch(() => undefined);
+  try {
+    const deadline = Date.now() + 15_000;
+    while (!(await stat(join(sibling, 'started')).catch(() => undefined))) {
+      if (Date.now() >= deadline) throw new Error('Sibling command never started');
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    const target = { protocolVersion: 1, workspaceId: 'repo', worktree: 'target' } as const;
+    const create = { ...target, operation: 'create_worktree', commit } as const;
+    const remove = { ...target, operation: 'remove_worktree' } as const;
+    assert.deepEqual(await tools.execute(create), create);
+    assert.equal(await readFile(join(root, '.worktrees', 'target', 'tracked.txt'), 'utf8'), 'seed');
+    const untracked = join(root, '.worktrees', 'target', 'untracked');
+    await writeFile(untracked, 'keep');
+    await assert.rejects(tools.execute(remove), /changes or untracked files/);
+    assert.equal(await readFile(untracked, 'utf8'), 'keep');
+    await rm(untracked);
+    assert.deepEqual(await tools.execute(remove), remove);
+    await assert.rejects(stat(join(root, '.worktrees', 'target')), { code: 'ENOENT' });
+    await assert.rejects(stat(join(root, '.git', 'worktrees', 'target')), { code: 'ENOENT' });
+    await assert.rejects(tools.execute({ ...remove, worktree: 'sibling' }), /busy/);
+  } finally {
+    await writeFile(join(sibling, 'release'), '');
+    const finished = await running;
+    assert.equal(finished.operation === 'execute_command' && finished.exitCode, 0);
+  }
 });

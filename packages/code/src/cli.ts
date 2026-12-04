@@ -53,6 +53,7 @@ import { NativeWorkspaceCommandPool, detachedCommandsEnabled } from './native-po
 import { GitWorktreeWorkspaceTools, internalWorkspaceId } from './workspace-instances.js';
 import { LaneGitWorkspaceTools, ownsGitMetadata, ownsLinkedWorktreeMetadata } from './lane-git.js';
 import { LINKED_WORKTREE_DIRECTORY, LinkedWorktreeWorkspaceTools, verifyLinkedWorktree } from './linked-worktrees.js';
+import { WorktreeLifecycle } from './worktree-lifecycle.js';
 import { GitWorktreeManager } from './worktrees.js';
 import {
   WorktreeRetirementScheduler,
@@ -1348,6 +1349,10 @@ async function run(
     linkedWorktreeTools = new LinkedWorktreeWorkspaceTools({
       commandPool: nativeCommandSandbox,
       delegate: workspaceTools,
+      ...(process.platform === 'linux' &&
+        process.env.LIBRECHAT_CODE_WORKTREE_LIFECYCLE === 'true'
+        ? { lifecycle: new WorktreeLifecycle() }
+        : {}),
       programmaticDelegate: conversationWorkspaceTools ?? nativeCommandSandbox,
       onResolve(workspaceId, root) {
         if (admittedGitHubRepositories) {

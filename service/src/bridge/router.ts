@@ -608,6 +608,8 @@ router.post(
           'preview_edit',
           'edit_file',
           'execute_command',
+          'create_worktree',
+          'remove_worktree',
           ...(options.workspaceImportFile === true ? ['import_file' as const] : []),
         ],
         supportedWorkspaceWriteFileModes: ['replace', 'create'],

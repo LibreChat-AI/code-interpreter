@@ -6,7 +6,7 @@ import { BridgeProtocolError } from './protocol.js';
 const MOUNTINFO_MAX_BYTES = 4 * 1024 * 1024;
 
 /** mountinfo describes this process's namespace, including same-device bind mounts. */
-export function identityIsMountPoint(mountinfo: string, entryPath: string): boolean {
+export function identityIsMountPoint(mountinfo: string, entryPath: string, includeDescendants = false): boolean {
   const lines = mountinfo.trimEnd().split('\n');
   let mounted = false;
   for (const line of lines) {
@@ -22,7 +22,7 @@ export function identityIsMountPoint(mountinfo: string, entryPath: string): bool
     const decoded = mountpoint.replace(/\\(040|011|012|134)/g, (_, octal: string) =>
       String.fromCharCode(parseInt(octal, 8)),
     );
-    if (decoded === entryPath) mounted = true;
+    if (decoded === entryPath || (includeDescendants && decoded.startsWith(entryPath + '/'))) mounted = true;
   }
   return mounted;
 }
@@ -43,7 +43,16 @@ export async function assertIdentityIsNotMountPoint(path: string): Promise<void>
     }
     return;
   }
-  let content: string;
+  const content = await readLinuxMountInfo();
+  if (identityIsMountPoint(content, entryPath)) {
+    throw new BridgeProtocolError(
+      `Bridge identity path ${path} is a mount point and cannot be atomically replaced. ` +
+        'Mount its containing directory instead, or choose an unmounted identity file.',
+    );
+  }
+}
+
+export async function readLinuxMountInfo(): Promise<string> {
   try {
     const handle = await open('/proc/self/mountinfo', 'r');
     try {
@@ -55,7 +64,7 @@ export async function assertIdentityIsNotMountPoint(path: string): Promise<void>
         length += bytesRead;
       }
       if (length > MOUNTINFO_MAX_BYTES) throw new Error('mount table exceeds limit');
-      content = buffer.toString('utf8', 0, length);
+      return buffer.toString('utf8', 0, length);
     } finally {
       await handle.close();
     }
@@ -63,12 +72,6 @@ export async function assertIdentityIsNotMountPoint(path: string): Promise<void>
     throw new BridgeProtocolError(
       'Cannot verify identity mount status: /proc/self/mountinfo must be readable ' +
         'and no larger than 4 MiB. Use an environment with procfs available.',
-    );
-  }
-  if (identityIsMountPoint(content, entryPath)) {
-    throw new BridgeProtocolError(
-      `Bridge identity path ${path} is a mount point and cannot be atomically replaced. ` +
-        'Mount its containing directory instead, or choose an unmounted identity file.',
     );
   }
 }
