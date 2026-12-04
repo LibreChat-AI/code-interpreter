@@ -61,6 +61,7 @@ export interface LinkedWorktreeSource {
   identity?: WorkspaceRootIdentity;
   command?: NativeProcessSandboxOptions;
   repositoryInstructions: boolean;
+  lifecycleEligible?: boolean;
   writable: boolean;
   importer?: WorkspaceFileImporter;
 }
@@ -308,7 +309,8 @@ export class LinkedWorktreeWorkspaceTools implements WorkspaceToolExecutor, Link
     const eligible = (id: string): boolean => {
       const source = options.sources.get(id);
       return options.lifecycle != null && options.commandPool != null &&
-        source?.writable === true && source.identity != null && source.command != null;
+        source?.writable === true && source.identity != null && source.command != null &&
+        source.lifecycleEligible !== false;
     };
     const enabled = base.workspaces.some(({ id }) => eligible(id));
     this.capabilities = {
@@ -616,7 +618,7 @@ export class LinkedWorktreeWorkspaceTools implements WorkspaceToolExecutor, Link
     const { workspaceId, worktree } = request;
     const source = this.options.sources.get(workspaceId);
     const lifecycle = this.options.lifecycle;
-    if (!lifecycle || !source?.writable || !source.command || !source.identity) {
+    if (!lifecycle || !source?.writable || !source.command || !source.identity || source.lifecycleEligible === false) {
       throw rejected('Worktree lifecycle is unavailable for this workspace');
     }
     const identity = source.identity;
