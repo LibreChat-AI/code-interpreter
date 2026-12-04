@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -114,8 +114,12 @@ for (const [name, input] of unscoped) {
 }
 
 const invalid: [string, (f: Awaited<ReturnType<typeof fixture>>) => Promise<void>][] = [
-  ['lane replacement', async ({ lane }) => { await rename(lane, `${lane}-old`); await mkdir(lane); }],
-  ['registration replacement', async ({ metadata }) => { await rename(metadata, `${metadata}-old`); await mkdir(metadata); }],
+  ['lane replacement', async ({ lane }) => { await rename(lane, `${lane}-old`); await cp(`${lane}-old`, lane, { recursive: true }); }],
+  ['registration replacement', async ({ metadata }) => { await rename(metadata, `${metadata}-old`); await cp(`${metadata}-old`, metadata, { recursive: true }); }],
+  ['common Git directory replacement', async ({ common }) => {
+    await rename(common, `${common}-old`);
+    await cp(`${common}-old`, common, { recursive: true });
+  }],
   ['broken backlink', async ({ metadata }) => { await writeFile(join(metadata, 'gitdir'), '/not-the-lane/.git\n'); }],
   ['symbolic HEAD', async ({ metadata, git }) => { await git(metadata, 'symbolic-ref', 'HEAD', 'refs/heads/main'); }],
   ['oversize HEAD', async ({ metadata }) => { await writeFile(join(metadata, 'HEAD'), 'x'.repeat(8192)); }],
