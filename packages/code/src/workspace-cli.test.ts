@@ -304,6 +304,8 @@ test('CLI advertises explicitly enabled writes without exposing the workspace ro
         {
           id: 'root-workspace',
           name: 'root-workspace',
+          // Discovery is on by default; a root without AGENTS.md or CLAUDE.md advertises none.
+          instructions: [],
           operations: [
             'read_file',
             'search_text',

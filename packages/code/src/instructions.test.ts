@@ -3,10 +3,30 @@ import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, rm, symlink, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readRepositoryInstructions } from './instructions.js';
+import {
+    readRepositoryInstructions,
+    repositoryInstructionsEnabled,
+} from './instructions.js';
 import { LocalWorkspaceTools } from './workspace.js';
 import { isWorkspaceToolResult } from './protocol.js';
 import { BridgeWorker } from './worker.js';
+
+test('instruction discovery is on unless the machine owner opts out', () => {
+    const base = { optOut: false };
+    assert.equal(repositoryInstructionsEnabled(base), true);
+    assert.equal(repositoryInstructionsEnabled({ ...base, enabled: '' }), true);
+    assert.equal(repositoryInstructionsEnabled({ ...base, enabled: ' TRUE ' }), true);
+    assert.equal(repositoryInstructionsEnabled({ ...base, optOut: true }), false);
+    assert.equal(repositoryInstructionsEnabled({ ...base, enabled: 'false' }), false);
+    assert.equal(
+        repositoryInstructionsEnabled({ optOut: true, enabled: 'true' }),
+        false,
+    );
+    assert.throws(
+        () => repositoryInstructionsEnabled({ ...base, enabled: 'sometimes' }),
+        /LIBRECHAT_CODE_REPOSITORY_INSTRUCTIONS must be true or false/,
+    );
+});
 
 test('instruction discovery selects one fixed name and refuses symlink fallback', async () => {
     const root = await realpath(
