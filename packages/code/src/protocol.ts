@@ -332,7 +332,16 @@ export type BridgeWorkspaceToolOperation =
   | 'preview_edit'
   | 'edit_file'
   | 'execute_command'
-  | 'import_file';
+  | 'import_file'
+  | WorkspaceLifecycleOperation;
+
+export type WorkspaceLifecycleOperation = 'create_worktree' | 'remove_worktree';
+
+export function isWorkspaceLifecycleOperation(
+  operation: unknown,
+): operation is WorkspaceLifecycleOperation {
+  return operation === 'create_worktree' || operation === 'remove_worktree';
+}
 
 /** Operations that may change workspace contents and therefore arm the durable mutation guard. */
 export function isWorkspaceMutationOperation(
@@ -342,7 +351,8 @@ export function isWorkspaceMutationOperation(
     operation === 'write_file' ||
     operation === 'edit_file' ||
     operation === 'execute_command' ||
-    operation === 'import_file'
+    operation === 'import_file' ||
+    isWorkspaceLifecycleOperation(operation)
   );
 }
 
@@ -760,6 +770,31 @@ export interface WorkspaceImportFileResult {
   sha256: string;
 }
 
+interface WorkspaceLifecycleTarget {
+  protocolVersion: BridgeProtocolVersion;
+  workspaceId: string;
+  worktree: string;
+  workspaceInstanceId?: never;
+}
+
+export interface WorkspaceCreateWorktreeRequest extends WorkspaceLifecycleTarget {
+  operation: 'create_worktree';
+  /** Full Git object ID. Resolve named refs before submitting the operation. */
+  commit: string;
+}
+
+export interface WorkspaceRemoveWorktreeRequest extends WorkspaceLifecycleTarget {
+  operation: 'remove_worktree';
+}
+
+export type WorkspaceLifecycleResult =
+  | (WorkspaceLifecycleTarget & { operation: 'create_worktree'; commit: string })
+  | (WorkspaceLifecycleTarget & { operation: 'remove_worktree' });
+
+const WORKSPACE_REMOVE_WORKTREE_KEYS = new Set(['protocolVersion', 'operation', 'workspaceId', 'worktree']);
+const WORKSPACE_CREATE_WORKTREE_KEYS = new Set([...WORKSPACE_REMOVE_WORKTREE_KEYS, 'commit']);
+const GIT_FULL_OBJECT_ID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+
 export type WorkspaceToolRequest =
   | WorkspaceReadFileRequest
   | WorkspaceSearchTextRequest
@@ -768,7 +803,9 @@ export type WorkspaceToolRequest =
   | WorkspacePreviewEditRequest
   | WorkspaceEditFileRequest
   | WorkspaceExecuteCommandRequest
-  | WorkspaceImportFileRequest;
+  | WorkspaceImportFileRequest
+  | WorkspaceCreateWorktreeRequest
+  | WorkspaceRemoveWorktreeRequest;
 export type WorkspaceToolResult =
   | WorkspaceReadFileResult
   | WorkspaceSearchTextResult
@@ -777,7 +814,8 @@ export type WorkspaceToolResult =
   | WorkspacePreviewEditResult
   | WorkspaceEditFileResult
   | WorkspaceExecuteCommandResult
-  | WorkspaceImportFileResult;
+  | WorkspaceImportFileResult
+  | WorkspaceLifecycleResult;
 
 const WORKSPACE_READ_REQUEST_KEYS = new Set([
   'instructionSha256',
@@ -1650,6 +1688,16 @@ export function isWorkspaceToolRequest(
   ) {
     return false;
   }
+  if (request.operation === 'create_worktree') {
+    return hasOnlyKeys(request, WORKSPACE_CREATE_WORKTREE_KEYS) &&
+      isValidLinkedWorktreeName(request.worktree) &&
+      typeof request.commit === 'string' &&
+      GIT_FULL_OBJECT_ID.test(request.commit);
+  }
+  if (request.operation === 'remove_worktree') {
+    return hasOnlyKeys(request, WORKSPACE_REMOVE_WORKTREE_KEYS) &&
+      isValidLinkedWorktreeName(request.worktree);
+  }
   if (request.operation === 'read_file') {
     if (request.instructionSha256 !== undefined) {
       return hasOnlyKeys(request, WORKSPACE_READ_REQUEST_KEYS) &&
@@ -1804,6 +1852,14 @@ export function isWorkspaceToolResult(
     return false;
   }
 
+  if (request.operation === 'create_worktree') {
+    return hasOnlyKeys(result, WORKSPACE_CREATE_WORKTREE_KEYS) &&
+      result.worktree === request.worktree && result.commit === request.commit;
+  }
+  if (request.operation === 'remove_worktree') {
+    return hasOnlyKeys(result, WORKSPACE_REMOVE_WORKTREE_KEYS) &&
+      result.worktree === request.worktree;
+  }
   if (request.operation === 'read_file') {
     if (request.instructionSha256 !== undefined) {
       return hasOnlyKeys(result, WORKSPACE_READ_RESULT_KEYS) && result.path === request.path &&
@@ -2036,7 +2092,7 @@ export function isValidBridgeWorkspaceToolCapabilities(
     capabilities.protocolVersion !== BRIDGE_PROTOCOL_VERSION ||
     !Array.isArray(capabilities.operations) ||
     capabilities.operations.length < 1 ||
-    capabilities.operations.length > 8 ||
+    capabilities.operations.length > 10 ||
     !capabilities.operations.every(
             operation =>
         operation === 'read_file' ||
@@ -2046,7 +2102,8 @@ export function isValidBridgeWorkspaceToolCapabilities(
         operation === 'preview_edit' ||
         operation === 'edit_file' ||
         operation === 'execute_command' ||
-        operation === 'import_file',
+        operation === 'import_file' ||
+        isWorkspaceLifecycleOperation(operation),
     ) ||
         new Set(capabilities.operations).size !==
             capabilities.operations.length ||
@@ -2199,6 +2256,11 @@ export function isValidBridgeWorkspaceToolCapabilities(
     ) {
       return false;
     }
+    if (
+      Array.isArray(descriptor.operations) &&
+      descriptor.operations.some(isWorkspaceLifecycleOperation) &&
+      descriptor.workspaceScopes === undefined
+    ) return false;
     workspaceIds.add(descriptor.id);
     return true;
   });

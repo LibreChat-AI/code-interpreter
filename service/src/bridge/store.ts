@@ -17,6 +17,7 @@ import {
   isValidBridgeWorkerId,
     isWorkspaceDetachedCommandKey,
     isWorkspaceMutationOperation,
+    isWorkspaceLifecycleOperation,
     isWorkspaceToolRequest,
     isWorkspaceToolResult,
     workspaceDetachedCommandKey,
@@ -228,6 +229,13 @@ function supportsWorkspaceTool(
     workspace.workspaceScopes?.includes('git_linked_worktree') !== true
   ) {
     return false;
+  }
+  if (isWorkspaceLifecycleOperation(request.operation)) {
+    // A worker-level operation must never implicitly grant lifecycle access to
+    // every checkout. Require explicit opt-in from the selected workspace.
+    return request.worktree !== undefined &&
+      request.workspaceInstanceId === undefined &&
+      workspace.operations?.includes(request.operation) === true;
   }
   if (request.operation === 'list_files' && request.afterPath !== undefined) {
     return capabilities?.listFileFeatures?.includes('after_path') === true;

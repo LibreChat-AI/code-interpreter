@@ -2555,6 +2555,13 @@ export class LocalWorkspaceTools implements WorkspaceToolExecutor {
       );
     }
 
+    if (request.operation === 'create_worktree' || request.operation === 'remove_worktree') {
+      throw new WorkspaceToolError(
+        'Worktree lifecycle requires a linked worktree executor',
+        'WRITE_UNAVAILABLE',
+      );
+    }
+
     if (request.instructionSha256 !== undefined) {
       const snapshot = this.repositoryInstructions ? await readRepositoryInstructions(root) : undefined;
       if (!snapshot || snapshot.descriptor.path !== request.path || snapshot.descriptor.sha256 !== request.instructionSha256) {

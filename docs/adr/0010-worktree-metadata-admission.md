@@ -1,6 +1,9 @@
 # Target-Lane Worktree Lifecycle Admission
 
-Status: proposed. No scheduling or sandbox policy changes are enabled by this PR.
+Status: proposed. The bridge accepts the typed operations through durable
+admission only when a worker explicitly advertises the operation on the
+selected linked workspace. Worker execution and capability negotiation are
+pending, so deployments do not offer these operations yet.
 
 ## Failure
 
@@ -80,6 +83,9 @@ Deploy the worker journal/guard first, then service capability and matching
 client tools. Never send target-scoped lifecycle work to an older worker.
 Disable new submissions and drain lifecycle journals before rollback. Root
 shell operations and destructive object maintenance remain checkout-exclusive.
+Before offering lifecycle operations, account for detached commands: they do
+not hold a normal lane slot, so the worker must reject removal while a detached
+command still uses the target and prevent one from starting during removal.
 Concurrent Git object/ref access still uses Git's own atomic locks; automatic
 maintenance stays disabled in lanes.
 
