@@ -53,6 +53,7 @@ import { NativeWorkspaceCommandPool, detachedCommandsEnabled } from './native-po
 import { GitWorktreeWorkspaceTools, internalWorkspaceId } from './workspace-instances.js';
 import { LaneGitWorkspaceTools, ownsGitMetadata, ownsLinkedWorktreeMetadata } from './lane-git.js';
 import { LINKED_WORKTREE_DIRECTORY, LinkedWorktreeWorkspaceTools, verifyLinkedWorktree } from './linked-worktrees.js';
+import { WorktreeLifecycle } from './worktree-lifecycle.js';
 import { GitWorktreeManager } from './worktrees.js';
 import {
   WorktreeRetirementScheduler,
@@ -1345,9 +1346,14 @@ async function run(
     if (!(nativeCommandSandbox instanceof NativeWorkspaceCommandPool)) {
       throw new Error('Linked worktree lanes require a native command pool');
     }
+    const lifecycle = process.platform === 'linux' &&
+      process.env.LIBRECHAT_CODE_WORKTREE_LIFECYCLE === 'true'
+      ? new WorktreeLifecycle()
+      : undefined;
     linkedWorktreeTools = new LinkedWorktreeWorkspaceTools({
       commandPool: nativeCommandSandbox,
       delegate: workspaceTools,
+      lifecycle,
       programmaticDelegate: conversationWorkspaceTools ?? nativeCommandSandbox,
       onResolve(workspaceId, root) {
         if (admittedGitHubRepositories) {
@@ -1360,19 +1366,23 @@ async function run(
       onRelease(root) {
         admittedGitHubRepositories?.delete(root);
       },
-      sources: new Map(
-        roots.map((root) => [
-          root.id,
-          {
-            root: root.root,
-            identity: root.identity,
-            command: nativeOptionsForWorkspace(root.id),
-            repositoryInstructions,
-            writable: root.writable ?? false,
-            importer: workspaceImporter,
-          },
-        ]),
-      ),
+      sources: new Map(await Promise.all(roots.map(async (root) => {
+        const gitDirectory = lifecycle && root.writable
+          ? await lstat(join(root.root, '.git')).catch(() => undefined)
+          : undefined;
+        const lifecycleEligible = gitDirectory?.isDirectory() === true;
+        return [root.id, {
+          root: root.root,
+          identity: root.identity ?? (lifecycleEligible
+            ? await captureWorkspaceRootIdentity(root.root)
+            : undefined),
+          command: nativeOptionsForWorkspace(root.id),
+          repositoryInstructions,
+          writable: root.writable ?? false,
+          importer: workspaceImporter,
+          lifecycleEligible,
+        }] as const;
+      }))),
     });
     workspaceTools = linkedWorktreeTools;
   }
