@@ -228,6 +228,7 @@ export async function profileRunConfiguration(
     ([key, value]) =>
       key.startsWith('LIBRECHAT_CODE_') &&
       key !== 'LIBRECHAT_CODE_PROFILE_FILE' &&
+      key !== 'LIBRECHAT_CODE_REPOSITORY_INSTRUCTIONS' &&
       value?.trim(),
   );
   if (legacyConfiguration) {
@@ -246,9 +247,17 @@ export async function profileRunConfiguration(
       );
     return { args };
   }
-  if (args.length)
+  const instructionOptions = args.filter(
+    arg =>
+      arg === '--no-repository-instructions' || arg === '--repository-instructions',
+  );
+  if (args.length !== instructionOptions.length)
     throw new Error(
       'Saved profiles cannot be combined with run options; use a separate profile or the existing environment-variable configuration',
     );
-  return { profilePath: path, profile, args: workerProfileArguments(profile) };
+  return {
+    profilePath: path,
+    profile,
+    args: [...workerProfileArguments(profile), ...instructionOptions],
+  };
 }
