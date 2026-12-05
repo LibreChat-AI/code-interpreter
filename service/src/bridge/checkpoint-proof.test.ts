@@ -112,10 +112,10 @@ async function fixture() {
       pairingGeneration: String(auth.pairingGeneration) }));
     await store.acknowledgeLease(id, incarnationId, assignmentId, assignment.generation, assignment.leaseToken);
     const lease = { protocolVersion: 1, incarnationId, generation: assignment.generation, leaseToken: assignment.leaseToken } as const;
-    await store.settle(id, assignmentId, { ...lease, status: 'fulfilled', result: creation }, undefined, auth.identityId, false, ticket);
+    await store.settle(id, assignmentId, { ...lease, status: 'fulfilled', result: creation }, undefined, auth.identityId, false, ticket, auth);
     const seal = async () => {
       await store.confirmWorkspaceCleanup(id, assignmentId, { ...lease, status: 'rejected', error: 'local cleanup' },
-        undefined, auth.identityId, ticket);
+        undefined, auth.identityId, ticket, auth);
       const active = 'codeapi:workspace-requests:v1:active';
       for (const key of await client.zrange(active, 0, -1)) await client.zadd(active, 0, key);
       await requests.reconcile();

@@ -1,9 +1,11 @@
 import { afterEach, expect, spyOn, test } from 'bun:test';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import RedisMock from 'ioredis-mock';
 import Redis from 'ioredis';
 import { BRIDGE_DRAIN_KEY, RedisBridgeStore } from '../bridge/store';
 import { BridgeAdmissionQueue } from '../bridge/admission';
+import { credentialDigestKey, RedisBridgePairingStore, workerIdentityKey } from '../bridge/pairing';
+import { createBridgeIdentity, signBridgeRequest } from '../../../packages/code/src/identity';
 import type { CodeBridgeAssignment } from '../bridge/store';
 import { workspaceDetachedCommandKey } from '../../../packages/code/src/protocol';
 import type { BridgeRejectedSettlement, BridgeWorkspaceToolOperation, WorkspaceToolRequest } from '../../../packages/code/src/protocol';
@@ -1187,7 +1189,6 @@ for (const slots of [1, 2]) {
 // Admission and wire negotiation are intentionally absent in this slice. Only
 // these real-Redis tests seed a receipt extension or pass candidate metadata.
 const checkpointTest = testRedisUrl ? test : test.skip;
-const identityId = 'paired-worker-identity';
 const pairingKey = `codeapi:bridge:v1:pairing-generation:${workerId}`;
 const slotsKey = `codeapi:bridge:v1:worker:${workerId}:workspace-slots`;
 const principal = { ...owner, principalSource: 'librechat_jwt' };
@@ -1196,16 +1197,27 @@ const creation = { protocolVersion: 1, operation: 'create_worktree', ...lane, co
 async function checkpointFixture(admit = true, acknowledge = true) {
   const proof = new RedisBridgeStore(redis, 600, 1000, 3, false, true, true);
   await redis.set(pairingKey, '4');
-  await redis.set(`codeapi:bridge:v1:stable-identity:${workerId}`, identityId);
+  const binding = { tenantId: owner.tenantId, principal: { type: 'tenant', id: owner.tenantId } } as const;
+  const pairings = new RedisBridgePairingStore(redis);
+  const identity = createBridgeIdentity();
+  const code = (await pairings.issue(workerId, binding)).code;
+  const { credential } = await pairings.redeem({ workerId, code, publicKey: identity.publicKey });
+  const authorize = (token = credential) => {
+    const request = { credential: token, method: 'POST', path: '/test-checkpoint', body: '{}',
+      nonce: randomUUID(), timestamp: new Date().toISOString() };
+    return pairings.authorize({ workerId, ...request, signature: signBridgeRequest(identity.privateKey, request) });
+  };
+  const auth = await authorize();
+  const identityId = auth.identityId!;
   const generation = await proof.register({ protocolVersion: 1, workerId, incarnationId, identityId,
-    binding: { tenantId: owner.tenantId, principal: { type: 'tenant', id: owner.tenantId } },
+    binding,
     capabilities: {
       sandboxProfile: 'native-srt', statefulWorkspace: false, runtimes: ['bash'],
       workspaceLeaseSlots: 2, requiresReadyConfirmation: true,
       workspaceTools: { protocolVersion: 1, worktreeOwnerScope: true, operations: ['create_worktree'],
         workspaces: [{ id: lane.workspaceId, workspaceScopes: ['git_linked_worktree'], operations: ['create_worktree'] }] },
     },
-  }, { identityId, pairingGeneration: 4 });
+  }, auth);
   await proof.confirmReady(workerId, incarnationId, generation);
   const requests = new RedisWorkspaceRequests(redis, proof);
   await requests.submit({ owner: principal, requestId, workerId, requireTenantBinding: true,
@@ -1227,11 +1239,13 @@ async function checkpointFixture(admit = true, acknowledge = true) {
   }));
   const result = { protocolVersion: 1 as const, generation: assignment.generation, incarnationId,
     leaseToken: assignment.leaseToken, status: 'fulfilled' as const, result: creation };
-  const cleanup = (store = proof, ticket = candidate) => store.confirmWorkspaceCleanup(workerId, id,
-    rejection(assignment, 'local cleanup confirmed'), undefined, identityId, ticket);
-  const settle = (store = proof, ticket = candidate, body = result) =>
-    store.settle(workerId, id, body, undefined, identityId, false, ticket);
-  return { proof, requests, key, id, receipt, settlementKey, candidate, cleanup, settle, result };
+  const cleanup = (store = proof, ticket = candidate, authorization: typeof auth | null = auth) =>
+    store.confirmWorkspaceCleanup(workerId, id, rejection(assignment, 'local cleanup confirmed'),
+      undefined, identityId, ticket, authorization ?? undefined);
+  const settle = (store = proof, ticket = candidate, body = result, authorization: typeof auth | null = auth) =>
+    store.settle(workerId, id, body, undefined, identityId, false, ticket, authorization ?? undefined);
+  return { proof, requests, key, id, receipt, settlementKey, candidate, cleanup, settle, result,
+    auth, authorize, pairings, identityId };
 }
 
 for (const order of ['cleanup-first', 'finalization-first'] as const) {
@@ -1286,7 +1300,7 @@ for (const order of ['cleanup-first', 'finalization-first'] as const) {
       expect(await redis.pttl(f.receipt)).toBeGreaterThan(0);
       expect(await f.requests.get(principal, requestId)).toMatchObject({ state: 'completed', result: creation });
       expect(await f.requests.get(principal, requestId)).not.toHaveProperty('checkpointSettlementDigest');
-      expect(await f.proof.lease(workerId, incarnationId, 0, undefined, identityId, 0)).toBeUndefined();
+      expect(await f.proof.lease(workerId, incarnationId, 0, undefined, f.identityId, 0)).toBeUndefined();
     } finally { lost.mockRestore(); }
   });
 }
@@ -1379,7 +1393,7 @@ checkpointTest('a checkpoint replacement claimant seals a completed outcome and 
     await requests.submit({ owner: principal, requestId: 'request-00000000002', workerId, requireTenantBinding: true,
       request: creation, queueWaitMs: 300_000, executionTimeoutMs: 30_000 });
     await tick(requests);
-    const successor = (await replacement.lease(workerId, incarnationId, 0, undefined, identityId, 0))!;
+    const successor = (await replacement.lease(workerId, incarnationId, 0, undefined, f.identityId, 0))!;
     await expect(f.cleanup()).rejects.toMatchObject({ code: 'ASSIGNMENT_FENCED' });
     resume();
     await first;
@@ -1424,3 +1438,142 @@ checkpointTest('confirmed stop cannot turn a checkpoint settlement into a cleanu
   expect(await redis.hlen(slotsKey)).toBe(0);
   expect(await f.requests.get(principal, requestId)).toMatchObject({ state: 'completed', result: creation });
 });
+
+async function beforeCheckpointCas(phase: 'settlement' | 'cleanup' | 'finalization', action: () => Promise<unknown>, run: () => Promise<unknown>) {
+  const marker = { settlement: "'checkpointCommitment',", cleanup: "'checkpointCleanupVote', digest",
+    finalization: "'checkpointFinalizationVote', digest" }[phase];
+  const original = redis.eval.bind(redis);
+  let hit = 0;
+  const race = spyOn(redis, 'eval').mockImplementation((async (...args: Parameters<Redis['eval']>) => {
+    if (String(args[0]).includes(marker)) {
+      ++hit;
+      await action();
+    }
+    return original(...args);
+  }) as Redis['eval']);
+  try { await run(); } finally { race.mockRestore(); }
+  expect(hit).toBe(1);
+}
+
+async function expectOrdinaryCheckpointCompletion(f: Awaited<ReturnType<typeof checkpointFixture>>) {
+  expect(await redis.hget(f.receipt, 'checkpointCertificateV1')).toBeNull();
+  expect(await redis.hmget(f.receipt, 'localCleanup', 'resultCommitted')).toEqual(['1', '1']);
+  expect(await redis.get(laneFence)).toBeNull();
+  expect(await redis.hlen(slotsKey)).toBe(0);
+  const status = await f.requests.get(principal, requestId);
+  expect(status).toMatchObject({ state: 'completed', result: creation });
+  expect(status).not.toHaveProperty('checkpointSettlementDigest');
+}
+
+for (const phase of ['settlement', 'cleanup'] as const) {
+  for (const mismatch of ['missing', 'worker', 'tenant', 'identity', 'generation'] as const) {
+    checkpointTest(`checkpoint ${phase} ignores ${mismatch} paired authorization`, async () => {
+      const f = await checkpointFixture();
+      const auth = { ...f.auth };
+      if (mismatch === 'worker') auth.workerId = 'other-worker';
+      if (mismatch === 'tenant') auth.binding = { ...auth.binding!, tenantId: 'other-tenant' };
+      if (mismatch === 'identity') auth.identityId = 'other-identity';
+      if (mismatch === 'generation') auth.pairingGeneration++;
+      const authorization = mismatch === 'missing' ? null : auth;
+      await f.settle(f.proof, f.candidate, f.result, phase === 'settlement' ? authorization : f.auth);
+      expect(await redis.get(f.settlementKey)).toBe(JSON.stringify(f.result));
+      await f.cleanup(f.proof, f.candidate, phase === 'cleanup' ? authorization : f.auth);
+      expect(await redis.hget(f.receipt, phase === 'settlement' ? 'checkpointCommitment' : 'checkpointCleanupVote')).toBeNull();
+      await tick(f.requests);
+      await expectOrdinaryCheckpointCompletion(f);
+    });
+  }
+
+  for (const change of ['rotation', 'signer removed', 'generation', 'credential tenant', 'admission bytes'] as const) {
+    checkpointTest(`checkpoint ${phase} rechecks ${change} at Redis CAS`, async () => {
+      const f = await checkpointFixture();
+      // Obtain a valid signed authorization during rotation grace, when signing and active digests differ.
+      await f.pairings.rotate(workerId);
+      const auth = await f.authorize();
+      expect(auth.activeCredentialId).not.toBe(auth.credentialId);
+      if (phase === 'cleanup') await f.settle(f.proof, f.candidate, f.result, auth);
+      await beforeCheckpointCas(phase, async () => {
+        if (change === 'rotation') return f.pairings.rotate(workerId);
+        if (change === 'signer removed') return redis.del(credentialDigestKey(auth.credentialId));
+        if (change === 'generation') return redis.incr(pairingKey);
+        if (change === 'admission bytes') {
+          const raw = await redis.hget(f.receipt, 'checkpointAdmissionV1');
+          return redis.hset(f.receipt, 'checkpointAdmissionV1', ` ${raw}`);
+        }
+        const key = credentialDigestKey(auth.activeCredentialId);
+        const credential = JSON.parse((await redis.get(key))!);
+        credential.binding.tenantId = 'other-tenant';
+        return redis.set(key, JSON.stringify(credential), 'KEEPTTL');
+      }, () => phase === 'settlement' ? f.settle(f.proof, f.candidate, f.result, auth) : f.cleanup(f.proof, f.candidate, auth));
+      expect(await redis.get(f.settlementKey)).toBe(JSON.stringify(f.result));
+      expect(await redis.hget(f.receipt, phase === 'settlement' ? 'checkpointCommitment' : 'checkpointCleanupVote')).toBeNull();
+      if (phase === 'settlement') await f.cleanup(f.proof, f.candidate, auth);
+      await tick(f.requests);
+      await expectOrdinaryCheckpointCompletion(f);
+    });
+  }
+}
+
+for (const change of ['rotation', 'revocation', 'active credential removed', 'metadata bytes'] as const) {
+  checkpointTest(`checkpoint finalization cannot seal if ${change} wins after cleanup`, async () => {
+    const f = await checkpointFixture();
+    await f.settle();
+    await f.cleanup();
+    expect(await redis.hget(f.receipt, 'checkpointCleanupVote')).not.toBeNull();
+    await beforeCheckpointCas('finalization', async () => {
+      if (change === 'rotation') return f.pairings.rotate(workerId);
+      if (change === 'revocation') return f.pairings.revoke(workerId);
+      if (change === 'active credential removed') {
+        const key = workerIdentityKey(workerId);
+        expect(await redis.get(key)).toBe(f.auth.activeCredentialId);
+        return redis.del(credentialDigestKey(f.auth.activeCredentialId));
+      }
+      const raw = await redis.hget(f.receipt, 'metadata');
+      return redis.hset(f.receipt, 'metadata', ` ${raw}`);
+    }, () => tick(f.requests));
+    expect(await redis.hget(f.receipt, 'checkpointFinalizationVote')).toBeNull();
+    await expectOrdinaryCheckpointCompletion(f);
+  });
+}
+
+checkpointTest('fresh authorization after rotation cannot join earlier checkpoint votes', async () => {
+  const f = await checkpointFixture();
+  await f.settle();
+  await tick(f.requests);
+  expect(await redis.hget(f.receipt, 'checkpointFinalizationVote')).not.toBeNull();
+  const { credential } = await f.pairings.rotate(workerId);
+  const auth = await f.authorize(credential);
+  expect(auth.identityId).toBe(f.auth.identityId);
+  expect(auth.pairingGeneration).toBe(f.auth.pairingGeneration);
+  await f.cleanup(f.proof, f.candidate, auth);
+  expect(await redis.hget(f.receipt, 'checkpointCleanupVote')).toBeNull();
+  await expectOrdinaryCheckpointCompletion(f);
+});
+
+checkpointTest('a live grace signer can vote without changing the active checkpoint authority', async () => {
+  const f = await checkpointFixture();
+  const { credential } = await f.pairings.rotate(workerId);
+  const grace = await f.authorize();
+  const active = await f.authorize(credential);
+  expect(grace.credentialId).not.toBe(active.credentialId);
+  expect(grace.activeCredentialId).toBe(active.activeCredentialId);
+  await f.settle(f.proof, f.candidate, f.result, grace);
+  await f.cleanup(f.proof, f.candidate, active);
+  // Expiry of a grace signer after its vote does not change the active pairing.
+  await redis.del(credentialDigestKey(grace.credentialId));
+  await tick(f.requests);
+  expect(await redis.hget(f.receipt, 'checkpointCertificateV1')).not.toBeNull();
+  expect(await redis.get(laneFence)).toBeNull();
+});
+
+for (const phase of ['settlement', 'cleanup'] as const) {
+  checkpointTest(`real pairing revocation preserves the ordinary ${phase} fence`, async () => {
+    const f = await checkpointFixture();
+    if (phase === 'cleanup') await f.settle();
+    await beforeCheckpointCas(phase, () => f.pairings.revoke(workerId), async () => {
+      await expect(phase === 'settlement' ? f.settle() : f.cleanup()).rejects.toMatchObject({ code: 'ASSIGNMENT_FENCED' });
+    });
+    expect(await redis.hget(f.receipt, phase === 'settlement' ? 'checkpointCommitment' : 'checkpointCleanupVote')).toBeNull();
+    expect(await redis.hget(f.receipt, 'checkpointCertificateV1')).toBeNull();
+  });
+}

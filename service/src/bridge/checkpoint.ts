@@ -1,3 +1,5 @@
+import { credentialDigestKey, workerIdentityKey } from './pairing';
+
 /** Private receipt data. Admission/negotiation must write this alongside the
  * exact ownership metadata and epoch; no production path enrolls it yet. */
 export interface CheckpointAdmission {
@@ -14,7 +16,7 @@ export interface CheckpointCandidate {
 }
 
 export function isCheckpointDigest(value: string | undefined): value is string {
-  return value != null && value.length === 64 && /^[a-f0-9]+$/.test(value);
+  return typeof value === 'string' && value.length === 64 && /^[a-f0-9]+$/.test(value);
 }
 
 function decimal(value: unknown): value is string {
@@ -36,6 +38,12 @@ export interface CheckpointContext {
   keys: string[];
   args: string[];
   epoch: string;
+  authority?: {
+    workerId: string;
+    activeCredentialId: string;
+    // Only worker-originated votes have a signing credential.
+    credentialId?: string;
+  };
 }
 
 type CheckpointVote =
@@ -44,13 +52,16 @@ type CheckpointVote =
   | { kind: 'finalization'; digest: string; key: string; outcome: string; assignment: string };
 
 /** Append an advisory transition to an existing Redis CAS. The caller still
- * owns all normal commit, cleanup and release decisions. Keys/args match the
- * layout constructed by RedisBridgeStore.checkpointContext. */
+ * owns all normal commit, cleanup and release decisions. The shared receipt
+ * context occupies keys 1..10 and args 1..9; authority and vote data follow. */
 export function checkpointTransition(
   keys: string[], args: (string | number)[], context: CheckpointContext | undefined, vote: CheckpointVote,
 ): string[] {
-  if (context == null || (vote.kind !== 'finalization' &&
-    (vote.candidate.epoch !== context.epoch || !isCheckpointDigest(vote.candidate.commitment)))) return [];
+  if (context?.authority == null || (vote.kind !== 'finalization' &&
+    (vote.candidate.epoch !== context.epoch ||
+      !isCheckpointDigest(vote.candidate.commitment)))) return [];
+  const { workerId, activeCredentialId, credentialId } = context.authority;
+  if (vote.kind !== 'finalization' && credentialId == null) return [];
   const keyOffset = keys.length;
   const argOffset = args.length;
   const k = (i: number) => `KEYS[${keyOffset + i}]`;
@@ -59,31 +70,55 @@ export function checkpointTransition(
   const field = (name: string) => `redis.pcall('HGET', ${receipt}, '${name}')`;
   const get = (i: number) => `redis.pcall('GET', ${k(i)})`;
   const put = (name: string, value: string) => `redis.call('HSET', ${receipt}, '${name}', ${value})`;
-  const value = a(10);
-  if (vote.kind === 'finalization') keys.push(...context.keys, vote.key);
-  else if (vote.kind === 'settlement') keys.push(...context.keys, vote.ackKey);
-  else keys.push(...context.keys);
-  args.push(...context.args, ...(vote.kind === 'finalization' ? [vote.digest, vote.outcome, vote.assignment]
-    : vote.kind === 'settlement' ? [vote.candidate.commitment, vote.digest] : [vote.candidate.commitment]));
+  const activeId = a(10);
+  const worker = a(11);
+  const value = a(12);
+  keys.push(...context.keys, workerIdentityKey(workerId), credentialDigestKey(activeCredentialId));
+  args.push(...context.args, activeCredentialId, workerId);
+  if (vote.kind === 'finalization') {
+    keys.push(vote.key);
+    args.push(vote.digest, vote.outcome, vote.assignment);
+  } else {
+    // Even during rotation grace, the signing and active credentials can differ.
+    keys.push(credentialDigestKey(credentialId ?? activeCredentialId));
+    args.push(vote.candidate.commitment);
+    if (vote.kind === 'settlement') {
+      keys.push(vote.ackKey);
+      args.push(vote.digest);
+    }
+  }
   // The optional reads use pcall and fail closed on wrong types. No proof
   // writes can create a receipt, and HSET leaves its original expiry intact.
   return [
     'do',
+    '  local function credentialMatches(raw)',
+    "    if type(raw) ~= 'string' or #raw > 8192 then return false end",
+    '    local ok, credential = pcall(cjson.decode, raw)',
+    "    return ok and type(credential) == 'table' and type(credential.binding) == 'table'",
+    `      and credential.workerId == ${worker} and credential.identityId == ${a(6)} and credential.binding.tenantId == ${a(8)}`,
+    '  end',
     '  local function eligible()',
-    `    if ${field('metadata')} ~= ${a(1)} or ${field('checkpointAdmissionV1')} ~= ${a(2)} or ${field('epoch')} ~= ${a(3)} then return false end`,
+    `    if ${field('metadata')} ~= ${a(1)} or ${field('checkpointAdmissionV1')} ~= ${a(2)} or ${field('epoch')} ~= ${a(3)} or redis.call('PTTL', ${receipt}) <= 0 then return false end`,
     `    if ${get(2)} ~= ${a(3)} or ${get(3)} ~= ${a(4)} or redis.call('EXISTS', ${k(4)}) ~= 0 then return false end`,
     `    if ${get(5)} ~= ${a(5)} or ${get(6)} ~= ${a(6)} then return false end`,
     `    if (${get(7)} or '0') ~= ${a(7)} or redis.call('EXISTS', ${k(8)}, ${k(9)}) ~= 0 then return false end`,
+    `    if ${get(11)} ~= ${activeId} or not credentialMatches(${get(12)}) then return false end`,
+    ...(vote.kind === 'settlement' ? [] : [
+      `    if ${field('checkpointActiveCredentialId')} ~= ${activeId} then return false end`,
+    ]),
+    ...(vote.kind === 'finalization' || credentialId === activeCredentialId ? [] : [
+      `    if not credentialMatches(${get(13)}) then return false end`,
+    ]),
     `    local raw = ${get(10)}`,
     "    if type(raw) ~= 'string' then return false end",
     '    local ok, registration = pcall(cjson.decode, raw)',
     "    return ok and type(registration) == 'table' and type(registration.binding) == 'table'",
-    `      and registration.incarnationId == ${a(5)} and registration.identityId == ${a(6)} and registration.binding.tenantId == ${a(8)}`,
+    `      and registration.workerId == ${worker} and registration.incarnationId == ${a(5)} and registration.identityId == ${a(6)} and registration.binding.tenantId == ${a(8)}`,
     '  end',
     `  if eligible() and ${field('checkpointCertificateV1')} == false then`,
     ...(vote.kind === 'settlement' ? [
-      `    if ${get(11)} == ${a(4)} and ${field('checkpointCommitment')} == false and ${field('localCleanup')} == false then`,
-      `      redis.call('HSET', ${receipt}, 'checkpointCommitment', ${value}, 'checkpointSettlementDigest', ${a(11)}, 'checkpointReceiptDigest', ${a(9)})`,
+      `    if ${get(14)} == ${a(4)} and ${field('checkpointCommitment')} == false and ${field('localCleanup')} == false then`,
+      `      redis.call('HSET', ${receipt}, 'checkpointCommitment', ${value}, 'checkpointSettlementDigest', ${a(13)}, 'checkpointReceiptDigest', ${a(9)}, 'checkpointActiveCredentialId', ${activeId})`,
       '    end',
     ] : [
       `    local commitment = ${field('checkpointCommitment')}`,
@@ -95,9 +130,9 @@ export function checkpointTransition(
         `      ${put('checkpointCleanupVote', 'digest')}`,
       ] : [
         `      digest == ${value} and ${field('resultCommitted')} == false and`,
-        `      redis.pcall('HGET', ${k(11)}, 'state') == 'completed' and`,
-        `      redis.pcall('HGET', ${k(11)}, 'outcome') == ${a(11)} and`,
-        `      redis.pcall('HGET', ${k(11)}, 'assignment') == ${a(12)} then`,
+        `      redis.pcall('HGET', ${k(13)}, 'state') == 'completed' and`,
+        `      redis.pcall('HGET', ${k(13)}, 'outcome') == ${a(13)} and`,
+        `      redis.pcall('HGET', ${k(13)}, 'assignment') == ${a(14)} then`,
         `      ${put('checkpointFinalizationVote', 'digest')}`,
       ]),
       `      if ${field('checkpointCleanupVote')} == digest and ${field('checkpointFinalizationVote')} == digest then`,
