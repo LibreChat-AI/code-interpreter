@@ -3,7 +3,8 @@ import { constants } from 'node:fs';
 import { link, open, opendir, unlink } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 
-const maxBytes = 16 * 1024 * 1024;
+export const maxStagePayloadBytes = 16 * 1024 * 1024;
+export const stageNonceBytes = 32;
 const maxEntries = 32;
 const key = /^[a-f0-9]{64}$/;
 const domain = 'librechat/checkpoint-stage/v1\0';
@@ -41,12 +42,19 @@ export class CheckpointStage {
 
     /** Bytes encode the caller's immutable manifest and payload together. */
     async stage(payload: Buffer): Promise<string> {
-        if (this.busy || !payload.length || payload.length > maxBytes)
+        if (
+            this.busy ||
+            !payload.length ||
+            payload.length > maxStagePayloadBytes
+        )
             unavailable();
         this.busy = true;
         try {
             // Snapshot caller bytes before yielding; the private nonce prevents a digest oracle.
-            const bytes = Buffer.concat([randomBytes(32), payload]);
+            const bytes = Buffer.concat([
+                randomBytes(stageNonceBytes),
+                payload,
+            ]);
             const digest = commitment(bytes);
             const directory = await this.directory();
             const entries = await opendir(directory);
@@ -78,12 +86,12 @@ export class CheckpointStage {
     }
 
     /** Only returns intact staged bytes; a caller must separately consume fresh bridge proof. */
-    async read(digest: string): Promise<Buffer> {
+    async read(digest: string, expectedPayloadBytes?: number): Promise<Buffer> {
         if (!key.test(digest)) unavailable();
         const directory = await this.directory();
         const file = await open(
             `${directory}/${digest}`,
-            constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+            constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
         );
         try {
             const info = await file.stat();
@@ -92,8 +100,10 @@ export class CheckpointStage {
                 info.uid !== process.getuid?.() ||
                 (info.mode & 0o7777) !== 0o600 ||
                 info.nlink !== 1 ||
-                info.size <= 32 ||
-                info.size > maxBytes + 32
+                (expectedPayloadBytes !== undefined &&
+                    info.size !== expectedPayloadBytes + stageNonceBytes) ||
+                info.size <= stageNonceBytes ||
+                info.size > maxStagePayloadBytes + stageNonceBytes
             )
                 unavailable();
             const bytes = Buffer.alloc(info.size + 1);
@@ -103,7 +113,7 @@ export class CheckpointStage {
                     bytes,
                     offset,
                     bytes.length - offset,
-                    offset
+                    offset,
                 );
                 if (!bytesRead) break;
                 offset += bytesRead;
@@ -111,7 +121,7 @@ export class CheckpointStage {
             const content = bytes.subarray(0, offset);
             if (offset !== info.size || commitment(content) !== digest)
                 unavailable();
-            return content.subarray(32);
+            return content.subarray(stageNonceBytes);
         } finally {
             await file.close();
         }
