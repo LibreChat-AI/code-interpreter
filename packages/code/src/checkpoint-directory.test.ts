@@ -58,8 +58,9 @@ async function supportedFixture(t: TestContext): Promise<string | undefined> {
 
 async function assertReusable(path: string): Promise<void> {
     assert.equal(
-        await withCheckpointDirectory(path, admit, async fd => {
-            const pinned = await stat(fd, { bigint: true });
+        await withCheckpointDirectory(path, admit, async (fd, handle) => {
+            assert.equal(fd, `/proc/self/fd/${handle.fd}`);
+            const pinned = await handle.stat({ bigint: true });
             const current = await stat(path, { bigint: true });
             assert.equal(pinned.dev, current.dev);
             assert.equal(pinned.ino, current.ino);
