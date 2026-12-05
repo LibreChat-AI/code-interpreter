@@ -41,6 +41,8 @@ import { checkpointTransition, isCheckpointDigest, readCheckpointAdmission } fro
 import type { StoredWorkspaceRequest } from '../workspace-tools/requests';
 
 const PREFIX = 'codeapi:bridge:v1';
+type PairedAuthorization = Awaited<ReturnType<RedisBridgePairingStore['authorize']>>;
+
 export const BRIDGE_DRAIN_KEY = `${PREFIX}:maintenance:drain`;
 const POLL_INTERVAL_MS = 100;
 const DEFAULT_WORKER_TTL_SECONDS = 60;
@@ -171,6 +173,12 @@ type AssignmentOwnership = Pick<
   | 'durableRequestKey'
 >;
 
+function ownership(assignment: StoredAssignment): AssignmentOwnership {
+  const { assignmentId, workerId, incarnationId, workspaceFence, workspaceLeaseSlot,
+    generation, leaseTokenHash, workerIdentityId, expiresAt, durableRequestKey } = assignment;
+  return { assignmentId, workerId, incarnationId, workspaceFence, workspaceLeaseSlot,
+    generation, leaseTokenHash, workerIdentityId, expiresAt, durableRequestKey };
+}
 const NATIVE_WORKSPACE_FENCE_PREFIX = 'native-workspace:';
 
 /** Fence keys of the linked-worktree lanes enqueued beneath a checkout fence. */
@@ -224,6 +232,7 @@ export interface RegisteredBridgeWorker extends BridgeWorkerRegistration {
   binding?: BridgeWorkerBinding;
   credentialId?: string;
   identityId?: string;
+  checkpointTicketPairingGeneration?: string;
 }
 
 export interface BridgeWorkerStatus {
@@ -611,6 +620,8 @@ export class RedisBridgeStore {
     /** Internal proof transitions only; not wired to deployment configuration or negotiation. */
     private readonly checkpointProofEnabled = false,
     private readonly checkpointProofDurability?: CheckpointProofDurability,
+    /** Test-only until ticket consumption and publication are ready. */
+    private readonly checkpointLeaseTicketsEnabled = false,
   ) {
     if (
       !Number.isSafeInteger(maxWorkspaceLeaseSlots) ||
@@ -621,6 +632,19 @@ export class RedisBridgeStore {
         'Workspace lease slot ceiling must be an integer from 1 to 8',
       );
     }
+  }
+
+  offersCheckpointLeaseTicket(registration: RegisteredBridgeWorker, auth: PairedAuthorization | undefined): boolean {
+    return this.checkpointLeaseTicketsEnabled && auth != null && auth.workerId === registration.workerId &&
+      auth.identityId != null && auth.identityId === registration.identityId &&
+      auth.binding != null && auth.binding.tenantId === registration.binding?.tenantId &&
+      auth.credentialId === auth.activeCredentialId && auth.credentialId === registration.credentialId &&
+      Number.isSafeInteger(auth.pairingGeneration) && auth.pairingGeneration >= 0 &&
+      registration.capabilities.checkpointLeaseTicketV1 === true &&
+      registration.capabilities.workspaceTools?.worktreeOwnerScope === true &&
+      registration.capabilities.workspaceTools.operations.includes('create_worktree') &&
+      registration.capabilities.requiresReadyConfirmation === true &&
+      this.workspaceLeaseCapacity(registration.capabilities.workspaceLeaseSlots) > 1;
   }
 
   workspaceLeaseCapacity(requested = 1): number {
@@ -808,8 +832,15 @@ export class RedisBridgeStore {
           identityId?: string;
           pairingGeneration?: number;
           activeCredentialId?: string;
-        },
+        }
+      | PairedAuthorization,
   ): Promise<number> {
+    registration = { ...registration };
+    delete registration.checkpointTicketPairingGeneration;
+    if (typeof authorization === 'object' && 'workerId' in authorization &&
+      this.offersCheckpointLeaseTicket(registration, authorization)) {
+      registration.checkpointTicketPairingGeneration = String(authorization.pairingGeneration);
+    }
     if (registration.capabilities.workspaceLeaseSlots !== undefined) {
       if (
         !isValidBridgeWorkerCapabilities(registration.capabilities) ||
@@ -1112,7 +1143,12 @@ export class RedisBridgeStore {
         throw new BridgeStoreError('WORKER_FENCED', 'Code environment changed before admission');
       }
       try {
-        await this.enqueueForActiveIncarnation(assignment, assignmentTtlSeconds(Date.parse(assignment.expiresAt)), ready.readyToken, guard);
+        const ticketRegistration = this.checkpointLeaseTicketsEnabled && record.requireTenantBinding &&
+          ready.registration.binding?.tenantId === record.tenantId && ready.readyToken != null &&
+          slot !== undefined && isCheckpointDigest(assignment.worktreeOwnerScope) &&
+          ready.registration.checkpointTicketPairingGeneration != null ? ready.registration : undefined;
+        await this.enqueueForActiveIncarnation(assignment, assignmentTtlSeconds(Date.parse(assignment.expiresAt)),
+          ready.readyToken, guard, ticketRegistration);
       } catch (error) {
         // The atomic drain check rejected enqueue; release only our reservation.
         if (!(error instanceof BridgeDrainError)) throw error;
@@ -1717,6 +1753,7 @@ export class RedisBridgeStore {
     signal?: AbortSignal,
     identityId?: string,
     slot?: number,
+    ticketAuth?: PairedAuthorization,
   ): Promise<CodeBridgeAssignment | undefined> {
     if (slot !== undefined) {
       const registration = await this.registration(workerId);
@@ -1829,10 +1866,20 @@ export class RedisBridgeStore {
           workspaceFence: _workspaceFence,
           durableRequestKey: _durableRequestKey,
           worktreeOwnerScope,
+          checkpointLeaseTicket: _checkpointLeaseTicket,
           ...wireAssignment
         } = assignment;
+        const ticket = this.checkpointLeaseTicketsEnabled && ticketAuth != null
+          ? await this.leaseCommand(this.checkpointLeaseTicket(assignment, registration, ticketAuth),
+              signal, 'Bridge checkpoint lease ticket')
+          : undefined;
+        if (signalAborted(signal)) {
+          await this.returnLease(assignment);
+          return undefined;
+        }
         return {
           ...wireAssignment,
+          ...(ticket != null ? { checkpointLeaseTicket: ticket } : {}),
           ...(worktreeOwnerScope != null && registration.capabilities.workspaceTools?.worktreeOwnerScope === true
             ? { worktreeOwnerScope } : {}),
           remainingMs: Math.max(
@@ -1852,6 +1899,54 @@ export class RedisBridgeStore {
       }
     }
     return undefined;
+  }
+
+  private async checkpointLeaseTicket(
+    assignment: StoredAssignment,
+    registration: RegisteredBridgeWorker,
+    auth: PairedAuthorization,
+  ): Promise<CodeBridgeAssignment['checkpointLeaseTicket']> {
+    const { workerId, incarnationId, assignmentId, workspaceLeaseSlot: slot, workspaceFence,
+      durableRequestKey } = assignment;
+    const pairingGeneration = registration.checkpointTicketPairingGeneration;
+    if (!this.offersCheckpointLeaseTicket(registration, auth) ||
+      pairingGeneration !== String(auth.pairingGeneration) ||
+      assignment.workerIdentityId !== auth.identityId || slot === undefined || workspaceFence == null ||
+      durableRequestKey == null || assignment.executionKind !== 'workspace_tool' ||
+      (assignment.request as WorkspaceToolRequest).operation !== 'create_worktree' ||
+      !isCheckpointDigest(assignment.worktreeOwnerScope) || auth.binding == null || auth.identityId == null) return;
+    const parent = workspaceFenceParent(workspaceFence);
+    if (parent == null) return;
+    const fence = workspaceQuarantineKey(workerId, workspaceFence);
+    const keys = [
+      workspaceFenceReceiptKey(assignmentId), `${fence}:epoch`, fence, workspaceQuarantineKey(workerId, parent),
+      workerKey(workerId), workerReadyKey(workerId), workerIncarnationKey(workerId),
+      workerStableIdentityKey(workerId), `${PREFIX}:pairing-generation:${workerId}`,
+      workerIdentityKey(workerId), credentialDigestKey(auth.credentialId),
+      leaseClaimKey(workerId, incarnationId, slot), `${workerKey(workerId)}:workspace-slots`,
+      assignmentKey(assignmentId), assignmentDeadlineKey(assignmentId), durableRequestKey,
+      incarnationFenceKey(workerId, incarnationId), quarantineKey(workerId, incarnationId),
+      cancellationKey(assignmentId), settlementKey(assignmentId),
+    ];
+    const epoch = await this.redis.eval([
+      "local function get(key) return redis.pcall('GET', KEYS[key]) end",
+      "local function field(key, name) return redis.pcall('HGET', KEYS[key], name) end",
+      "local raw = field(1, 'checkpointLeaseTicketV1')",
+      "if type(raw) ~= 'string' then return nil end",
+      'local ok, ticket = pcall(cjson.decode, raw)',
+      "if not ok or type(ticket) ~= 'table' or type(ticket.epoch) ~= 'string' or type(ticket.ready) ~= 'string' then return nil end",
+      "if field(1, 'metadata') ~= ARGV[1] or field(1, 'epoch') ~= ticket.epoch or get(2) ~= ticket.epoch or get(3) ~= ARGV[2] then return nil end",
+      "if get(5) ~= ARGV[3] or get(6) ~= ticket.ready or get(7) ~= ARGV[4] or get(8) ~= ARGV[5] then return nil end",
+      "if ticket.pairingGeneration ~= ARGV[6] or (get(9) or '0') ~= ARGV[6] or get(10) ~= ARGV[7] or type(get(11)) ~= 'string' then return nil end",
+      'if ticket.ownerScope ~= ARGV[10] or ticket.tenantId ~= ARGV[11] or ticket.credentialId ~= ARGV[7] then return nil end',
+      "if get(12) ~= ARGV[2] or field(13, 'a:' .. ARGV[8]) ~= ARGV[2] or field(13, 'i:' .. ARGV[8]) ~= ARGV[4] then return nil end",
+      "if get(14) ~= ARGV[9] or get(15) ~= '1' or field(16, 'state') ~= 'admitted' or field(16, 'assignment') ~= ARGV[9] then return nil end",
+      "if redis.call('EXISTS', KEYS[4], KEYS[17], KEYS[18], KEYS[19], KEYS[20]) ~= 0 then return nil end",
+      'return ticket.epoch',
+    ].join('\n'), keys.length, ...keys, JSON.stringify(ownership(assignment)), assignmentId,
+    JSON.stringify(registration), incarnationId, auth.identityId, pairingGeneration, auth.credentialId,
+    String(slot), JSON.stringify(assignment), assignment.worktreeOwnerScope, auth.binding.tenantId);
+    if (typeof epoch === 'string' && /^[1-9][0-9]{0,18}$/.test(epoch)) return { version: 1, epoch };
   }
 
   async acknowledgeLease(
@@ -2868,7 +2963,15 @@ export class RedisBridgeStore {
     ttlSeconds: number,
     readyToken?: string,
     guard?: DurableWorkspaceGuard,
+    ticketRegistration?: RegisteredBridgeWorker,
   ): Promise<boolean> {
+    const ticketGeneration = ticketRegistration?.checkpointTicketPairingGeneration;
+    const ticketCredential = ticketRegistration?.credentialId;
+    const ticketTenant = ticketRegistration?.binding?.tenantId;
+    const ticketOwner = assignment.worktreeOwnerScope;
+    const bindTicket = guard != null && ticketTenant != null && ticketGeneration != null && ticketCredential != null &&
+      ticketRegistration?.identityId === assignment.workerIdentityId && assignment.workerIdentityId != null &&
+      ticketOwner != null && readyToken != null;
     const script = [
       "if redis.call('EXISTS', KEYS[#KEYS]) == 1 then return -3 end",
       'local keyCount = tonumber(ARGV[10])',
@@ -2924,6 +3027,15 @@ export class RedisBridgeStore {
       "  local epoch = redis.call('GET', KEYS[9])",
       '  if redis.call(\'PTTL\', KEYS[9]) < tonumber(ARGV[12]) * 1000 then redis.call(\'EXPIRE\', KEYS[9], ARGV[12]) end',
       "  redis.call('HSET', KEYS[8], 'metadata', ARGV[8], 'epoch', epoch)",
+      ...(bindTicket ? [
+        "  if ARGV[9] == 'lane' and redis.pcall('GET', KEYS[#KEYS-5]) == ARGV[14] and",
+        "    (redis.pcall('GET', KEYS[#KEYS-4]) or '0') == ARGV[15] and",
+        "    redis.pcall('GET', KEYS[#KEYS-3]) == ARGV[16] and",
+        "    redis.pcall('GET', KEYS[#KEYS-2]) == ARGV[17] and type(redis.pcall('GET', KEYS[#KEYS-1])) == 'string' then",
+        // Deliberately not checkpointAdmissionV1: a ticket cannot opt this lease into proof votes.
+        "    redis.call('HSET', KEYS[8], 'checkpointLeaseTicketV1', cjson.encode({epoch = epoch, pairingGeneration = ARGV[15], ready = ARGV[7], ownerScope = ARGV[18], tenantId = ARGV[19], credentialId = ARGV[17]}))",
+        '  end',
+      ] : []),
       '  redis.call(\'EXPIRE\', KEYS[8], ARGV[12])',
       'end',
       ...(guard == null ? [] : [
@@ -2951,18 +3063,6 @@ export class RedisBridgeStore {
         ),
       );
     }
-    const receipt: AssignmentOwnership = {
-      assignmentId: assignment.assignmentId,
-      workerId: assignment.workerId,
-      incarnationId: assignment.incarnationId,
-      workspaceFence: assignment.workspaceFence,
-      workspaceLeaseSlot: assignment.workspaceLeaseSlot,
-      generation: assignment.generation,
-      leaseTokenHash: assignment.leaseTokenHash,
-      workerIdentityId: assignment.workerIdentityId,
-      expiresAt: assignment.expiresAt,
-      durableRequestKey: assignment.durableRequestKey,
-    };
     let fenceScope: '' | 'lane' | 'checkout' | 'detached' = '';
     if (assignment.workspaceLeaseSlot !== undefined) {
       keys.push(
@@ -2999,6 +3099,8 @@ export class RedisBridgeStore {
       assignment.workspaceLeaseSlot === undefined ? lockKey(assignment.workerId)
         : `${workerKey(assignment.workerId)}:workspace-slots`);
     if (guard == null) keys.push(assignment.workspaceLeaseSlot === undefined ? lockKey(assignment.workerId) : `${workerKey(assignment.workerId)}:workspace-slots`);
+    if (bindTicket) keys.push(workerKey(assignment.workerId), `${PREFIX}:pairing-generation:${assignment.workerId}`,
+      workerStableIdentityKey(assignment.workerId), workerIdentityKey(assignment.workerId), credentialDigestKey(ticketCredential));
     keys.push(BRIDGE_DRAIN_KEY);
     const result = await this.redis.eval(
       script,
@@ -3011,12 +3113,13 @@ export class RedisBridgeStore {
       String(ttlSeconds * 1000),
       String(Date.parse(assignment.expiresAt)),
       readyToken ?? '',
-      JSON.stringify(receipt),
+      JSON.stringify(ownership(assignment)),
       fenceScope,
       keyCount,
       guard?.token ?? '',
       guard == null ? ttlSeconds : assignmentOutcomeTtlSeconds(assignment),
       this.detachedFenceTtlSeconds(assignment),
+      ...(bindTicket ? [JSON.stringify(ticketRegistration), ticketGeneration, assignment.workerIdentityId!, ticketCredential, ticketOwner, ticketTenant] : []),
     );
     if (Number(result) === -4) throw new BridgeStoreError('ASSIGNMENT_FENCED', 'Bridge assignment reservation was revoked before enqueue');
     if (Number(result) === -3) throw new BridgeDrainError();
