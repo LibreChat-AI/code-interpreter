@@ -3,7 +3,7 @@ import { open, readlink, statfs } from 'node:fs/promises';
 import type { BigIntStats } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 
-import { readLinuxMountInfo } from './identity-mount.js';
+import { readLinuxMountId, readLinuxMountInfo } from './identity-mount.js';
 import { ProcessLockBusyError, tryLockDescriptor } from './process-lock.js';
 
 const MAX_PATH_BYTES = 4095;
@@ -99,36 +99,6 @@ async function openDirectory(
     }
 }
 
-async function mountId(handle: FileHandle): Promise<string> {
-    const info = await open(`/proc/self/fdinfo/${handle.fd}`, 'r');
-    try {
-        const limit = 4096;
-        const buffer = Buffer.alloc(limit);
-        let length = 0;
-        while (length < limit) {
-            const { bytesRead } = await info.read(
-                buffer,
-                length,
-                limit - length,
-                null
-            );
-            if (bytesRead === 0) break;
-            length += bytesRead;
-        }
-        const ids = [
-            ...buffer
-                .toString('ascii', 0, length)
-                .matchAll(/^mnt_id:\s*([0-9]+)$/gm),
-        ];
-        if (length === limit || ids.length !== 1) {
-            throw new Error('Cannot identify checkpoint directory mount');
-        }
-        return ids[0][1];
-    } finally {
-        await info.close();
-    }
-}
-
 async function assertFilesystem(handle: FileHandle, id: string): Promise<void> {
     const { type } = await statfs(descriptor(handle), { bigint: true });
     if (type !== EXT4_SUPER_MAGIC && type !== XFS_SUPER_MAGIC) {
@@ -166,7 +136,7 @@ async function revalidate(
         if (
             status.dev !== directory.dev ||
             status.ino !== directory.ino ||
-            (await mountId(current)) !== directory.mountId ||
+            (await readLinuxMountId(current.fd)) !== directory.mountId ||
             !(
                 await readlink(descriptor(current), { encoding: 'buffer' })
             ).equals(Buffer.from(directory.path))
@@ -208,7 +178,7 @@ export async function withCheckpointDirectory<T>(
         const status = await handle.stat({ bigint: true });
         assertOwned(status, uid);
         const { dev, ino } = status;
-        const id = await mountId(handle);
+        const id = await readLinuxMountId(handle.fd);
         const directory = Object.freeze({ path, dev, ino, mountId: id });
         await assertFilesystem(handle, id);
         if (!(await tryLockDescriptor(handle.fd))) {

@@ -10,6 +10,7 @@ import type { PublicationAuthority, PublicationAttempt } from '../../../packages
 import type { RestoreDestination, WorktreeRestoreIntent } from '../../../packages/code/src/worktree-restore';
 import type { RestoreReservation } from './restore-reservation';
 
+import { exactPairedProof, proofQuery } from '../../../packages/code/src/checkpoint-publication';
 import { withCheckpointDirectory } from '../../../packages/code/src/checkpoint-directory';
 import {
   applyRetentionStore,
@@ -20,6 +21,7 @@ import {
   withUnheldCheckpointHead,
 } from '../../../packages/code/src/checkpoint-retention-store';
 import { encodeRestoreCheckpoint, restoreBinding } from '../../../packages/code/src/checkpoint-restore';
+import { ManagedCheckoutAdmission } from '../../../packages/code/src/managed-checkout';
 import { createBridgeIdentity, signBridgeRequest } from '../../../packages/code/src/identity';
 import { workspaceIsolationKey } from '../../../packages/code/src/protocol';
 import { restoreGit } from '../../../packages/code/src/restore-overlay';
@@ -67,7 +69,7 @@ function git(cwd: string, ...args: string[]) {
   });
 }
 
-async function leaseSource(redis: Client, head: string) {
+async function leaseSource(redis: Client, head: string, current: () => Client) {
   const store = bridge(redis);
   const pairings = new RedisBridgePairingStore(redis);
   const identity = createBridgeIdentity();
@@ -85,7 +87,7 @@ async function leaseSource(redis: Client, head: string) {
       nonce: randomUUID(),
       timestamp: new Date().toISOString(),
     };
-    return pairings.authorize({
+    return new RedisBridgePairingStore(current()).authorize({
       ...proof,
       workerId,
       signature: signBridgeRequest(identity.privateKey, proof),
@@ -230,7 +232,7 @@ async function leaseSource(redis: Client, head: string) {
       const body = { ...query, protocolVersion: 1 as const, incarnationId };
       const paired = await authorize(`/workers/${workerId}/assignments/${id}/checkpoint-proof`, body);
       signal.throwIfAborted();
-      return store.checkpointProof(workerId, id, body, paired);
+      return bridge(current()).checkpointProof(workerId, id, body, paired);
     },
   };
   return {
@@ -302,7 +304,7 @@ live(
         );
         const head = git(checkout, 'rev-parse', 'HEAD').trim();
         const pin = `refs/librechat/checkpoints/${head}`;
-        const { identityId, pairingGeneration, publication, authority, settle } = await leaseSource(redis, head);
+        const { identityId, pairingGeneration, publication, authority, settle } = await leaseSource(redis, head, () => redis);
         const lane = join(checkout, '.worktrees', sourceName);
         git(checkout, 'worktree', 'add', '-qd', lane, head);
         git(checkout, 'update-ref', pin, head);
@@ -384,8 +386,16 @@ live(
         };
         assert.equal(await new RedisRestoreReservations(redis).enroll(enrolled), true);
         let creates = 0;
-        let active = false;
+        const physical = await ManagedCheckoutAdmission.create({
+          workerId, workspaceId,
+          roots: [{ id: workspaceId, root: checkout, identity: source.checkout, writable: true }],
+          common: source.common,
+          source: { name: sourceName, lane: source.lane, registration: source.registration },
+          // This fixture starts restore only. No ordinary writer is enrolled here.
+          begin: async () => false,
+        });
         let reserved: RestoreReservation | undefined;
+        let active = false;
         class Lifecycle extends WorktreeLifecycle {
           override create(...args: Parameters<WorktreeLifecycle['create']>) {
             creates++;
@@ -415,32 +425,32 @@ live(
             },
             {
               async withExclusive(candidate, destination: RestoreDestination, mode, signal, task) {
-                // Test-only join: all local Git work is driven serially by this test.
-                // Production cross-route writer exclusion and attach are not simulated.
-                assert.equal(active, false);
                 assert.deepEqual(candidate, intent);
+                const restoreId = createHash('sha256')
+                  .update(JSON.stringify(['librechat/restore-id/v1', workerId, intent.operation]))
+                  .digest('hex');
+                const row = {
+                  checkout: enrolled,
+                  ownerScope: source.ownerScope,
+                  sourceIncarnation: intent.sourceId,
+                  sourceGuard: quarantine,
+                  restoreId,
+                  selector: intent.selector,
+                  retainedBinding: restoreBinding({ publication, digest, restoreId, destinationReservation: destination.key }).key,
+                  destination: destination.key,
+                };
+                if (mode === 'start') assert.notEqual(await reservations.reserve(row), 'unavailable');
+                assert.equal(await reservations.has(row), true);
+                reserved = row;
+                assert.equal(active, false);
                 active = true;
                 try {
-                  const restoreId = createHash('sha256')
-                    .update(JSON.stringify(['librechat/restore-id/v1', workerId, intent.operation]))
-                    .digest('hex');
-                  const row = {
-                    checkout: enrolled,
-                    ownerScope: source.ownerScope,
-                    sourceIncarnation: intent.sourceId,
-                    sourceGuard: quarantine,
-                    restoreId,
-                    destination: destination.key,
-                  };
-                  if (mode === 'start') assert.notEqual(await reservations.reserve(row), 'unavailable');
-                  assert.equal(await reservations.has(row), true);
-                  reserved = row;
                   return await task({
                     journal,
                     retention,
                     verifyIsolation: isolate,
                     isCurrent: request =>
-                      !signal.aborted &&
+                      active && !signal.aborted &&
                       request.restoreId === row.restoreId &&
                       request.destinationReservation === row.destination &&
                       request.digest === digest &&
@@ -451,6 +461,7 @@ live(
                 }
               },
             },
+            physical,
           );
         };
         const snapshot = async () => ({
@@ -474,6 +485,27 @@ live(
         );
         assert.ok(reserved);
         assert.equal(creates, 1);
+        const persist = (worker: WorkerRestoreAdmission, expected: 'recorded' | 'existing') =>
+          worker.withVerifiedTarget(intent, publication, async (verified, signal) => {
+            assert.equal(active, true);
+            assert.ok(reserved);
+            // Publication provenance is real; the fixture still supplies the local
+            // admission join and does not authenticate a LibreChat attach intent.
+            const query = proofQuery(publication, digest);
+            assert.equal(exactPairedProof(await authority.readPairedProof(query, signal), query), true);
+            signal.throwIfAborted();
+            const reservations = new RedisRestoreReservations(redis);
+            assert.equal(await reservations.recordVerified(reserved, verified), expected);
+            assert.equal(active, true);
+            signal.throwIfAborted();
+            return verified.target;
+          });
+        // The verified result was committed under admission, but the caller did not receive it.
+        await assert.rejects(
+          persist(worker(), 'recorded').then(() => { throw new Error('fixture: lost evidence reply'); }),
+          /fixture: lost evidence reply/,
+        );
+        assert.equal(active, false);
         await durable.stop('SIGKILL');
         redis = await durable.reopen();
         const reopened = worker();
@@ -481,7 +513,12 @@ live(
         assert.deepEqual(await reopened.recover(intent, publication, 'start'), {
           state: 'settled',
         });
-        const target = await reopened.verifyTarget(intent, publication);
+        const verified = await persist(reopened, 'existing');
+        const target = {
+          worktree: verified.worktree,
+          lane: { ...verified.lane, path: join(checkout, '.worktrees', verified.worktree) },
+          registration: { ...verified.registration, path: join(source.common.path, 'worktrees', verified.worktree) },
+        };
         assert.notDeepEqual([target.lane.dev, target.lane.ino], [source.lane.dev, source.lane.ino]);
         assert.notDeepEqual(
           [target.registration.dev, target.registration.ino],
@@ -498,6 +535,17 @@ live(
         assert.deepEqual(await readFile(join(target.lane.path, 'tracked')), working);
         assert.equal(await readFile(join(target.lane.path, 'tool'), 'utf8'), 'literal executable bytes\n');
         assert.equal((await stat(join(target.lane.path, 'tool'))).mode & 0o111, 0o111);
+
+        // The Redis row is not a cached grant. Target drift rejects before the
+        // continuation and leaves the evidence, durable hold and fence intact.
+        await writeFile(join(target.lane.path, 'tracked'), 'unexpected drift');
+        let invoked = false;
+        await assert.rejects(reopened.withVerifiedTarget(intent, publication, async () => {
+          invoked = true;
+        }));
+        assert.equal(invoked, false);
+        await writeFile(join(target.lane.path, 'tracked'), working);
+        assert.deepEqual(await persist(reopened, 'existing'), verified);
 
         // A valid result cannot be re-derived from a replacement journal at the
         // same path. Do not recreate it, release the operation, or unpin HEAD.
@@ -520,7 +568,7 @@ live(
         });
         await rename(journal, `${journal}-original`);
         await mkdir(journal, { mode: 0o700 });
-        await assert.rejects(reopened.verifyTarget(intent, publication), /Fixture directory enrollment changed/);
+        await assert.rejects(persist(reopened, 'existing'), /Fixture directory enrollment changed/);
         await assert.rejects(
           reopened.recover(intent, publication, 'start'),
           /Fixture directory enrollment changed/,

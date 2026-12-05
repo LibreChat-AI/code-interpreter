@@ -29,6 +29,8 @@ const intent: RestoreReservation = {
   ownerScope: '2'.repeat(64), sourceIncarnation: '3'.repeat(64),
   sourceGuard: { ownerId: 'fixture-assignment', quarantinedAt: '2026-01-01T00:00:00.000Z' },
   restoreId: '4'.repeat(64), destination: '5'.repeat(64),
+  selector: { sequence: 1, digest: '6'.repeat(64) },
+  retainedBinding: '7'.repeat(64),
 };
 
 async function register(store: RedisBridgeStore) {

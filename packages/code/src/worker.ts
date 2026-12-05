@@ -43,6 +43,15 @@ import type {
 import type { RuntimeLease, RuntimeSupervisor } from './runtime.js';
 import type { WorkspaceToolExecutor } from './workspace.js';
 
+/** Trusted in-process port used by the disposable host-file composition. */
+interface ManagedCheckoutPort {
+  readonly workerId: string;
+  readonly tools: WorkspaceToolExecutor;
+  protects(assignment: BridgeAssignment): boolean;
+  assertReset(workspaceId: string): void;
+  withAssignment<T>(assignment: BridgeAssignment, run: () => Promise<T>, signal?: AbortSignal): Promise<T>;
+}
+
 export interface BridgeWorkerOptions {
   codeApiUrl: string;
   token?: string;
@@ -53,6 +62,8 @@ export interface BridgeWorkerOptions {
   runtimeSupervisor?: RuntimeSupervisor;
   capabilities: BridgeWorkerCapabilities;
   workspaceTools?: WorkspaceToolExecutor;
+  /** Internal disposable fixture only; no CLI or wire enrollment. */
+  managedCheckout?: ManagedCheckoutPort;
   instructionDescriptors?: () => Promise<ReadonlyMap<string, readonly RepositoryInstructionDescriptor[]> | undefined>;
   workspaceProgrammatic?: {
     /**
@@ -561,6 +572,13 @@ export class BridgeWorker {
   private serverClockOffsetMs = MAX_PROOF_CLOCK_SKEW_MS;
 
   constructor(private readonly options: BridgeWorkerOptions) {
+    const managed = options.managedCheckout;
+    if (managed && (managed.workerId !== options.workerId || !options.identity || options.token ||
+      options.workspaceTools !== managed.tools || options.instructionDescriptors || options.workspaceProgrammatic ||
+      options.workspaceQuarantineResolver || options.linkedWorktreeNames || options.runtimeSupervisor || options.sandboxEndpoint ||
+      options.capabilities.statefulWorkspace)) {
+      throw new BridgeProtocolError('Managed checkout requires an isolated host-file worker');
+    }
     const requestedSlots = options.capabilities.workspaceLeaseSlots;
     if (
       requestedSlots !== undefined &&
@@ -582,7 +600,7 @@ export class BridgeWorker {
         'Bridge worker accepts either a runtime supervisor or sandbox endpoint, not both',
       );
     }
-    if (options.runtimeSupervisor == null && !options.sandboxEndpoint?.trim()) {
+    if (!managed && options.runtimeSupervisor == null && !options.sandboxEndpoint?.trim()) {
       throw new BridgeProtocolError(
         'Bridge worker requires a runtime supervisor',
       );
@@ -669,12 +687,14 @@ export class BridgeWorker {
     }
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.codeApiUrl = normalizedBaseUrl(options.codeApiUrl);
-    this.runtimeSupervisor =
-      options.runtimeSupervisor ??
-      new EndpointRuntimeSupervisor({
-        endpoint: options.sandboxEndpoint ?? '',
-        statefulWorkspace: options.capabilities.statefulWorkspace,
-      });
+    this.runtimeSupervisor = managed ? {
+      async acquire() { throw new BridgeProtocolError('Managed worker has no sandbox grants'); },
+      async reset() { throw new BridgeProtocolError('Managed worker has no sandbox grants'); },
+      async quarantine() { throw new BridgeProtocolError('Managed worker has no sandbox grants'); },
+    } : options.runtimeSupervisor ?? new EndpointRuntimeSupervisor({
+      endpoint: options.sandboxEndpoint ?? '',
+      statefulWorkspace: options.capabilities.statefulWorkspace,
+    });
     this.incarnationId =
       options.incarnationId ?? randomBytes(18).toString('base64url');
     this.compatibleCapabilities = registrationCompatibleCapabilities(
@@ -937,6 +957,7 @@ export class BridgeWorker {
     runtimeSessionId: string,
     signal?: AbortSignal,
   ): Promise<void> {
+    if (this.options.managedCheckout) throw new BridgeProtocolError('Managed worker has no sandbox grants');
     if (runtimeSessionId.trim().length === 0) {
       throw new BridgeProtocolError('Runtime session ID is required');
     }
@@ -966,6 +987,7 @@ export class BridgeWorker {
     workspaceInstanceId?: string,
     worktree?: string,
   ): Promise<void> {
+    this.options.managedCheckout?.assertReset(workspaceId);
     const workspace = this.options.capabilities.workspaceTools?.workspaces.find(
       (root) => root.id === workspaceId,
     );
@@ -1136,7 +1158,8 @@ export class BridgeWorker {
         error.status < 500 &&
         error.status !== 408 &&
         error.status !== 429;
-      if (!definiteRejection) {
+      // A redelivery may already have consumed the managed writer's one-time start.
+      if (!definiteRejection && !this.options.managedCheckout?.protects(adjustedAssignment)) {
         await this.rejectUnexecutedAssignment(
           adjustedAssignment,
           'Bridge lease acknowledgement delivery was ambiguous',
@@ -1150,10 +1173,12 @@ export class BridgeWorker {
         (Date.now() - acknowledgementStartedAtMs),
     );
     if (remainingMs <= 0) {
-      await this.rejectUnexecutedAssignment(
-        adjustedAssignment,
-        'Bridge assignment expired during lease acknowledgement',
-      );
+      if (!this.options.managedCheckout?.protects(adjustedAssignment)) {
+        await this.rejectUnexecutedAssignment(
+          adjustedAssignment,
+          'Bridge assignment expired during lease acknowledgement',
+        );
+      }
       throw new BridgeProtocolError(
         'Bridge assignment expired during lease acknowledgement',
       );
@@ -1237,9 +1262,10 @@ export class BridgeWorker {
         let assignment: BridgeAssignment | undefined;
         try {
           assignment = await this.lease(controller.signal, slot);
-          retries = 0;
+          if (assignment == null || !this.options.managedCheckout) retries = 0;
           if (assignment == null) continue;
           await this.executeAndSettle(assignment, controller.signal);
+          retries = 0;
         } catch (error) {
           if (
             error instanceof BridgeWorkspaceQuarantinedError &&
@@ -1271,14 +1297,17 @@ export class BridgeWorker {
             }
           }
           if (controller.signal.aborted) return;
-          if (
+          // Do not settle on an inconclusive admission or cancel independent slots.
+          const denied = this.options.managedCheckout && assignment != null &&
+            error instanceof BridgeProtocolError && error.code === 'MANAGED_CHECKOUT_UNAVAILABLE';
+          if (!denied && (
             assignment != null ||
             (error instanceof BridgeProtocolError &&
               (error.status === 401 ||
                 error.status === 403 ||
                 error.code === 'WORKER_FENCED' ||
                 error.code === 'WORKER_QUARANTINED'))
-          ) {
+          )) {
             fail(error);
             return;
           }
@@ -1503,6 +1532,35 @@ export class BridgeWorker {
     assignment: BridgeAssignment,
     signal?: AbortSignal,
   ): Promise<void> {
+    const admission = this.options.managedCheckout;
+    if (admission) {
+      const exact = structuredClone(assignment);
+      if (exact.incarnationId !== this.incarnationId)
+        throw new BridgeProtocolError('Managed assignment belongs to another incarnation', undefined, 'WORKER_FENCED');
+      // Do not settle a denial here: a replay can name the exact live writer.
+      // Inconclusive admission (including a lost CAS reply) keeps its Redis fence.
+      const deadline = Date.now() + this.assignmentRemainingMs(exact);
+      const assertTime = () => {
+        if (!(Date.now() < deadline)) {
+          throw new BridgeProtocolError('Managed assignment admission expired', undefined, 'MANAGED_CHECKOUT_UNAVAILABLE');
+        }
+      };
+      assertTime();
+      return admission.withAssignment(exact, () => {
+        // Time spent waiting for the one-time start is part of the lease. If
+        // it ran out, leave the potentially consumed start fenced, not settled.
+        assertTime();
+        return this.executeAdmitted(exact, signal, deadline);
+      }, signal);
+    }
+    return this.executeAdmitted(assignment, signal);
+  }
+
+  private async executeAdmitted(
+    assignment: BridgeAssignment,
+    signal?: AbortSignal,
+    deadline?: number,
+  ): Promise<void> {
     const worktree = this.assignmentWorkspaceId(assignment);
     const detached = worktree != null && this.assignmentDetached(assignment);
     /** A detached command occupies only itself: it neither waits for its worktree nor holds it. */
@@ -1534,7 +1592,7 @@ export class BridgeWorker {
           abortableDelay(
             Math.max(
               0,
-              this.assignmentRemainingMs(assignment) - (Date.now() - waitingAt),
+              (deadline ?? waitingAt + this.assignmentRemainingMs(assignment)) - Date.now(),
             ),
             waitController.signal,
           ).then(() => false),
@@ -1562,7 +1620,7 @@ export class BridgeWorker {
       this.activeAssignmentIds.add(assignment.assignmentId);
     }
     const adjusted =
-      assignment.remainingMs === undefined
+      deadline !== undefined || assignment.remainingMs === undefined
         ? assignment
         : {
             ...assignment,
@@ -1572,7 +1630,7 @@ export class BridgeWorker {
             ),
           };
     try {
-      await this.executeOwned(adjusted, signal);
+      await this.executeOwned(adjusted, signal, deadline);
     } catch (error) {
       if (
         worktree != null &&
@@ -1743,6 +1801,7 @@ export class BridgeWorker {
   private async executeOwned(
     assignment: BridgeAssignment,
     signal?: AbortSignal,
+    deadline?: number,
   ): Promise<void> {
     const unresolvedGuard = this.workspaceGuard(assignment);
     const guard =
@@ -1762,11 +1821,11 @@ export class BridgeWorker {
       Number.isSafeInteger(assignment.remainingMs) &&
       (assignment.remainingMs ?? -1) >= 0
         ? Date.parse(assignment.expiresAt) -
-          (Date.now() + (assignment.remainingMs ?? 0))
+          (deadline ?? Date.now() + (assignment.remainingMs ?? 0))
         : 0;
     this.serverClockOffsetMs = serverClockOffsetMs;
     const localDeadlineAtMs =
-      Date.now() + this.assignmentRemainingMs(assignment);
+      deadline ?? Date.now() + this.assignmentRemainingMs(assignment);
     try {
       await this.refreshCredential(
         signal,

@@ -2,7 +2,9 @@ import { createHash } from 'node:crypto';
 
 import type { FileHandle } from 'node:fs/promises';
 import type { PublicationAttempt } from './checkpoint-publication.js';
+import type { RestoreEvidence } from './restore-evidence.js';
 import type { RestoreRequest } from './checkpoint-restore.js';
+import type { ManagedCheckoutAdmission } from './managed-checkout.js';
 import type {
     RestoreDestination,
     WorktreeRestoreBackend,
@@ -50,6 +52,27 @@ interface RestoreAdmission {
     ): Promise<T>;
 }
 
+function restoreRequest(
+    publication: PublicationAttempt,
+    intent: WorktreeRestoreIntent,
+    destination: string
+): RestoreRequest {
+    return {
+        publication,
+        digest: intent.selector.digest,
+        restoreId: createHash('sha256')
+            .update(
+                JSON.stringify([
+                    'librechat/restore-id/v1',
+                    publication.workerId,
+                    intent.operation,
+                ])
+            )
+            .digest('hex'),
+        destinationReservation: destination,
+    };
+}
+
 function unavailable(): never {
     throw new Error('Managed worktree restore admission unavailable');
 }
@@ -59,6 +82,7 @@ export class WorkerRestoreAdmission {
     constructor(
         private readonly options: Options,
         private readonly admission: RestoreAdmission,
+        private readonly checkout: ManagedCheckoutAdmission,
     ) {}
 
     async recover(
@@ -79,10 +103,54 @@ export class WorkerRestoreAdmission {
         return this.worker(publication).verifyTarget(intent, stop);
     }
 
+    /**
+     * Commit evidence while checkout/target admission is held. A lost or failed
+     * continuation is ambiguous; it must not release the retained hold or target.
+     */
+    async withVerifiedTarget<T>(
+        input: WorktreeRestoreIntent,
+        attempt: PublicationAttempt,
+        task: (evidence: RestoreEvidence, signal: AbortSignal) => Promise<T>,
+        stop?: AbortSignal
+    ): Promise<T> {
+        const intent = structuredClone(input);
+        const publication = structuredClone(attempt);
+        return this.worker(publication).withVerifiedTarget(
+            intent,
+            ({ worktree, lane, registration }, destination, signal) => {
+                const request = restoreRequest(publication, intent, destination);
+                return task(
+                    {
+                        workerId: publication.workerId,
+                        checkout: {
+                            dev: intent.source.checkout.dev,
+                            ino: intent.source.checkout.ino,
+                        },
+                        ownerScope: intent.source.ownerScope,
+                        sourceIncarnation: intent.sourceId,
+                        sourceGuard: intent.quarantine,
+                        restoreId: request.restoreId,
+                        destination,
+                        selector: intent.selector,
+                        retainedBinding: restoreBinding(request).key,
+                        target: {
+                            worktree,
+                            lane: { dev: lane.dev, ino: lane.ino },
+                            registration: { dev: registration.dev, ino: registration.ino },
+                        },
+                    },
+                    signal,
+                );
+            },
+            stop
+        );
+    }
+
     private worker(input: PublicationAttempt) {
         const publication = structuredClone(input);
         const { workerId } = this.options;
         const admission = this.admission;
+        const checkout = this.checkout;
         const backend: WorktreeRestoreBackend = {
             async withReservation(intent, destination, mode, signal, task) {
                 if (
@@ -92,61 +160,59 @@ export class WorkerRestoreAdmission {
                     publication.ref.sequence !== intent.selector.sequence
                 )
                     unavailable();
-                const request: RestoreRequest = {
-                    publication,
-                    digest: intent.selector.digest,
-                    restoreId: createHash('sha256')
-                        .update(
-                            JSON.stringify([
-                                'librechat/restore-id/v1',
-                                workerId,
-                                intent.operation,
-                            ]),
-                        )
-                        .digest('hex'),
-                    destinationReservation: destination.key,
-                };
+                const request = restoreRequest(publication, intent, destination.key);
                 restoreBinding(request);
-                return admission.withExclusive(
-                    structuredClone(intent),
-                    { ...destination },
-                    mode,
-                    signal,
-                    async reservation => {
-                        const isCurrent = () =>
-                            !signal.aborted &&
-                            reservation.isCurrent(structuredClone(request)) ===
-                                true;
-                        const assertCurrent = () => {
-                            if (!isCurrent()) unavailable();
-                        };
-                        assertCurrent();
-                        if (reservation.journal === reservation.retention)
-                            unavailable();
-                        return withCheckpointDirectory(
-                            reservation.journal,
-                            directory => reservation.verifyIsolation(directory),
-                            async (_path, journal) => {
+                if (checkout.workerId !== workerId) unavailable();
+                return checkout.withRestore(
+                    intent,
+                    () =>
+                        admission.withExclusive(
+                            structuredClone(intent),
+                            { ...destination },
+                            mode,
+                            signal,
+                            async reservation => {
+                                const isCurrent = () =>
+                                    !signal.aborted &&
+                                    reservation.isCurrent(
+                                        structuredClone(request)
+                                    ) === true;
+                                const assertCurrent = () => {
+                                    if (!isCurrent()) unavailable();
+                                };
                                 assertCurrent();
-                                const result = await task({
-                                    journal,
-                                    assertCurrent,
-                                    readExact: () =>
-                                        readCheckpoint(
+                                if (
+                                    reservation.journal ===
+                                    reservation.retention
+                                )
+                                    unavailable();
+                                return withCheckpointDirectory(
+                                    reservation.journal,
+                                    directory =>
+                                        reservation.verifyIsolation(directory),
+                                    async (_path, journal) => {
+                                        assertCurrent();
+                                        const result = await task({
                                             journal,
-                                            reservation,
-                                            request,
-                                            mode,
-                                            signal,
-                                            isCurrent,
-                                            intent.source.checkout.path,
-                                        ),
-                                });
-                                assertCurrent();
-                                return result;
-                            },
-                        );
-                    },
+                                            assertCurrent,
+                                            readExact: () =>
+                                                readCheckpoint(
+                                                    journal,
+                                                    reservation,
+                                                    request,
+                                                    mode,
+                                                    signal,
+                                                    isCurrent,
+                                                    intent.source.checkout.path
+                                                ),
+                                        });
+                                        assertCurrent();
+                                        return result;
+                                    }
+                                );
+                            }
+                        ),
+                    signal
                 );
             },
         };

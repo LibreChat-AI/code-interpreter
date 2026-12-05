@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import type { FileHandle } from 'node:fs/promises';
-import { LocalWorkspaceTools, WorkspaceToolError } from './workspace.js';
+import { LocalWorkspaceTools, readPinnedWorkspaceFile, WorkspaceToolError } from './workspace.js';
+import { readLinuxMountInfo, unredirectedMountId } from './identity-mount.js';
 import { WorkspaceRootAccess } from './root-access.js';
 import { captureWorkspaceRootIdentity } from './root-identity.js';
 import { readRepositoryInstructions } from './instructions.js';
@@ -371,6 +372,99 @@ test('file and root replacement cannot redirect a held streaming read; descripto
     assert.equal(fileHandle?.fd, -1);
     assert.equal(rootHandle?.fd, -1);
     await assert.rejects(read(), hasCode('REGISTRATION_INVALID'));
+});
+
+test('pinned read waits for outstanding I/O and both closes, even after abort', {
+    skip: process.platform !== 'linux',
+    timeout: 5000,
+}, async t => {
+    const { root, prototype } = await fixture(t, true);
+    await fs.writeFile(join(root, 'file'), 'inside');
+    const lane = await captureWorkspaceRootIdentity(root);
+    const mount = unredirectedMountId(await readLinuxMountInfo(), root);
+    assert.ok(mount);
+    const controller = new AbortController();
+    const gate = () => {
+        let release!: () => void;
+        const wait = new Promise<void>(resolve => { release = resolve; });
+        return { wait, release };
+    };
+    const entered = gate();
+    const resume = gate();
+    const closing = gate();
+    const finishClose = gate();
+    const originalRead = prototype.read;
+    const originalClose = WorkspaceRootAccess.prototype.close;
+    let file: FileHandle | undefined;
+    let closed = 0;
+    let done = false;
+    t.mock.method(prototype, 'read', async function (
+        this: FileHandle, ...args: unknown[]
+    ) {
+        if (args[2] !== 3 || args[3] !== 0) return Reflect.apply(originalRead, this, args) as ReturnType<typeof originalRead>;
+        file = this;
+        entered.release();
+        await resume.wait;
+        return Reflect.apply(originalRead, this, args) as ReturnType<typeof originalRead>;
+    });
+    t.mock.method(WorkspaceRootAccess.prototype, 'close', async function (this: WorkspaceRootAccess) {
+        assert.equal(file?.fd, -1);
+        closing.release();
+        await finishClose.wait;
+        await originalClose.call(this);
+        assert.equal(this.handle.fd, -1);
+    });
+    const result = readPinnedWorkspaceFile(lane, mount, {
+        protocolVersion: 1, operation: 'read_file', workspaceId: 'primary', path: 'file',
+    }, async () => {}, controller.signal, () => { closed++; });
+    const rejection = assert.rejects(result, hasCode('EXECUTION_ABORTED')).finally(() => { done = true; });
+    void rejection.catch(() => {});
+    try {
+        await Promise.race([entered.wait, rejection.then(() => assert.fail('No read entered'))]);
+        controller.abort();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(done, false);
+        assert.equal(closed, 0);
+        assert.notEqual(file?.fd, -1);
+        resume.release();
+        await Promise.race([closing.wait, rejection.then(() => assert.fail('No root close entered'))]);
+        assert.equal(done, false);
+        assert.equal(closed, 0);
+        finishClose.release();
+        await rejection;
+        assert.equal(closed, 1);
+    } finally {
+        resume.release();
+        finishClose.release();
+        await rejection.catch(() => {});
+    }
+});
+
+test('pinned read caps total scan work, not only returned bytes', {
+    skip: process.platform !== 'linux',
+    timeout: 5000,
+}, async t => {
+    const { root, prototype } = await fixture(t, true);
+    const limit = 8 * 1024 * 1024;
+    await fs.truncate(join(root, 'file'), limit + 1);
+    const lane = await captureWorkspaceRootIdentity(root);
+    const mount = unredirectedMountId(await readLinuxMountInfo(), root);
+    assert.ok(mount);
+    const original = prototype.read;
+    let bytes = 0;
+    let closed = 0;
+    t.mock.method(prototype, 'read', async function (
+        this: FileHandle, ...args: unknown[]
+    ) {
+        const result = await (Reflect.apply(original, this, args) as ReturnType<typeof original>);
+        if (typeof args[3] === 'number') bytes += result.bytesRead;
+        return result;
+    });
+    await assert.rejects(readPinnedWorkspaceFile(lane, mount, {
+        protocolVersion: 1, operation: 'read_file', workspaceId: 'primary', path: 'file', startLine: 2,
+    }, async () => {}, undefined, () => { closed++; }), hasCode('READ_LIMIT_EXCEEDED'));
+    assert.equal(bytes, limit);
+    assert.equal(closed, 1);
 });
 
 test('oversized lines and I/O failures close file and held-root descriptors', async t => {

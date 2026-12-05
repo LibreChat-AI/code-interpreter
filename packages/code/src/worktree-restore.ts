@@ -40,6 +40,7 @@ import { captureWorktreeCheckpoint } from './worktree-checkpoint.js';
 
 import type { FileHandle } from 'node:fs/promises';
 import type { LinkedWorktreeSource } from './linked-worktrees.js';
+import type { RestoreSelector } from './restore-evidence.js';
 import type { RestoreSettlement } from './restore-settlement.js';
 import type { WorkspaceRootIdentity } from './root-identity.js';
 import type {
@@ -48,7 +49,7 @@ import type {
 } from './worktree-checkpoint.js';
 import type { WorktreeLifecycle } from './worktree-lifecycle.js';
 
-export type RestoreSelector = Readonly<{ sequence: number; digest: string }>;
+export type { RestoreSelector } from './restore-evidence.js';
 
 /** Assembled by the worker from authorized operation, verified enrollment and durable guard records. */
 export interface WorktreeRestoreIntent {
@@ -106,6 +107,7 @@ export interface RestoreTarget {
 interface RestoreSession {
     key: string;
     journal: FileHandle;
+    signal: AbortSignal;
     assertAbsent: () => Promise<void>;
     prepare: () => Promise<() => Promise<string>>;
     verify: (fingerprint: string) => Promise<RestoreTarget>;
@@ -196,6 +198,25 @@ export class WorktreeRestore {
         return this.withSession(input, 'status', stop, session =>
             verifySettledRestore(session.journal, session.key, session.verify)
         );
+    }
+
+    /** Trusted worker continuation, not an attach grant. Await all work before leaving it. */
+    withVerifiedTarget<T>(
+        input: WorktreeRestoreIntent,
+        task: (target: RestoreTarget, key: string, signal: AbortSignal) => Promise<T>,
+        stop?: AbortSignal
+    ): Promise<T> {
+        return this.withSession(input, 'status', stop, async session => {
+            const target = await verifySettledRestore(
+                session.journal,
+                session.key,
+                session.verify
+            );
+            session.signal.throwIfAborted();
+            const result = await task(target, session.key, session.signal);
+            session.signal.throwIfAborted();
+            return result;
+        });
     }
 
     private async withSession<T>(
@@ -619,6 +640,7 @@ export class WorktreeRestore {
                 return task({
                     journal,
                     key,
+                    signal,
                     assertAbsent,
                     prepare,
                     verify: async expected => {

@@ -1,323 +1,30 @@
 import { expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
-import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import express from 'express';
-
-import {
-    createBridgeIdentity,
-    signBridgeRequest,
-} from '../../../packages/code/src/identity';
 import type { BridgeAssignment } from '../../../packages/code/src/protocol';
-import { applyPrincipal } from '../auth/principal';
-import { createTestRedisAof } from '../test/redis';
-import { RedisWorkspaceRequests } from '../workspace-tools/requests';
-import { createWorkspaceToolsRouter } from '../workspace-tools/router';
-import { RedisBridgePairingStore } from './pairing';
-import type { RestoreReservation } from './restore-reservation';
 import { RedisRestoreReservations } from './restore-reservation';
-import { createBridgeRouter } from './router';
-import { RedisBridgeStore } from './store';
+import {
+    ack,
+    operations,
+    paths,
+    pid,
+    queue,
+    read,
+    reconcileOutcome,
+    settle,
+    withFixture,
+    write,
+} from './restore-dispatch-fixture';
 
-const pid = {
-    userId: 'user',
-    tenantId: 'tenant',
-    principalSource: 'librechat_jwt',
-} as const;
-const workerId = 'restore-test';
-const incarnationId = 'restore-test-current';
-const worker = `/workers/${workerId}`;
-const write = {
-    protocolVersion: 1,
-    operation: 'write_file',
-    workspaceId: 'primary',
-    worktree: 'lane',
-    path: 'test.txt',
-    content: 'example',
-} as const;
-const operations = ['write_file'] as const;
-const queue = `codeapi:bridge:v1:worker:${workerId}:incarnation:${incarnationId}:assignments:slot:0`;
-const ack = `codeapi:bridge:v1:worker:${workerId}:incarnation:${incarnationId}:lease-ack:slot:0`;
-
-type Client = Awaited<
-    ReturnType<Awaited<ReturnType<typeof createTestRedisAof>>['reopen']>
->;
-
-async function withFixture(
-    run: (fixture: Awaited<ReturnType<typeof setup>>) => Promise<void>
-) {
-    const dir = await mkdtemp(join(tmpdir(), 'codeapi-restore-dispatch-'));
-    const redis = await createTestRedisAof(dir);
-    try {
-        await run(await setup(redis, dir));
-    } finally {
-        await redis.dispose();
-        await rm(dir, { recursive: true, force: true });
-    }
-}
-
-async function setup(
-    aof: Awaited<ReturnType<typeof createTestRedisAof>>,
-    dir: string
-) {
-    const redis = await aof.reopen();
-    const pairings = new RedisBridgePairingStore(redis);
-    const binding = {
-        tenantId: pid.tenantId,
-        principal: { type: 'tenant', id: pid.tenantId },
-    } as const;
-    const identity = createBridgeIdentity();
-    const { credential } = await pairings.redeem({
-        workerId,
-        publicKey: identity.publicKey,
-        code: (await pairings.issue(workerId, binding)).code,
-    });
-    const proof = (path: string, body: object) => {
-        const input = {
-            credential,
-            path,
-            method: 'POST',
-            timestamp: new Date().toISOString(),
-            nonce: randomUUID(),
-            body: JSON.stringify(body),
-        };
-        return {
-            ...input,
-            signature: signBridgeRequest(identity.privateKey, input),
-        };
-    };
-    const auth = await pairings.authorize({ ...proof('/test', {}), workerId });
-    const file = await stat(dir, { bigint: true });
-    const intent: RestoreReservation = {
-        checkout: {
-            workerId,
-            workerIdentityId: auth.identityId!,
-            tenantId: binding.tenantId,
-            pairingGeneration: auth.pairingGeneration,
-            checkoutIncarnation: '1'.repeat(64),
-            device: String(file.dev),
-            inode: String(file.ino),
-        },
-        ownerScope: '2'.repeat(64),
-        sourceIncarnation: '3'.repeat(64),
-        sourceGuard: {
-            ownerId: 'source',
-            quarantinedAt: new Date().toISOString(),
-        },
-        restoreId: '4'.repeat(64),
-        destination: '5'.repeat(64),
-    };
-    const reservations = new RedisRestoreReservations(redis);
-    const start = async (
-        client: Client = redis,
-        enabled = true,
-        timeoutMs?: number
-    ) => {
-        const store = new RedisBridgeStore(
-            client,
-            60,
-            1000,
-            2,
-            false,
-            true,
-            false,
-            undefined,
-            false,
-            enabled
-                ? { checkout: intent.checkout, workspaceId: write.workspaceId }
-                : undefined
-        );
-        const requests = new RedisWorkspaceRequests(client, store);
-        const app = express();
-        app.use(express.json());
-        app.use(
-            createBridgeRouter({
-                enabled: true,
-                store,
-                pairings: new RedisBridgePairingStore(client),
-                authMode: 'paired',
-                configuredWorkerId: workerId,
-                adminToken: 'fixture',
-            })
-        );
-        app.use((req, _res, next) => {
-            applyPrincipal(req, pid);
-            next();
-        });
-        app.use(
-            createWorkspaceToolsRouter({
-                store,
-                requests,
-                backend: 'remote-bridge',
-                configuredWorkerId: workerId,
-                dynamicWorkers: false,
-                timeoutMs,
-                isShuttingDown: () => false,
-            })
-        );
-        const server = createServer(app);
-        server.listen(0, '127.0.0.1');
-        await once(server, 'listening');
-        const address = server.address();
-        if (address == null || typeof address === 'string')
-            throw new Error('Missing listener');
-        const url = `http://127.0.0.1:${address.port}`;
-        const workerPost = (path: string, body: object) => {
-            const signed = proof(path, body);
-            return fetch(url + path, {
-                method: 'POST',
-                body: signed.body,
-                headers: {
-                    'Content-Type': 'application/json',
-                    Authorization: `Bridge ${credential}`,
-                    'X-LibreChat-Code-Timestamp': signed.timestamp,
-                    'X-LibreChat-Code-Nonce': signed.nonce,
-                    'X-LibreChat-Code-Signature': signed.signature,
-                },
-            });
-        };
-        const send = (
-            requestId?: string,
-            request = write as Omit<typeof write, 'worktree'> & {
-                worktree: string;
-            }
-        ) =>
-            fetch(
-                url +
-                    `/workspace-tools/${
-                        requestId == null ? 'execute' : 'requests'
-                    }`,
-                {
-                    method: 'POST',
-                    body: JSON.stringify(request),
-                    headers: {
-                        'Content-Type': 'application/json',
-                        ...(requestId == null
-                            ? {}
-                            : {
-                                  'X-LibreChat-Workspace-Request-Id': requestId,
-                              }),
-                    },
-                }
-            );
-        const lease = async (
-            waitMs = 0
-        ): Promise<BridgeAssignment | undefined> => {
-            const result = await workerPost(`${worker}/lease`, {
-                protocolVersion: 1,
-                incarnationId,
-                waitMs,
-                workspaceLeaseSlot: 0,
-            });
-            expect(result.status).toBe(200);
-            return (await result.json()).assignment;
-        };
-        const register = async () => {
-            const response = await workerPost('/workers/register', {
-                protocolVersion: 1,
-                workerId,
-                incarnationId,
-                capabilities: {
-                    sandboxProfile: 'native-srt',
-                    statefulWorkspace: false,
-                    runtimes: ['bash'],
-                    workspaceLeaseSlots: 2,
-                    requiresReadyConfirmation: true,
-                    workspaceTools: {
-                        protocolVersion: 1,
-                        operations,
-                        workspaces: [
-                            {
-                                id: write.workspaceId,
-                                workspaceScopes: ['git_linked_worktree'],
-                                operations,
-                            },
-                        ],
-                    },
-                },
-            });
-            expect(response.status).toBe(200);
-            const { registrationGeneration } = await response.json();
-            expect(
-                (
-                    await workerPost(`${worker}/ready`, {
-                        protocolVersion: 1,
-                        incarnationId,
-                        registrationGeneration,
-                    })
-                ).status
-            ).toBe(200);
-        };
-        return {
-            requests,
-            register,
-            send,
-            lease,
-            workerPost,
-            close: () => {
-                server.close();
-                server.closeAllConnections();
-            },
-        };
-    };
-    return { aof, redis, intent, reservations, start };
-}
-
-function settle(assignment: BridgeAssignment) {
-    const path = `${worker}/assignments/${assignment.assignmentId}`;
-    const ownership = {
-        protocolVersion: 1,
-        generation: assignment.generation,
-        incarnationId,
-        leaseToken: assignment.leaseToken,
-    };
-    const cleanup = {
-        ...ownership,
-        status: 'rejected',
-        error: 'workspace cleanup',
-    };
-    const outcome = {
-        ...ownership,
-        status: 'fulfilled',
-        result: {
-            protocolVersion: 1,
-            operation: 'write_file',
-            workspaceId: write.workspaceId,
-            path: write.path,
-            created: true,
-            bytesWritten: 7,
-        },
-    };
-    return { path, ownership, cleanup, outcome };
-}
-
-async function reconcileOutcome(
-    requests: RedisWorkspaceRequests,
-    id: string,
-    state: 'completed' | 'failed' = 'completed'
-) {
-    const deadline = Date.now() + 2000;
-    do {
-        await requests.reconcile();
-        if ((await requests.get(pid, id))?.state === state) return;
-        await Bun.sleep(20);
-    } while (Date.now() < deadline);
-    throw new Error(`Durable ${state} outcome was not reconciled`);
-}
-
-for (const path of ['direct', 'durable'] as const) {
-    test(`${path}: restore wins before dispatch; neither queue publishes a lease`, async () =>
-        withFixture(async ({ start, intent, reservations }) => {
+for (const [path, request] of paths) {
+    test(`${path} ${request.operation}: restore wins before dispatch; neither queue publishes a lease`, async () =>
+        withFixture(async ({ start, redis, intent, reservations }) => {
             const app = await start();
             try {
                 await app.register();
                 expect(await reservations.enroll(intent.checkout)).toBe(true);
                 const id = randomUUID();
                 if (path === 'durable')
-                    expect((await app.send(id)).status).toBe(202);
+                    expect((await app.send(id, request)).status).toBe(202);
                 expect(await reservations.reserve(intent)).toBe('reserved');
                 if (path === 'durable') {
                     await app.requests.reconcile();
@@ -325,21 +32,25 @@ for (const path of ['direct', 'durable'] as const) {
                         state: 'failed',
                         error: { code: 'ASSIGNMENT_FENCED' },
                     });
-                } else expect((await app.send()).status).toBe(409);
+                    expect(await redis.exists(`codeapi:bridge:v1:assignment:${id}`)).toBe(0);
+                } else {
+                    expect((await app.send(undefined, request)).status).toBe(409);
+                }
+                expect(await redis.llen(queue)).toBe(0);
                 expect(await app.lease()).toBeUndefined();
             } finally {
                 app.close();
             }
         }));
 
-    test(`${path}: enqueue wins before lease; release needs exact acknowledged settlement and cleanup`, async () =>
+    test(`${path} ${request.operation}: enqueue wins before lease; release needs exact acknowledged settlement and cleanup`, async () =>
         withFixture(async ({ start, redis, intent, reservations }) => {
             const app = await start();
             try {
                 await app.register();
                 expect(await reservations.enroll(intent.checkout)).toBe(true);
                 const id = randomUUID();
-                const pending = app.send(path === 'durable' ? id : undefined);
+                const pending = app.send(path === 'durable' ? id : undefined, request);
                 if (path === 'durable') {
                     expect((await pending).status).toBe(202);
                     await app.requests.reconcile();
@@ -359,7 +70,7 @@ for (const path of ['direct', 'durable'] as const) {
                     );
                 }
                 const assignment = await app.lease(1000);
-                expect(assignment?.request).toEqual(write);
+                expect(assignment?.request).toEqual(request);
                 const {
                     path: leasePath,
                     ownership,
@@ -415,6 +126,59 @@ for (const path of ['direct', 'durable'] as const) {
             }
         }));
 }
+
+test('untargeted reads never publish an assignment, even on an idle managed checkout', async () =>
+    withFixture(async ({ start, redis, intent, reservations }) => {
+        const app = await start();
+        try {
+            await app.register();
+            expect(await reservations.enroll(intent.checkout)).toBe(true);
+            const untargeted = { ...read, worktree: undefined };
+            expect((await app.send(undefined, untargeted)).status).toBe(409);
+            const id = randomUUID();
+            expect((await app.send(id, untargeted)).status).toBe(202);
+            await app.requests.reconcile();
+            expect(await app.requests.get(pid, id)).toMatchObject({
+                state: 'failed',
+                error: { code: 'ASSIGNMENT_FENCED' },
+            });
+            expect(await redis.exists(`codeapi:bridge:v1:assignment:${id}`)).toBe(0);
+            expect(await redis.llen(queue)).toBe(0);
+            expect(await app.lease()).toBeUndefined();
+            expect(await reservations.reserve(intent)).toBe('reserved');
+        } finally {
+            app.close();
+        }
+    }));
+
+test('idle managed checkout fences attached commands even if the worker advertises them', async () =>
+    withFixture(async ({ start, redis, intent, reservations }) => {
+        const app = await start();
+        const command = {
+            protocolVersion: 1,
+            operation: 'execute_command',
+            workspaceId: write.workspaceId,
+            worktree: write.worktree,
+            command: 'printf fixture',
+        } as const;
+        try {
+            await app.register([...operations, 'execute_command']);
+            expect(await reservations.enroll(intent.checkout)).toBe(true);
+            expect((await app.send(undefined, command)).status).toBe(409);
+            const id = randomUUID();
+            expect((await app.send(id, command)).status).toBe(202);
+            await reconcileOutcome(app.requests, id, 'failed');
+            expect(await app.requests.get(pid, id)).toMatchObject({
+                state: 'failed',
+                error: { code: 'ASSIGNMENT_FENCED' },
+            });
+            expect(await redis.llen(queue)).toBe(0);
+            expect(await app.lease()).toBeUndefined();
+            expect(await reservations.reserve(intent)).toBe('reserved');
+        } finally {
+            app.close();
+        }
+    }));
 
 test('claimed writer survives Redis SIGKILL; an old settlement plus new cleanup cannot release it', async () =>
     withFixture(async ({ aof, start, intent, reservations }) => {

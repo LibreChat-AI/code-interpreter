@@ -411,7 +411,7 @@ export function workerIdentityKey(workerId: string): string {
   return `${PREFIX}:identity:${workerId}`;
 }
 
-function workerStableIdentityKey(workerId: string): string {
+export function workerStableIdentityKey(workerId: string): string {
   return `${PREFIX}:stable-identity:${workerId}`;
 }
 
@@ -448,7 +448,7 @@ function recoveryRateKey(
   return `${PREFIX}:recovery:rate:${operation}:${workerId}:${enrollmentGeneration}`;
 }
 
-function workerPairingGenerationKey(workerId: string): string {
+export function workerPairingGenerationKey(workerId: string): string {
   return `${PREFIX}:pairing-generation:${workerId}`;
 }
 

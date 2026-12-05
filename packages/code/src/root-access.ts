@@ -17,6 +17,7 @@ import type {
     ChildProcessWithoutNullStreams,
 } from 'node:child_process';
 import type { WorkspaceRootIdentity } from './root-identity.js';
+import { readLinuxMountId } from './identity-mount.js';
 
 type NativeCall = (...args: (string | number | Buffer)[]) => number;
 interface NativeLibrary {
@@ -386,10 +387,17 @@ export function deferWorkspaceRootCleanup(): void {
 }
 /** Whether filesystem adapters in this call are anchored to a held root descriptor. */
 export const holdsWorkspaceRoot = (): boolean => context.getStore() != null;
+export async function assertWorkspaceRootMount(expected: string): Promise<void> {
+    const access = context.getStore();
+    if (!access || (await readLinuxMountId(access.handle.fd)) !== expected)
+        throw new WorkspaceRootAccessError('Selected project mount changed after admission');
+}
+
 export async function withWorkspaceRoot<T>(
     root: string,
     identity: WorkspaceRootIdentity | undefined,
     action: () => Promise<T>,
+    requireClose = false,
 ): Promise<T> {
     if (!identity) return action();
     const access = await WorkspaceRootAccess.open(root, identity);
@@ -397,7 +405,8 @@ export async function withWorkspaceRoot<T>(
         return await context.run(access, action);
     } finally {
         const closing = access.close();
-        if (deferredCleanup.delete(access)) void closing.catch(() => {});
+        const deferred = deferredCleanup.delete(access);
+        if (deferred && !requireClose) void closing.catch(() => {});
         else await closing;
     }
 }

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { identityIsMountPoint } from './identity-mount.js';
+import { identityHasRedirectedMount, identityIsMountPoint, unredirectedMountId } from './identity-mount.js';
 import { assertIdentityPathIsPrivate, saveBridgeIdentity } from './storage.js';
 
 const rootMount = '1 0 8:1 / / rw - ext4 /dev/root rw\n';
@@ -28,6 +28,20 @@ test('mount parsing detects same-device bind mounts and escaped path names', () 
   for (const invalid of ['', 'malformed\n', '1 0 8:1 / /bad\\999 rw - ext4 /dev/root rw\n']) {
     assert.throws(() => identityIsMountPoint(invalid, '/key'), /malformed/);
   }
+});
+
+test('managed grant mount parsing rejects aliases and nested mounts, not ancestor self-binds', () => {
+  const entry = '/home/worker/checkout';
+  const self = `${rootMount}2 1 8:1 /home/worker /home/worker rw - ext4 /dev/root rw\n`;
+  assert.equal(identityHasRedirectedMount(self, entry), false);
+  assert.equal(unredirectedMountId(rootMount, entry), '1');
+  assert.equal(unredirectedMountId(self, entry), '2');
+  assert.equal(unredirectedMountId(mount(`${entry}/.git`), entry), undefined);
+  assert.equal(identityHasRedirectedMount(mount('/home/worker'), entry), true);
+  assert.equal(identityHasRedirectedMount(mount(entry), entry), true);
+  assert.equal(identityHasRedirectedMount(mount(`${entry}/.git`), entry), true);
+  assert.equal(identityHasRedirectedMount(mount(`${entry}-other`), entry), false);
+  assert.equal(identityHasRedirectedMount(self + self.split('\n')[1] + '\n', entry), true);
 });
 
 test('preflight and direct saves refuse mounted destinations without altering them', async (t) => {

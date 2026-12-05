@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { deferWorkspaceRootCleanup, holdsWorkspaceRoot, link, lstat, mkdir, open, realpath, rename, rmdir, stat, unlink, spawn, withWorkspaceRoot, WorkspaceRootAccessError } from './root-access.js';
+import { assertWorkspaceRootMount, deferWorkspaceRootCleanup, holdsWorkspaceRoot, link, lstat, mkdir, open, realpath, rename, rmdir, stat, unlink, spawn, withWorkspaceRoot, WorkspaceRootAccessError } from './root-access.js';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 
 import type { FileHandle } from 'node:fs/promises';
@@ -327,7 +327,14 @@ function resolveWorkspacePath(root: string, requestedPath: string): string {
   return candidate;
 }
 
+const PINNED_READ_SCAN_MAX_BYTES = 8 * 1024 * 1024;
+
+interface PinnedReadClosure {
+  file: boolean;
+}
+
 interface WorkspaceReadControl {
+  closure?: PinnedReadClosure;
   signal?: AbortSignal;
   deadline: number;
   interrupted: boolean;
@@ -341,6 +348,7 @@ async function withConfinedFile<T>(
 ): Promise<T> {
   const candidate = resolveWorkspacePath(root, requestedPath);
   let handle: FileHandle | undefined;
+  let reading = false;
   try {
     handle = await open(
       candidate,
@@ -359,6 +367,7 @@ async function withConfinedFile<T>(
     ) {
       throw new Error('Invalid workspace path');
     }
+    reading = true;
     return await read(handle, openedFile.size);
   } catch (error) {
     if (error instanceof WorkspaceToolError) throw error;
@@ -369,7 +378,11 @@ async function withConfinedFile<T>(
   } finally {
     if (handle) {
       const closing = handle.close();
-      if (control?.interrupted) {
+      if (control?.closure) {
+        await closing;
+        // No evidence if the open or metadata checks failed before the read ran.
+        if (reading) control.closure.file = true;
+      } else if (control?.interrupted) {
         // Node retains the descriptor and buffer until outstanding I/O drains.
         deferWorkspaceRootCleanup();
         void closing.catch(() => {});
@@ -448,11 +461,10 @@ async function readWorkspaceChunk(
   const { signal, deadline } = control;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let abort: (() => void) | undefined;
+  const pending = handle.read(buffer, 0, length, position);
   try {
     return await Promise.race([
-      handle
-        .read(buffer, 0, length, position)
-        .then((result) => result.bytesRead),
+      pending.then((result) => result.bytesRead),
       new Promise<never>((_, reject) => {
         abort = () =>
           reject(
@@ -480,6 +492,9 @@ async function readWorkspaceChunk(
   } finally {
     if (timer !== undefined) clearTimeout(timer);
     if (abort) signal?.removeEventListener('abort', abort);
+    // A deadline bounds the scan, not a kernel I/O already submitted. Keep the
+    // pinned scope alive until that I/O settles; never turn a timeout into proof.
+    if (control.closure && control.interrupted) await pending.catch(() => {});
   }
 }
 
@@ -487,10 +502,12 @@ async function readConfinedFile(
   root: string,
   request: WorkspaceReadFileRequest,
   signal?: AbortSignal,
+  closure?: PinnedReadClosure,
 ): Promise<WorkspaceReadFileResult> {
   const startLine = request.startLine ?? 1;
   const maxLines = request.maxLines ?? 200;
   const control: WorkspaceReadControl = {
+    closure,
     signal,
     deadline: performance.now() + READ_TIMEOUT_MS,
     interrupted: false,
@@ -591,10 +608,19 @@ async function readConfinedFile(
       }),
     );
     while (!truncated && position < size) {
+      const remaining = closure
+        ? PINNED_READ_SCAN_MAX_BYTES - position
+        : size - position;
+      if (remaining === 0) {
+        throw new WorkspaceToolError(
+          'Pinned workspace read exceeded its scan byte limit',
+          'READ_LIMIT_EXCEEDED',
+        );
+      }
       const bytes = await readWorkspaceChunk(
         handle,
         buffer,
-        Math.min(buffer.length, size - position),
+        Math.min(buffer.length, size - position, remaining),
         position,
         control,
       );
@@ -2600,19 +2626,60 @@ export class LocalWorkspaceTools implements WorkspaceToolExecutor {
         path: request.path, content: snapshot.content, startLine: 1, endLine: snapshot.content.split('\n').length,
         truncated: snapshot.descriptor.truncated };
     }
-    const startLine = request.startLine ?? 1;
-    const maxLines = request.maxLines ?? 200;
-    if (
-      !Number.isSafeInteger(startLine) ||
-      startLine < 1 ||
-      !Number.isSafeInteger(maxLines) ||
-      maxLines < 1 ||
-      maxLines > BRIDGE_WORKSPACE_READ_MAX_LINES
-    ) {
-      throw new WorkspaceToolError('Invalid workspace read', 'INVALID_REQUEST');
-    }
-    return readConfinedFile(root, request, signal);
+    return readTextFile(root, request, signal);
   }
+}
+
+function readTextFile(
+  root: string,
+  request: WorkspaceReadFileRequest,
+  signal?: AbortSignal,
+  closure?: PinnedReadClosure,
+) {
+  const startLine = request.startLine ?? 1;
+  const maxLines = request.maxLines ?? 200;
+  if (
+    !Number.isSafeInteger(startLine) ||
+    startLine < 1 ||
+    !Number.isSafeInteger(maxLines) ||
+    maxLines < 1 ||
+    maxLines > BRIDGE_WORKSPACE_READ_MAX_LINES
+  ) {
+    throw new WorkspaceToolError('Invalid workspace read', 'INVALID_REQUEST');
+  }
+  return readConfinedFile(root, request, signal, closure);
+}
+
+/** Internal read-only executor. Start must succeed while the exact root descriptor is held. */
+export async function readPinnedWorkspaceFile(
+  lane: Readonly<WorkspaceRootIdentity>,
+  mount: string,
+  request: WorkspaceReadFileRequest,
+  start: () => Promise<void>,
+  signal?: AbortSignal,
+  closed?: () => void,
+): Promise<WorkspaceReadFileResult> {
+  if (!isWorkspaceToolRequest(request) || request.operation !== 'read_file' || request.instructionSha256 !== undefined) {
+    throw new WorkspaceToolError('Invalid pinned workspace read', 'INVALID_REQUEST');
+  }
+  const closure: PinnedReadClosure = { file: false };
+  const outcome = await withWorkspaceRoot(lane.path, lane, async () => {
+    await assertWorkspaceRootMount(mount);
+    signal?.throwIfAborted();
+    await start();
+    signal?.throwIfAborted();
+    try {
+      const result = await readTextFile(lane.path, request, signal, closure);
+      return { ok: true, result } as const;
+    } catch (error) {
+      // Carry the outcome past the awaited root close without conflating it
+      // with the independent, positive file-close observation.
+      return { ok: false, error } as const;
+    }
+  }, true);
+  if (closure.file) closed?.();
+  if (!outcome.ok) throw outcome.error;
+  return outcome.result;
 }
 
 /** Composes ordinary workspace tools with an explicitly supplied sandboxed command boundary. */

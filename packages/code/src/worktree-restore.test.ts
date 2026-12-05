@@ -32,6 +32,7 @@ import { WorkerRestoreAdmission } from './worker-restore-admission.js';
 import { CheckpointCatalog } from './checkpoint-catalog.js';
 import { awaitRestoreGitExit } from './restore-overlay.js';
 import { workspaceIsolationKey } from './protocol.js';
+import { ManagedCheckoutAdmission } from './managed-checkout.js';
 import { captureWorkspaceRootIdentity } from './root-identity.js';
 import {
     defaultWorkspaceQuarantinePath,
@@ -583,7 +584,25 @@ for (const interrupted of [false, true]) {
             const intent = { ...f.intent, selector: { sequence: 1, digest } };
             const before = await readFile(f.guard(f.lane));
             let selected: RestoreDestination | undefined;
-            let busy = false;
+            const physical = await ManagedCheckoutAdmission.create({
+                workerId: f.marker.workerId,
+                workspaceId: intent.workspaceId,
+                roots: [
+                    {
+                        id: intent.workspaceId,
+                        root: f.checkout,
+                        identity: intent.source.checkout,
+                        writable: true,
+                    },
+                ],
+                common: intent.source.common,
+                source: {
+                    name: intent.sourceName,
+                    lane: intent.source.lane,
+                    registration: intent.source.registration,
+                },
+                begin: async () => false,
+            });
             let supported = false;
             let calls = 0;
             let dropReply = false;
@@ -616,19 +635,17 @@ for (const interrupted of [false, true]) {
                 }
             }
             const reopen = () =>
-                new WorkerRestoreAdmission(f.settingsFor(new Lifecycle()), {
-                    async withExclusive(
-                        _intent,
-                        destination,
-                        _mode,
-                        _signal,
-                        task
-                    ) {
-                        // Fixture only: the production join across all worker writers is a separate gate.
-                        if (busy) throw new Error('busy');
-                        busy = true;
-                        selected = destination;
-                        try {
+                new WorkerRestoreAdmission(
+                    f.settingsFor(new Lifecycle()),
+                    {
+                        async withExclusive(
+                            _intent,
+                            destination,
+                            _mode,
+                            _signal,
+                            task
+                        ) {
+                            selected = destination;
                             const result = await task({
                                 isCurrent: request =>
                                     supported &&
@@ -636,15 +653,14 @@ for (const interrupted of [false, true]) {
                                         destination.key,
                                 journal: f.journal,
                                 retention,
-                                verifyIsolation: isolate
+                                verifyIsolation: isolate,
                             });
                             if (dropReply) throw new Error('reply lost');
                             return result;
-                        } finally {
-                            busy = false;
-                        }
-                    }
-                });
+                        },
+                    },
+                    physical
+                );
             await assert.rejects(
                 reopen().recover(intent, publication, 'start'),
                 /unavailable/
