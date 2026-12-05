@@ -234,12 +234,11 @@ function validateTree(files: ReadonlyMap<string, File>): void {
     }
 }
 
-export async function planRestore(
+export async function assertRestoreConfig(
     git: CheckpointGit,
     configPath: string,
-    data: WorktreeCheckpoint,
     signal: AbortSignal
-): Promise<Plan> {
+): Promise<void> {
     // Read the repository config as data, with includes disabled. Refuse modes which can
     // redirect Git away from the admitted checkout or change index representation.
     const config = decode.decode(
@@ -264,6 +263,13 @@ export async function planRestore(
         )
             invalid();
     }
+}
+
+export async function planRestore(
+    git: CheckpointGit,
+    data: WorktreeCheckpoint,
+    signal: AbortSignal
+): Promise<Plan> {
     await assertRestorePin(git, data.head, signal);
     const raw = decode.decode(
         await git(['ls-tree', '-r', '-l', '-z', '--full-tree', data.head], {

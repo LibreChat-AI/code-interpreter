@@ -6,14 +6,15 @@ import { dirname, join } from 'node:path';
 import { identityIsMountPoint, readLinuxMountInfo } from './identity-mount.js';
 import {
     LINKED_WORKTREE_DIRECTORY,
-    verifyLinkedWorktree,
+    verifyLinkedWorktree
 } from './linked-worktrees.js';
 import {
     BRIDGE_PROTOCOL_VERSION,
     isValidLinkedWorktreeName,
-    workspaceIsolationKey,
+    workspaceIsolationKey
 } from './protocol.js';
 import {
+    assertRestoreConfig,
     assertRestorePin,
     materializeRestore,
     planRestore,
@@ -21,16 +22,19 @@ import {
     restoreGit,
     sameRestoreData,
     verifyRestoreFiles,
-    verifyRestoreIndex,
+    verifyRestoreIndex
 } from './restore-overlay.js';
+import { admitRestoreJournal } from './restore-journal.js';
 import { settleRestore, verifySettledRestore } from './restore-settlement.js';
 import {
     captureWorkspaceRootIdentity,
-    matchesWorkspaceRoot,
+    matchesWorkspaceRoot
 } from './root-identity.js';
 import {
     defaultWorkspaceQuarantinePath,
     loadWorkspaceMutationQuarantines,
+    loadWorkspaceMutationQuarantine,
+    saveWorkspaceMutationQuarantine
 } from './storage.js';
 import { captureWorktreeCheckpoint } from './worktree-checkpoint.js';
 
@@ -40,7 +44,7 @@ import type { RestoreSettlement } from './restore-settlement.js';
 import type { WorkspaceRootIdentity } from './root-identity.js';
 import type {
     CheckpointOwner,
-    WorktreeCheckpoint,
+    WorktreeCheckpoint
 } from './worktree-checkpoint.js';
 import type { WorktreeLifecycle } from './worktree-lifecycle.js';
 
@@ -58,11 +62,17 @@ export interface WorktreeRestoreIntent {
     quarantine: Readonly<{ ownerId: string; quarantinedAt: string }>;
 }
 
+export interface RestoreDestination {
+    name: string;
+    key: string;
+}
+
 export interface WorktreeRestoreBackend {
     /**
      * Reserve the exact registration, source and deterministic destination against dispatch, mounts,
      * writers, lifecycle, retirement and alias access. Checkout-wide operations must be excluded.
-     * Keep the destination denied to ordinary routes (including across restart) until explicit attach.
+     * Ordinary routes must honor the durable lane quarantine written by restore before
+     * materialization. No administrative clear or other route may bypass it during admission.
      * Yield an exclusively leased, pinned, durable and isolated per-source directory for the journal
      * only, under the same contract as CheckpointCatalog. Never alias/reinitialize a retired journal.
      * Failure to obtain or prove any reservation must reject before invoking task. Status must
@@ -71,23 +81,23 @@ export interface WorktreeRestoreBackend {
      */
     withReservation<T>(
         intent: WorktreeRestoreIntent,
-        destination: string,
+        destination: RestoreDestination,
         mode: 'start' | 'status',
         signal: AbortSignal,
-        task: (journal: FileHandle) => Promise<T>
+        task: (lease: RestoreLease) => Promise<T>
     ): Promise<T>;
-    /** Require the exact verified, retained selector and scope. Hold its pin and bytes until reservation release. */
-    readExact(
-        source: CheckpointOwner,
-        selector: RestoreSelector,
-        signal: AbortSignal
-    ): Promise<
+}
+
+interface RestoreLease {
+    journal: FileHandle;
+    assertCurrent(): void;
+    readExact(): Promise<
         | { selector: RestoreSelector; checkpoint: WorktreeCheckpoint }
         | undefined
     >;
 }
 
-interface RestoreTarget {
+export interface RestoreTarget {
     worktree: string;
     lane: WorkspaceRootIdentity;
     registration: WorkspaceRootIdentity;
@@ -152,6 +162,8 @@ export class WorktreeRestore {
             checkoutQuarantines: ReadonlyMap<string, string>;
             lifecycle: WorktreeLifecycle;
             backend: WorktreeRestoreBackend;
+            /** Hash of the exact proof-bound publication envelope for managed admission. */
+            publicationKey?: string;
         }
     ) {}
 
@@ -200,7 +212,7 @@ export class WorktreeRestore {
             sourceId,
             source,
             selector,
-            quarantine,
+            quarantine
         } = intent;
         if (
             process.platform !== 'linux' ||
@@ -251,6 +263,7 @@ export class WorktreeRestore {
             selector.digest,
             quarantine.ownerId,
             quarantine.quarantinedAt,
+            ...(this.options.publicationKey ? [this.options.publicationKey] : [])
         ]);
         const destination = `restore-${key}`;
         if (sourceName.toLowerCase() === destination) unavailable();
@@ -259,16 +272,35 @@ export class WorktreeRestore {
         const guardOptions = {
             codeApiUrl: this.options.codeApiUrl,
             workerId: this.options.workerId,
-            homeDirectory: this.options.homeDirectory,
+            homeDirectory: this.options.homeDirectory
         };
         const sourceGuard = defaultWorkspaceQuarantinePath({
             ...guardOptions,
-            workspaceRoot: source.lane.path,
+            workspaceRoot: source.lane.path
         });
         const targetGuard = defaultWorkspaceQuarantinePath({
             ...guardOptions,
-            workspaceRoot: root,
+            workspaceRoot: root
         });
+        const targetOwner = `worker-restore:${key}`;
+        const targetWorkspace = workspaceIsolationKey(
+            workspaceId,
+            undefined,
+            destination
+        );
+        const assertTargetFence = async () => {
+            const records = await loadWorkspaceMutationQuarantines(targetGuard);
+            if (!records.length) return false;
+            const own = await loadWorkspaceMutationQuarantine(targetGuard);
+            if (
+                records.length !== 1 ||
+                own?.workerId !== this.options.workerId ||
+                own.workspaceId !== targetWorkspace ||
+                own.ownerId !== targetOwner
+            )
+                unavailable();
+            return true;
+        };
         const assertSource = async () => {
             const lane = await verifyLinkedWorktree(
                 project.root,
@@ -290,8 +322,8 @@ export class WorktreeRestore {
                 ))
             )
                 unavailable();
-            const [checkout, original, target] = await Promise.all(
-                [checkoutGuard, sourceGuard, targetGuard].map(path =>
+            const [checkout, original] = await Promise.all(
+                [checkoutGuard, sourceGuard].map(path =>
                     loadWorkspaceMutationQuarantines(path)
                 )
             );
@@ -299,7 +331,6 @@ export class WorktreeRestore {
             // or mismatched markers are not evidence that this is the interrupted operation.
             if (
                 checkout.length ||
-                target.length ||
                 original.length !== 1 ||
                 original[0].workerId !== this.options.workerId ||
                 original[0].workspaceId !==
@@ -313,15 +344,58 @@ export class WorktreeRestore {
         const signal = stop ? AbortSignal.any([stop, timeout]) : timeout;
         return this.options.backend.withReservation(
             structuredClone(intent),
-            destination,
+            { name: destination, key },
             mode,
             signal,
-            async handle => {
+            async ({ journal, readExact, assertCurrent }) => {
+                assertCurrent();
                 signal.throwIfAborted();
                 await assertSource();
                 const assertAbsent = async () => {
                     if ((await exists(root)) || (await exists(metadata)))
                         unavailable();
+                };
+                const fenced = await assertTargetFence();
+                const admission = await admitRestoreJournal(
+                    journal,
+                    key,
+                    mode === 'start'
+                        ? async () => {
+                              if (fenced) unavailable();
+                              await assertAbsent();
+                              assertCurrent();
+                              signal.throwIfAborted();
+                          }
+                        : undefined
+                );
+                if (!fenced && admission !== 'absent') {
+                    if (admission !== 'admitted' || mode !== 'start')
+                        unavailable();
+                    await assertAbsent();
+                    signal.throwIfAborted();
+                    await saveWorkspaceMutationQuarantine(targetGuard, {
+                        version: 1,
+                        workerId: this.options.workerId,
+                        workspaceId: targetWorkspace,
+                        ownerId: targetOwner,
+                        quarantinedAt: new Date().toISOString(),
+                        reason: 'Provisional worktree restore'
+                    });
+                } else if (fenced && admission === 'absent') {
+                    unavailable();
+                }
+                if (mode === 'start') {
+                    // Reestablish durability even if a prior writer died before fsync.
+                    await sync(
+                        targetGuard,
+                        constants.O_RDONLY |
+                            constants.O_NOFOLLOW |
+                            constants.O_NONBLOCK
+                    );
+                    await sync(dirname(targetGuard));
+                }
+                const requireFence = async () => {
+                    if (!(await assertTargetFence())) unavailable();
                 };
                 const target = async (): Promise<RestoreTarget> => {
                     const lane = await verifyLinkedWorktree(
@@ -329,9 +403,8 @@ export class WorktreeRestore {
                         destination,
                         source.checkout
                     );
-                    const registration = await captureWorkspaceRootIdentity(
-                        metadata
-                    );
+                    const registration =
+                        await captureWorkspaceRootIdentity(metadata);
                     if (
                         lane.root !== root ||
                         lane.commonGitDir !== source.common.path ||
@@ -345,25 +418,13 @@ export class WorktreeRestore {
                     return {
                         worktree: destination,
                         lane: lane.identity,
-                        registration,
+                        registration
                     };
                 };
                 const fingerprint = (value: RestoreTarget) =>
                     hash([identity(value.lane), identity(value.registration)]);
                 const prepareVerification = async () => {
                     signal.throwIfAborted();
-                    const payload = await this.options.backend.readExact(
-                        source,
-                        selector,
-                        signal
-                    );
-                    if (
-                        !payload ||
-                        payload.selector.sequence !== selector.sequence ||
-                        payload.selector.digest !== selector.digest
-                    )
-                        unavailable();
-                    const data = restoreData(payload.checkpoint);
                     const git = restoreGit(root);
                     const checkoutGit = restoreGit(project.root);
                     const mounts = await readLinuxMountInfo();
@@ -405,12 +466,17 @@ export class WorktreeRestore {
                         ))
                     )
                         unavailable();
-                    const plan = await planRestore(
-                        checkoutGit,
-                        config,
-                        data,
-                        signal
-                    );
+                    await requireFence();
+                    await assertRestoreConfig(checkoutGit, config, signal);
+                    const payload = await readExact();
+                    if (
+                        !payload ||
+                        payload.selector.sequence !== selector.sequence ||
+                        payload.selector.digest !== selector.digest
+                    )
+                        unavailable();
+                    const data = restoreData(payload.checkpoint);
+                    const plan = await planRestore(checkoutGit, data, signal);
                     const verify = async (value: RestoreTarget) => {
                         const index = await lstat(join(metadata, 'index'));
                         if (
@@ -435,7 +501,7 @@ export class WorktreeRestore {
                         const owner = {
                             ...source,
                             lane: value.lane,
-                            registration: value.registration,
+                            registration: value.registration
                         };
                         if (
                             !(await matchesWorkspaceRoot(
@@ -481,6 +547,8 @@ export class WorktreeRestore {
                         if (!captured || !sameRestoreData(data, captured))
                             unavailable();
                         await assertSource();
+                        await requireFence();
+                        assertCurrent();
                         signal.throwIfAborted();
                     };
                     return { checkoutGit, data, git, objectRoot, plan, verify };
@@ -491,6 +559,8 @@ export class WorktreeRestore {
                     await assertSource();
                     signal.throwIfAborted();
                     return async () => {
+                        await requireFence();
+                        assertCurrent();
                         const created: { value?: RestoreTarget } = {};
                         await this.options.lifecycle.create(
                             {
@@ -498,7 +568,7 @@ export class WorktreeRestore {
                                 operation: 'create_worktree',
                                 workspaceId,
                                 worktree: destination,
-                                commit: data.head,
+                                commit: data.head
                             },
                             source.checkout,
                             async () => {
@@ -527,10 +597,7 @@ export class WorktreeRestore {
                             unavailable();
                         for (const [directory, files] of [
                             [root, ['.git']],
-                            [
-                                metadata,
-                                ['HEAD', 'commondir', 'gitdir', 'index'],
-                            ],
+                            [metadata, ['HEAD', 'commondir', 'gitdir', 'index']]
                         ] as const) {
                             for (const file of files)
                                 await sync(
@@ -550,7 +617,7 @@ export class WorktreeRestore {
                     };
                 };
                 return task({
-                    journal: handle,
+                    journal,
                     key,
                     assertAbsent,
                     prepare,
@@ -560,7 +627,7 @@ export class WorktreeRestore {
                         if (fingerprint(current) !== expected) unavailable();
                         await verify(current);
                         return current;
-                    },
+                    }
                 });
             }
         );
