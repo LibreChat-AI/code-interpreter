@@ -9,7 +9,7 @@ export type RestoreJournalState =
     | { phase: 'restored'; target: string };
 
 type Entry =
-    | { key: string; phase: 'reserved' | 'rejected' }
+    | { key: string; phase: 'admitted' | 'reserved' | 'rejected' }
     | { key: string; phase: 'restored'; target: string };
 
 const digest = /^[a-f0-9]{64}$/;
@@ -40,7 +40,11 @@ function parse(bytes: Buffer, key: string): Entry {
         digest.test(record.target)
     ) {
         entry = { key, phase: record.phase, target: record.target };
-    } else if (record.phase === 'reserved' || record.phase === 'rejected') {
+    } else if (
+        record.phase === 'admitted' ||
+        record.phase === 'reserved' ||
+        record.phase === 'rejected'
+    ) {
         entry = { key, phase: record.phase };
     } else {
         return unavailable();
@@ -73,8 +77,52 @@ function encode(entry: Entry): Buffer {
 export async function reconcileRestoreJournal(
     root: FileHandle,
     key: string,
-    create?: () => Promise<string>,
+    create?: () => Promise<string>
 ): Promise<RestoreJournalState> {
+    const entry = await readEntry(root, key);
+    if (!entry || entry.phase === 'admitted') {
+        if (!create) return { phase: 'absent' };
+        const reserved = encode({ key, phase: 'reserved' });
+        const store = entry
+            ? await CheckpointCatalog.open(root)
+            : await CheckpointCatalog.initialize(root, reserved);
+        if (entry) await store.replace(reserved);
+        const target = await create();
+        if (typeof target !== 'string' || !digest.test(target)) unavailable();
+        await store.replace(encode({ key, phase: 'restored', target }));
+        return { phase: 'restored', target };
+    }
+
+    if (entry.phase === 'restored')
+        return { phase: 'restored', target: entry.target };
+    if (entry.phase === 'reserved') {
+        const store = await CheckpointCatalog.open(root);
+        await store.replace(encode({ key, phase: 'rejected' }));
+    }
+    return { phase: 'rejected' };
+}
+
+/** Claim one exact intent before fencing a destination, without arming materialization. */
+export async function admitRestoreJournal(
+    root: FileHandle,
+    key: string,
+    beforeClaim?: () => Promise<void>
+): Promise<'absent' | 'admitted' | 'attempted'> {
+    const entry = await readEntry(root, key);
+    if (entry) return entry.phase === 'admitted' ? 'admitted' : 'attempted';
+    if (!beforeClaim) return 'absent';
+    await beforeClaim();
+    await CheckpointCatalog.initialize(
+        root,
+        encode({ key, phase: 'admitted' })
+    );
+    return 'admitted';
+}
+
+async function readEntry(
+    root: FileHandle,
+    key: string
+): Promise<Entry | undefined> {
     const uid = process.geteuid?.();
     if (
         process.platform !== 'linux' ||
@@ -93,34 +141,14 @@ export async function reconcileRestoreJournal(
 
     const path = `/proc/self/fd/${root.fd}`;
     if (!(await exists(`${path}/catalog`))) {
-        // A temp without a publication is ambiguous. Never read or adopt it,
-        // discard it, or treat it as an empty journal.
+        // A temp without a publication is ambiguous, not an empty journal.
         if (await exists(`${path}/.catalog.tmp`)) unavailable();
-        if (!create) return { phase: 'absent' };
-        const store = await CheckpointCatalog.initialize(
-            root,
-            encode({ key, phase: 'reserved' }),
-        );
-        const target = await create();
-        if (typeof target !== 'string' || !digest.test(target)) unavailable();
-        await store.replace(encode({ key, phase: 'restored', target }));
-        return { phase: 'restored', target };
+        return;
     }
-
-    // Only a validated publication can authorize removal of an unpublished
-    // replacement. Even a complete staged success says nothing about settlement.
     const published: { entry?: Entry } = {};
     await CheckpointCatalog.recoverInterruptedReplacement(root, bytes => {
         published.entry = parse(bytes, key);
         return true;
     });
-    const entry = published.entry;
-    if (!entry) return unavailable();
-    if (entry.phase === 'restored')
-        return { phase: 'restored', target: entry.target };
-    if (entry.phase === 'reserved') {
-        const store = await CheckpointCatalog.open(root);
-        await store.replace(encode({ key, phase: 'rejected' }));
-    }
-    return { phase: 'rejected' };
+    return published.entry ?? unavailable();
 }

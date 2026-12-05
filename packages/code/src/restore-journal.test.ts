@@ -18,7 +18,7 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 
 import { CheckpointCatalog } from './checkpoint-catalog.js';
-import { reconcileRestoreJournal } from './restore-journal.js';
+import { admitRestoreJournal, reconcileRestoreJournal } from './restore-journal.js';
 
 const skip = process.platform !== 'linux';
 const key = 'a'.repeat(64);
@@ -54,7 +54,7 @@ for (const point of ['reserved', 'materializing', 'committed']) {
                     '-e',
                     `
                 import { open, writeFile } from 'node:fs/promises';
-                import { reconcileRestoreJournal } from ${JSON.stringify(new URL('./restore-journal.js', import.meta.url).href)};
+                import { admitRestoreJournal, reconcileRestoreJournal } from ${JSON.stringify(new URL('./restore-journal.js', import.meta.url).href)};
                 const [dir, lane, key, target, point] = process.argv.slice(1);
                 const root = await open(dir, ${flags});
                 const kill = () => process.kill(process.pid, 'SIGKILL');
@@ -220,4 +220,45 @@ test(
             await reopened.close();
         }
     },
+);
+
+test(
+    'process death after admission allows only the same unstarted attempt',
+    { skip },
+    async t => {
+        const { root, dir } = await fixture(t);
+        const result = spawnSync(process.execPath, [
+            '--input-type=module',
+            '-e',
+            `
+            import { open } from 'node:fs/promises';
+            import { admitRestoreJournal } from ${JSON.stringify(new URL('./restore-journal.js', import.meta.url).href)};
+            const root = await open(process.argv[1], ${flags});
+            await admitRestoreJournal(root, process.argv[2], async () => {});
+            process.kill(process.pid, 'SIGKILL');
+        `,
+            dir,
+            key
+        ]);
+        assert.equal(result.signal, 'SIGKILL', result.stderr.toString());
+        assert.equal(await admitRestoreJournal(root, key), 'admitted');
+        assert.deepEqual(await reconcileRestoreJournal(root, key), {
+            phase: 'absent'
+        });
+        await assert.rejects(
+            admitRestoreJournal(root, target, noCreate),
+            /conflicting/
+        );
+        assert.deepEqual(
+            await reconcileRestoreJournal(root, key, async () => target),
+            {
+                phase: 'restored',
+                target
+            }
+        );
+        assert.deepEqual(await reconcileRestoreJournal(root, key, noCreate), {
+            phase: 'restored',
+            target
+        });
+    }
 );
