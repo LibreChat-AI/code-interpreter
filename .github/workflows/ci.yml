@@ -384,13 +384,14 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: npm ci
       - run: npm run build
-      - name: Linked worktree lane and root Git metadata containment
+      - name: Linked worktree lane and root Git metadata containment and checkpoint isolation
         env:
           LIBRECHAT_CODE_LIVE_SRT_TESTS: '1'
         run: >-
           node --test
           dist/linked-worktrees-live.test.js
           dist/root-git-denies-live.test.js
+          dist/checkpoint-isolation-live.test.js
 
   lambda-microvm-provisioning:
     name: Lambda MicroVM Provisioning
