@@ -13,6 +13,7 @@ import type { RedisValue } from 'ioredis';
 import { createBridgeIdentity, signBridgeRequest } from '../../../packages/code/src/identity';
 import { workspaceIsolationKey } from '../../../packages/code/src/protocol';
 import { RedisWorkspaceRequests } from '../workspace-tools/requests';
+import { splitCheckpointSettlement } from './checkpoint';
 import { parseCheckpointProofRequest } from './checkpoint-proof';
 import { RedisBridgePairingStore } from './pairing';
 import { createBridgeRouter } from './router';
@@ -42,12 +43,33 @@ test('proof accepts only the complete bounded ticket without lease authority', (
   }
 });
 
+const candidateV1 = { version: 1, epoch: '9007199254740993', commitment: body.commitment };
+
+test('settlement candidate sidecar accepts only the exact bounded V1 shape', () => {
+  const settlement = { protocolVersion: 1, generation: 1, incarnationId,
+    leaseToken: 'a'.repeat(32), status: 'fulfilled', result: creation } as const;
+  expect(splitCheckpointSettlement(settlement).settlement).toBe(settlement);
+  const { epoch, commitment } = candidateV1;
+  const { status, result, ...lease } = settlement;
+  const envelope = { ...lease, checkpointCandidateV1: candidateV1, status, result };
+  expect(splitCheckpointSettlement(envelope)).toEqual({ settlement, candidate: { epoch, commitment } });
+  expect(JSON.stringify(splitCheckpointSettlement(envelope).settlement)).toBe(JSON.stringify(settlement));
+  expect(envelope.checkpointCandidateV1).toBe(candidateV1);
+  for (const malformed of [undefined, null, [], 'v1', { epoch, commitment },
+    { ...candidateV1, version: '1' }, { ...candidateV1, version: 2 }, { ...candidateV1, nested: {} },
+    ...[1, '', '0', '01', '-1', '1e3', '1\n', '1'.repeat(20)].map(epoch => ({ ...candidateV1, epoch })),
+    ...[1, {}, 'a'.repeat(63), 'a'.repeat(65), 'B'.repeat(64), 'b'.repeat(63) + '\n']
+      .map(commitment => ({ ...candidateV1, commitment }))]) {
+    expect(splitCheckpointSettlement({ ...envelope, checkpointCandidateV1: malformed })).toEqual({ settlement });
+  }
+});
+
 // Opt in with a short writable parent path and Redis >=7.2. Each test owns its
 // Redis process, socket and AOF files; no shared Redis URL or FLUSHALL.
 const parent = process.env.BRIDGE_TEST_AOF_DIR;
 const persistent = parent ? test : test.skip;
 
-async function fixture() {
+async function fixture({ seedCommitment = true } = {}) {
   const dir = await mkdtemp(join(resolve(parent!), 'proof-'));
   const socket = join(dir, 'r.sock');
   let process: ReturnType<typeof spawn> | undefined;
@@ -112,7 +134,8 @@ async function fixture() {
       pairingGeneration: String(auth.pairingGeneration) }));
     await store.acknowledgeLease(id, incarnationId, assignmentId, assignment.generation, assignment.leaseToken);
     const lease = { protocolVersion: 1, incarnationId, generation: assignment.generation, leaseToken: assignment.leaseToken } as const;
-    await store.settle(id, assignmentId, { ...lease, status: 'fulfilled', result: creation }, undefined, auth.identityId, false, ticket, auth);
+    const settlement = { ...lease, status: 'fulfilled', result: creation } as const;
+    if (seedCommitment) await store.settle(id, assignmentId, settlement, undefined, auth.identityId, false, ticket, auth);
     const seal = async () => {
       await store.confirmWorkspaceCleanup(id, assignmentId, { ...lease, status: 'rejected', error: 'local cleanup' },
         undefined, auth.identityId, ticket, auth);
@@ -130,19 +153,58 @@ async function fixture() {
     await once(server, 'listening');
     const address = server.address();
     if (address == null || typeof address === 'string') throw new Error('Expected TCP listener');
-    const endpoint = `/workers/${id}/assignments/${assignmentId}/checkpoint-proof`;
-    const post = (request: object, nonce?: string, mount = 'paired', signed = true) => {
-      const proof = sign(`/${mount}${endpoint}`, JSON.stringify(request), nonce);
+    const post = (request: object, nonce?: string, mount = 'paired', signed = true, operation = 'checkpoint-proof') => {
+      const path = `/${mount}/workers/${id}/assignments/${assignmentId}/${operation}`;
+      const proof = sign(path, JSON.stringify(request), nonce);
       return fetch(`http://127.0.0.1:${address.port}${proof.path}`, { method: 'POST', body: proof.body,
         headers: { 'Content-Type': 'application/json', ...(signed ? { Authorization: `Bridge ${credential}`,
           'X-LibreChat-Code-Timestamp': proof.timestamp, 'X-LibreChat-Code-Nonce': proof.nonce,
           'X-LibreChat-Code-Signature': proof.signature } : {}) } });
     };
-    return { client, store, auth, socket, assignmentId, ticket, receipt, registration, seal, post, stop, start, close };
+    return { client, store, auth, socket, assignmentId, ticket, receipt, registration, lease, settlement, seal, post, stop, start, close };
   } catch (error) {
     await close();
     throw error;
   }
+}
+
+persistent('paired HTTP settlement strips valid and malformed sidecars without changing stored bytes or retries', async () => {
+  const f = await fixture({ seedCommitment: false });
+  try {
+    const sidecar = { ...candidateV1, epoch: f.ticket.epoch };
+    const settlementKey = `${prefix}:assignment:${f.assignmentId}:settlement`;
+    const envelope = { ...f.settlement, checkpointCandidateV1: sidecar };
+    expect((await f.post(envelope, undefined, 'paired', false, 'settle')).status).toBe(401);
+    expect(await f.client.get(settlementKey)).toBeNull();
+    for (const request of [envelope,
+      { ...f.settlement, checkpointCandidateV1: { ...sidecar, version: 2 } }, f.settlement]) {
+      const response = await f.post(request, undefined, 'paired', true, 'settle');
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ protocolVersion: 1, accepted: true });
+      expect(await f.client.get(settlementKey)).toBe(JSON.stringify(f.settlement));
+      expect(await f.client.hget(f.receipt, 'checkpointCommitment')).toBeNull();
+    }
+  } finally { await f.close(); }
+});
+
+for (const operation of ['settle', 'quarantine', 'workspace-cleanup'] as const) {
+  persistent(`paired HTTP ${operation} with rejected payload cannot add a checkpoint vote`, async () => {
+    const f = await fixture({ seedCommitment: operation === 'workspace-cleanup' });
+    try {
+      const intent = { ...f.lease, status: 'rejected', error: 'local cleanup' };
+      const request = { ...intent, checkpointCandidateV1: { ...candidateV1, epoch: f.ticket.epoch } };
+      const response = await f.post(request, undefined, 'paired', true, operation);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ protocolVersion: 1, accepted: true });
+      const cleanup = operation === 'workspace-cleanup';
+      expect(await f.client.get(`${prefix}:assignment:${f.assignmentId}:settlement`))
+        .toBe(JSON.stringify(cleanup ? f.settlement : intent));
+      expect(await f.client.hget(f.receipt, 'checkpointCommitment')).toBe(cleanup ? f.ticket.commitment : null);
+      if (cleanup) expect(await f.client.hget(f.receipt, 'localCleanup')).toBe('1');
+      expect(await f.client.hget(f.receipt, 'checkpointCleanupVote')).toBeNull();
+      expect(await f.client.hget(f.receipt, 'checkpointCertificateV1')).toBeNull();
+    } finally { await f.close(); }
+  });
 }
 
 persistent('signed proof retries preserve the certificate and survive a Redis SIGKILL', async () => {

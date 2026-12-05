@@ -23,6 +23,7 @@ import {
 import { NativeWorkspaceCommandPool as CommandPool } from './native-pool.js';
 import { LocalWorkspaceTools, WorkspaceToolError } from './workspace.js';
 
+import type { WorkspaceRootAdmissionPolicy } from './workspace.js';
 import type { NativeWorkspaceCommandPool } from './native-pool.js';
 import type { NativeProcessSandboxOptions } from './native-process.js';
 import type { WorkspaceExecuteCommandRequest, WorkspaceToolRequest } from './protocol.js';
@@ -165,6 +166,7 @@ async function laneTools(
   root: string,
   pool?: NativeWorkspaceCommandPool,
   onRelease?: (root: string) => void,
+  admitFileRoot?: WorkspaceRootAdmissionPolicy,
 ) {
   const delegate = await LocalWorkspaceTools.create({
     repositoryInstructions: false,
@@ -181,6 +183,7 @@ async function laneTools(
           root,
           command: { workspaceRoot: root } as NativeProcessSandboxOptions,
           repositoryInstructions: false,
+          admitFileRoot,
           writable: true,
         },
       ],
@@ -224,6 +227,30 @@ test('lane file tools are confined to the worktree and report the public workspa
       path: 'README.md',
     }),
   );
+});
+
+test('linked lane file registration enforces the source root policy', async (t) => {
+  const { parent, root } = await checkout();
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  const lane = await verifyLinkedWorktree(root, 'task-a');
+  const seen: string[] = [];
+  const tools = await laneTools(root, undefined, undefined, (identity) => {
+    seen.push(identity.path);
+    return false;
+  });
+  const request = {
+    protocolVersion: 1, operation: 'write_file', workspaceId: 'repo',
+    path: 'denied.txt', content: 'denied',
+  } as const;
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(tools.execute({ ...request, worktree: 'task-a' }), {
+      code: 'REGISTRATION_INVALID', message: 'Invalid workspace registration',
+    });
+  }
+  assert.deepEqual(seen, [lane.root]);
+  await assert.rejects(stat(join(lane.root, request.path)), { code: 'ENOENT' });
+  await tools.execute(request);
+  assert.equal(await readFile(join(root, request.path), 'utf8'), 'denied');
 });
 
 test('lane writes create missing parents inside the worktree and report missing files', async (t) => {

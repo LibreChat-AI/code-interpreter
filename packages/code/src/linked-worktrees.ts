@@ -20,7 +20,11 @@ import type {
   WorkspaceToolRequest,
   WorkspaceToolResult,
 } from './protocol.js';
-import type { WorkspaceFileImporter, WorkspaceToolExecutor } from './workspace.js';
+import type {
+  WorkspaceFileImporter,
+  WorkspaceRootAdmissionPolicy,
+  WorkspaceToolExecutor,
+} from './workspace.js';
 
 /** Linked worktrees are only admitted from this directory beneath a checkout. */
 export const LINKED_WORKTREE_DIRECTORY = '.worktrees';
@@ -64,6 +68,8 @@ export interface LinkedWorktreeSource {
   lifecycleEligible?: boolean;
   writable: boolean;
   importer?: WorkspaceFileImporter;
+  /** Applied when constructing this source's dynamic host file executor. */
+  admitFileRoot?: WorkspaceRootAdmissionPolicy;
 }
 
 export interface VerifiedLinkedWorktree {
@@ -395,6 +401,7 @@ export class LinkedWorktreeWorkspaceTools implements WorkspaceToolExecutor, Link
         value: LocalWorkspaceTools.create({
           repositoryInstructions: source.repositoryInstructions,
           importer: source.importer,
+          admitRoot: source.admitFileRoot,
           workspaces: [
             { id: internalId, identity: lane.identity, root: lane.root, writable: source.writable },
           ],
