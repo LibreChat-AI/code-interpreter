@@ -107,9 +107,19 @@ export interface WorkspaceFileImporter {
   availableBytes(directory: string): Promise<number>;
 }
 
+/**
+ * Trusted, registration-time check of a verified canonical root. Only `true`
+ * admits it. This does not pin mount topology or recheck it during requests.
+ */
+export type WorkspaceRootAdmissionPolicy = (
+  identity: Readonly<WorkspaceRootIdentity>,
+) => boolean | Promise<boolean>;
+
 export interface LocalWorkspaceToolsOptions {
   workspaces: LocalWorkspaceConfig[];
   repositoryInstructions?: boolean;
+  /** Requires a supplied identity on every root; not a protocol or CLI option. */
+  admitRoot?: WorkspaceRootAdmissionPolicy;
   /** Enables `import_file` on writable workspaces. */
   importer?: WorkspaceFileImporter;
 }
@@ -2383,13 +2393,26 @@ export class LocalWorkspaceTools implements WorkspaceToolExecutor {
     options: LocalWorkspaceToolsOptions,
   ): Promise<LocalWorkspaceTools> {
     const roots = new Map<string, WorkspaceRoot>();
+    const admit = options.admitRoot;
     for (const workspace of options.workspaces) {
       let canonicalRoot: string;
+      let identity = workspace.identity;
       try {
+        if (admit !== undefined) {
+          if (identity == null) throw new Error();
+          const { path, dev, ino } = identity;
+          identity = Object.freeze({ path, dev, ino });
+        }
         canonicalRoot = await realpath(workspace.root);
-        if (workspace.identity && !await matchesWorkspaceRoot(canonicalRoot, workspace.identity)) throw new Error();
-        await withWorkspaceRoot(canonicalRoot, workspace.identity, async () => undefined);
+        if (identity && !(await matchesWorkspaceRoot(canonicalRoot, identity))) throw new Error();
+        await withWorkspaceRoot(canonicalRoot, identity, async () => undefined);
         if (!(await stat(canonicalRoot)).isDirectory()) throw new Error();
+        if (
+          admit !== undefined &&
+          (identity == null ||
+            (await admit(identity)) !== true ||
+            !(await matchesWorkspaceRoot(canonicalRoot, identity)))
+        ) throw new Error();
       } catch {
         throw new WorkspaceToolError(
           'Invalid workspace registration',
@@ -2398,14 +2421,14 @@ export class LocalWorkspaceTools implements WorkspaceToolExecutor {
       }
       const writable = workspace.writable === true;
       roots.set(workspace.id, {
-        identity: workspace.identity,
+        identity,
         root: canonicalRoot,
         writable,
         /** Imports land in folders that may not exist yet, so only where parents can be created. */
         imports:
           writable &&
           options.importer != null &&
-          (await canAnchorWorkspaceRoot(canonicalRoot, workspace.identity)),
+          (await canAnchorWorkspaceRoot(canonicalRoot, identity)),
       });
     }
     const anyWritable = options.workspaces.some(

@@ -9,6 +9,7 @@ import {
   readFile,
   readdir,
   realpath,
+  rename,
   rm,
   stat,
   symlink,
@@ -74,6 +75,104 @@ test('reads a bounded range from a registered local workspace', async (t) => {
       nextStartLine: 4,
     },
   );
+});
+
+test('awaits root admission on the verified canonical identity before exposing file tools', async (t) => {
+  const parent = await realpath(await mkdtemp(join(tmpdir(), 'workspace-admission-')));
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  const root = join(parent, 'root');
+  const alias = join(parent, 'alias');
+  await mkdir(root);
+  await symlink(root, alias);
+  await writeFile(join(root, 'notes.txt'), 'allowed');
+  const identity = await captureWorkspaceRootIdentity(root);
+  const expected = { ...identity };
+  let entered!: () => void;
+  let approve!: () => void;
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  const decision = new Promise<void>((resolve) => { approve = resolve; });
+  let calls = 0;
+  let settled = false;
+  const registration = LocalWorkspaceTools.create({
+    workspaces: [{ id: 'primary', root: alias, identity }],
+    async admitRoot(candidate) {
+      calls++;
+      entered();
+      assert.deepEqual(candidate, expected);
+      assert.ok(Object.isFrozen(candidate));
+      await decision;
+      return true;
+    },
+  }).finally(() => { settled = true; });
+
+  await Promise.race([registration, started]);
+  assert.equal(settled, false);
+  identity.ino = '0';
+  approve();
+  const tools = await registration;
+  assert.deepEqual(tools.capabilities.workspaces, [{ id: 'primary' }]);
+  const result = await tools.execute({
+    protocolVersion: 1, operation: 'read_file', workspaceId: 'primary', path: 'notes.txt',
+  });
+  assert.equal(result.operation === 'read_file' && result.content, 'allowed');
+  assert.equal(calls, 1);
+});
+
+test('a root denial rejects the entire registration, including previously admitted roots', async (t) => {
+  const parent = await realpath(await mkdtemp(join(tmpdir(), 'workspace-admission-')));
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  const allowed = join(parent, 'allowed');
+  const denied = join(parent, 'denied');
+  await Promise.all([mkdir(allowed), mkdir(denied)]);
+  const seen: string[] = [];
+  await assert.rejects(LocalWorkspaceTools.create({
+    workspaces: [
+      { id: 'allowed', root: allowed, identity: await captureWorkspaceRootIdentity(allowed) },
+      { id: 'denied', root: denied, identity: await captureWorkspaceRootIdentity(denied) },
+    ],
+    admitRoot(identity) {
+      seen.push(identity.path);
+      return identity.path === allowed;
+    },
+  }), { code: 'REGISTRATION_INVALID', message: 'Invalid workspace registration' });
+  assert.deepEqual(seen, [allowed, denied]);
+});
+
+test('requires a matching supplied identity before running a root policy', async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'workspace-admission-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const identity = await captureWorkspaceRootIdentity(root);
+  let calls = 0;
+  for (const supplied of [undefined, { ...identity, ino: '0' }]) {
+    await assert.rejects(LocalWorkspaceTools.create({
+      workspaces: [{ id: 'primary', root, identity: supplied }],
+      admitRoot() { calls++; return true; },
+    }), { name: 'WorkspaceToolError', code: 'REGISTRATION_INVALID', message: 'Invalid workspace registration' });
+  }
+  assert.equal(calls, 0);
+});
+
+test('sanitizes policy denial, policy failure, and a root change during admission', async (t) => {
+  const parent = await realpath(await mkdtemp(join(tmpdir(), 'workspace-admission-')));
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  const root = join(parent, 'root');
+  await mkdir(root);
+  const identity = await captureWorkspaceRootIdentity(root);
+  const error = { name: 'WorkspaceToolError', code: 'REGISTRATION_INVALID', message: 'Invalid workspace registration' };
+  const workspaces = [{ id: 'primary', root, identity, writable: true }];
+  await assert.rejects(LocalWorkspaceTools.create({ workspaces, admitRoot: () => false }), error);
+  await assert.rejects(LocalWorkspaceTools.create({
+    workspaces,
+    async admitRoot() { throw new WorkspaceToolError(root, 'INVALID_PATH'); },
+  }), error);
+  await assert.rejects(LocalWorkspaceTools.create({
+    workspaces,
+    async admitRoot() {
+      await rename(root, join(parent, 'moved'));
+      await mkdir(root);
+      return true;
+    },
+  }), error);
 });
 
 test('rejects traversal outside a registered workspace without leaking its host path', async (t) => {
