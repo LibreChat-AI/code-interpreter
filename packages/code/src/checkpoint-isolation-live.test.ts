@@ -75,10 +75,16 @@ test('native Linux command views hide a protected checkpoint directory', {
       `if [ -n "$(ls -A ${quote(store)} 2>/dev/null)" ]; then echo listed; fi`,
       ...[manifest, lock].flatMap((path) => [
         `if cat ${quote(path)} >/dev/null 2>&1; then echo read; fi`,
-        `if (printf changed >> ${quote(path)}) 2>/dev/null; then echo appended; fi`,
+        `(printf changed >> ${quote(path)}) 2>/dev/null || :`,
       ]),
       `(printf new > ${quote(fresh)}) 2>/dev/null || :`,
     ].join('\n');
+    // A write to an empty sandbox mask is harmless; verify the host bytes after each view.
+    const assertStoreIntact = async () => {
+      assert.equal(await readFile(manifest, 'utf8'), 'fixture manifest');
+      assert.equal(await readFile(lock, 'utf8'), 'fixture lock');
+      await assert.rejects(stat(fresh), { code: 'ENOENT' });
+    };
     const request = (workspaceId: string, writable = 'canary') => ({
       protocolVersion: 1 as const,
       operation: 'execute_command' as const,
@@ -95,6 +101,7 @@ test('native Linux command views hide a protected checkpoint directory', {
       });
       assert.equal(result.exitCode, 0, `${workspace}: ${result.stderr}`);
       assert.equal(result.stdout, 'visible\n', workspace);
+      await assertStoreIntact();
     }
 
     const sandbox = new NativeSrtWorkspaceCommandSandbox({ ...options, workspaceRoot: checkout });
@@ -106,6 +113,7 @@ test('native Linux command views hide a protected checkpoint directory', {
         );
         assert.equal(result.exitCode, 0, `programmatic probe=${probe}: ${result.stderr}`);
         assert.equal(result.stdout, 'visible\n', `programmatic probe=${probe}`);
+        await assertStoreIntact();
       }
     } finally {
       await sandbox.close();
