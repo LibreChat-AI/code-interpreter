@@ -575,15 +575,7 @@ router.post(
       return;
     }
     const authorization = options.authMode === 'paired'
-      ? (
-          res.locals.bridgeWorkerAuthorization as {
-            identityId: string;
-            pairingGeneration: number;
-            credentialId: string;
-            activeCredentialId: string;
-            binding?: BridgeWorkerBinding;
-          }
-        )
+      ? res.locals.bridgeWorkerAuthorization as Awaited<ReturnType<RedisBridgePairingStore['authorize']>>
       : undefined;
     const trustedRegistration: BridgeWorkerRegistration & {
       binding?: BridgeWorkerBinding;
@@ -632,6 +624,8 @@ router.post(
           ...(options.workspaceImportFile === true ? ['import_file' as const] : []),
         ],
         supportedWorktreeOwnerScope: true,
+        ...(options.store.offersCheckpointLeaseTicket(trustedRegistration, authorization)
+          ? { supportedCheckpointLeaseTicketV1: true } : {}),
         supportedWorkspaceWriteFileModes: ['replace', 'create'],
         supportedWorkspaceEditFileModes: ['single', 'batch'],
         supportedWorkspaceEditFileFeatures: [...WORKSPACE_EDIT_FILE_FEATURES],
@@ -767,6 +761,7 @@ router.post(
       !validIncarnationId(body.incarnationId) ||
       !Number.isFinite(requestedWait) ||
       requestedWait < 0 ||
+      (body.checkpointLeaseTicketV1 !== undefined && body.checkpointLeaseTicketV1 !== true) ||
       (body.workspaceLeaseSlot !== undefined &&
         (!Number.isSafeInteger(body.workspaceLeaseSlot) ||
           Number(body.workspaceLeaseSlot) < 0 ||
@@ -788,17 +783,17 @@ router.post(
       res.once('close', abortLease);
       let assignment: CodeBridgeAssignment | undefined;
       try {
+        const authorization = options.authMode === 'paired'
+          ? res.locals.bridgeWorkerAuthorization as Awaited<ReturnType<RedisBridgePairingStore['authorize']>>
+          : undefined;
         assignment = await options.store.lease(
           workerId,
           body.incarnationId,
           Math.min(requestedWait, MAX_LEASE_WAIT_MS),
           leaseController.signal,
-          (
-            res.locals.bridgeWorkerAuthorization as
-              | { identityId: string }
-              | undefined
-          )?.identityId,
+          authorization?.identityId,
           body.workspaceLeaseSlot === undefined ? undefined : Number(body.workspaceLeaseSlot),
+          body.checkpointLeaseTicketV1 === true ? authorization : undefined,
         );
         if (leaseController.signal.aborted) {
           if (assignment != null) await options.store.returnLease(assignment);
