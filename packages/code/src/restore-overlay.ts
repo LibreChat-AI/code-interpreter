@@ -110,7 +110,7 @@ export function restoreGit(root: string): CheckpointGit {
         limits.signal.throwIfAborted();
         const executable = await systemGitExecutable();
         limits.signal.throwIfAborted();
-        return new Promise((resolve, reject) => {
+        return awaitRestoreGitExit((complete) => {
             const child = execFile(
                 executable,
                 [
@@ -158,17 +158,34 @@ export function restoreGit(root: string): CheckpointGit {
                             error.code === 1 &&
                             !stdout.length)
                     )
-                        resolve(stdout);
+                        complete(undefined, stdout);
                     else
-                        reject(
-                            new Error('Worktree restore Git operation failed')
-                        );
+                        complete(new Error('Worktree restore Git operation failed'));
                 }
             );
-            child.stdin?.on('error', () => {}); // Do not return while the child still holds the reservation.
+            child.stdin?.on('error', () => {});
             child.stdin?.end(limits.input);
+            return child;
         });
     };
+}
+
+/** The execFile callback may report cancellation before the Git writer exits. */
+export function awaitRestoreGitExit(
+    start: (complete: (error?: Error, stdout?: Buffer) => void) => { once(event: 'close', listener: () => void): void }
+): Promise<Buffer> {
+    let closed: Promise<void> = Promise.resolve();
+    const result = new Promise<Buffer>((resolve, reject) => {
+        const child = start((error, stdout) => {
+            if (error) reject(error);
+            else resolve(stdout ?? Buffer.alloc(0));
+        });
+        // A child error is not close. Keep the reservation until all child I/O closes.
+        closed = new Promise<void>((resolve) => {
+            child.once('close', () => resolve());
+        });
+    });
+    return result.finally(() => closed);
 }
 
 export async function assertRestorePin(

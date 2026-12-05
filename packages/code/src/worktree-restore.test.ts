@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import {
     mkdir,
     mkdtemp,
@@ -17,6 +18,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 
 import { CheckpointCatalog } from './checkpoint-catalog.js';
+import { awaitRestoreGitExit } from './restore-overlay.js';
 import { workspaceIsolationKey } from './protocol.js';
 import { captureWorkspaceRootIdentity } from './root-identity.js';
 import {
@@ -33,6 +35,22 @@ import type {
 } from './worktree-restore.js';
 import type { WorkspaceCreateWorktreeRequest } from './protocol.js';
 import type { WorktreeCheckpoint } from './worktree-checkpoint.js';
+
+test('keeps the Git reservation pending after the error callback until close', async () => {
+    const child = new EventEmitter();
+    const error = new Error('cancelled');
+    let released = false;
+    const result = awaitRestoreGitExit((complete) => {
+        complete(error);
+        return child;
+    }).finally(() => { released = true; });
+    const rejection = assert.rejects(result, error);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(released, false);
+    child.emit('close');
+    await rejection;
+    assert.equal(released, true);
+});
 
 function git(cwd: string, ...args: string[]): string {
     return execFileSync('/usr/bin/git', args, {
