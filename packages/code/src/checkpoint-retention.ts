@@ -1,17 +1,17 @@
-const maxLanes = 256;
-const maxArtifacts = 256;
-const maxBytes = 512 * 1024 * 1024;
+export const maxLanes = 256;
+export const maxArtifacts = 256;
+export const maxBytes = 512 * 1024 * 1024;
 const incarnation = /^[0-9a-f]{64}$/;
 
 type Ref = Readonly<{ lane: string; sequence: number }>;
-type Artifact = Readonly<{ ref: Ref; bytes: number }>;
+export type Artifact = Readonly<{ ref: Ref; bytes: number }>;
 type Pending = Artifact & Readonly<{ expiresAt: number }>;
-type Lane = Readonly<{
+export type Lane = Readonly<{
     sequence: number;
     pending: Pending | null;
     verified: Artifact | null;
 }>;
-type State = Readonly<{
+export type State = Readonly<{
     lanes: ReadonlyMap<string, Lane>;
     garbage: readonly Artifact[];
     artifacts: number;
@@ -46,6 +46,14 @@ export function emptyRetention(): State {
 function same(left: Ref | null, right: Ref | null): boolean {
     if (left === null || right === null) return left === right;
     return left.lane === right.lane && left.sequence === right.sequence;
+}
+
+export function isLane(value: unknown): value is string {
+    return (
+        typeof value === 'string' &&
+        value.length === 64 &&
+        incarnation.test(value)
+    );
 }
 
 function time(value: number): boolean {
@@ -92,8 +100,7 @@ export function transitionRetention(
     };
 
     if (command.kind === 'enroll') {
-        if (lane.length !== 64 || !incarnation.test(lane))
-            return reject('invalid');
+        if (!isLane(lane)) return reject('invalid');
         if (current) return reject('conflict');
         if (state.lanes.size >= maxLanes) return reject('full');
         return update({ sequence: 0, pending: null, verified: null });
