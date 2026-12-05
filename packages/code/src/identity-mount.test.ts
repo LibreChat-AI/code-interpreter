@@ -44,6 +44,21 @@ test('managed grant mount parsing rejects aliases and nested mounts, not ancesto
   assert.equal(identityHasRedirectedMount(self + self.split('\n')[1] + '\n', entry), true);
 });
 
+test('namespace bind mounts are opaque boundaries but do not poison unrelated paths', () => {
+  const entry = '/home/worker/checkout';
+  const namespace = (path: string, root = 'net:[4026531840]', fs = 'nsfs') =>
+    `${rootMount}2 1 8:1 ${root} ${encode(path)} rw - ${fs} nsfs rw\n`;
+  const unrelated = namespace('/run/docker/netns/default');
+  assert.equal(unredirectedMountId(unrelated, entry), '1');
+  assert.equal(identityIsMountPoint(unrelated, entry), false);
+  assert.equal(identityIsMountPoint(unrelated, '/run/docker/netns/default'), true);
+  for (const path of ['/', '/home/worker', entry, `${entry}/.git`]) {
+    assert.equal(unredirectedMountId(namespace(path, 'mnt:[4026532661]'), entry), undefined);
+  }
+  assert.throws(() => unredirectedMountId(namespace('/run/ns', 'net:[wrong]'), entry), /malformed/);
+  assert.throws(() => unredirectedMountId(namespace('/run/ns', 'net:[1]', 'ext4'), entry), /malformed/);
+});
+
 test('preflight and direct saves refuse mounted destinations without altering them', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'identity-mount-'));
   t.after(() => rm(root, { recursive: true, force: true }));

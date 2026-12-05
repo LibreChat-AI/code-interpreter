@@ -12,7 +12,7 @@ function decode(path: string): string {
 }
 
 /** mountinfo describes this process's namespace, including same-device bind mounts. */
-interface Mount { id: string; dev: string; root: string; path: string }
+interface Mount { id: string; dev: string; root: string | null; path: string }
 
 function* mounts(mountinfo: string): Generator<Mount> {
   for (const line of mountinfo.trimEnd().split('\n')) {
@@ -23,7 +23,9 @@ function* mounts(mountinfo: string): Generator<Mount> {
       !/^\d+$/.test(fields[0] ?? '') || !/^\d+$/.test(fields[1] ?? '') ||
       !/^\d+:\d+$/.test(fields[2] ?? '')
     ) throw new BridgeProtocolError('Cannot verify identity mount status: malformed /proc/self/mountinfo');
-    yield { id: fields[0], dev: fields[2], root: decode(fields[3]), path: decode(fields[4]) };
+    // Linux prints nsfs bind roots as namespace handles, not filesystem paths.
+    const opaque = fields[separator + 1] === 'nsfs' && /^[a-z_]+:\[[0-9]+\]$/.test(fields[3]);
+    yield { id: fields[0], dev: fields[2], root: opaque ? null : decode(fields[3]), path: decode(fields[4]) };
   }
 }
 
@@ -50,10 +52,11 @@ export function unredirectedMountId(mountinfo: string, entry: string): string | 
   }
   ancestors.sort((a, b) => a.path.length - b.path.length);
   const base = ancestors[0];
-  if (base?.path !== '/') return;
+  if (base?.path !== '/' || base.root == null) return;
   if (ancestors.slice(1).some((mount, index) => {
     const parent = ancestors[index];
-    return mount.path === parent.path || mount.dev !== parent.dev ||
+    return mount.root == null || parent.root == null ||
+      mount.path === parent.path || mount.dev !== parent.dev ||
       mount.root !== join(parent.root, relative(parent.path, mount.path));
   })) return;
   return ancestors.at(-1)?.id;
