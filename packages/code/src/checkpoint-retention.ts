@@ -3,8 +3,18 @@ export const maxArtifacts = 256;
 export const maxBytes = 512 * 1024 * 1024;
 const incarnation = /^[0-9a-f]{64}$/;
 
-type Ref = Readonly<{ lane: string; sequence: number }>;
-export type Artifact = Readonly<{ ref: Ref; bytes: number }>;
+export type Ref = Readonly<{ lane: string; sequence: number }>;
+export type Publication = Readonly<{
+    workerId: string;
+    ownerScope: string;
+    digest: string;
+    payloadBytes: number;
+}>;
+export type Artifact = Readonly<{
+    ref: Ref;
+    bytes: number;
+    publication?: Publication;
+}>;
 type Pending = Artifact & Readonly<{ expiresAt: number }>;
 export type Lane = Readonly<{
     sequence: number;
@@ -27,7 +37,12 @@ type Command =
           expiresAt: number;
           now: number;
       }
-    | { kind: 'promote'; ref: Ref; expectedVerified: Ref | null; now: number }
+    | {
+          kind: 'promote';
+          ref: Ref;
+          expectedVerified: Ref | null;
+          now: number;
+      }
     | { kind: 'discard'; ref: Ref }
     | { kind: 'reclaimed'; ref: Ref };
 type Status =
@@ -85,7 +100,7 @@ function time(value: number): boolean {
  */
 export function transitionRetention(
     state: State,
-    command: Command
+    command: Command,
 ): { status: Status; state: State } {
     const reject = (status: Exclude<Status, 'applied'>) => ({ status, state });
     const lane = 'lane' in command ? command.lane : command.ref.lane;
@@ -109,7 +124,7 @@ export function transitionRetention(
 
     if (command.kind === 'reclaimed') {
         const index = state.garbage.findIndex(entry =>
-            same(entry.ref, command.ref)
+            same(entry.ref, command.ref),
         );
         if (index < 0) return reject('conflict');
         return {
@@ -145,7 +160,7 @@ export function transitionRetention(
         const pending = { ref: { lane, sequence }, bytes, expiresAt };
         return update(
             { ...current, sequence, pending },
-            { artifacts: state.artifacts + 1, bytes: state.bytes + bytes }
+            { artifacts: state.artifacts + 1, bytes: state.bytes + bytes },
         );
     }
 
@@ -156,11 +171,11 @@ export function transitionRetention(
         return reject('already-current');
     const pending = current.pending;
     if (!pending || !same(pending.ref, command.ref)) return reject('conflict');
-    const candidate = { ref: pending.ref, bytes: pending.bytes };
+    const { expiresAt: _expiresAt, ...candidate } = pending;
     if (command.kind === 'discard') {
         return update(
             { ...current, pending: null },
-            { garbage: [...state.garbage, candidate] }
+            { garbage: [...state.garbage, candidate] },
         );
     }
     if (!time(command.now)) return reject('invalid');
@@ -171,6 +186,6 @@ export function transitionRetention(
         { ...current, pending: null, verified: candidate },
         current.verified
             ? { garbage: [...state.garbage, current.verified] }
-            : undefined
+            : undefined,
     );
 }
