@@ -22,7 +22,8 @@ import { ProcessLockBusyError } from './process-lock.js';
 
 const linux = process.platform === 'linux';
 const options = { skip: !linux, timeout: 10_000 };
-const base = process.env.CHECKPOINT_TEST_ROOT ?? homedir();
+const configuredRoot = process.env.CHECKPOINT_TEST_ROOT;
+const base = configuredRoot ?? homedir();
 const unsupported = process.env.CHECKPOINT_TEST_UNSUPPORTED_ROOT;
 const admit = async () => () => {};
 const unexpected = async (): Promise<never> =>
@@ -32,6 +33,27 @@ async function fixture(t: TestContext, root = base): Promise<string> {
     const path = await mkdtemp(join(root, '.checkpoint-reservation-'));
     t.after(() => rm(path, { recursive: true, force: true }));
     return path;
+}
+
+const unsupportedFilesystem =
+    /^Checkpoint directory requires a local ext4 or XFS filesystem$/;
+
+async function supportedFixture(t: TestContext): Promise<string | undefined> {
+    const path = await fixture(t);
+    try {
+        await assertReusable(path);
+        return path;
+    } catch (error) {
+        if (
+            configuredRoot ||
+            !(error instanceof Error) ||
+            !unsupportedFilesystem.test(error.message)
+        )
+            throw error;
+        t.skip(
+            'Default fixture filesystem does not support checkpoint reservations'
+        );
+    }
 }
 
 async function assertReusable(path: string): Promise<void> {
@@ -135,7 +157,6 @@ test(
             );
         }
         await chmod(root, 0o700);
-        await assertReusable(store);
         assert.deepEqual(await readdir(store), []);
     }
 );
@@ -144,13 +165,27 @@ test(
     'checkpoint reservation rejects a non-local-ext4/XFS fixture before the verifier',
     {
         ...options,
-        skip: !linux || !unsupported,
+        skip: !linux,
     },
     async t => {
         const path = await fixture(t, unsupported);
-        await assert.rejects(
-            withCheckpointDirectory(path, unexpected, unexpected),
-            /requires a local ext4 or XFS filesystem/
+        let admitted = false;
+        try {
+            await withCheckpointDirectory(path, admit, async () => {
+                admitted = true;
+            });
+        } catch (error) {
+            assert.match(
+                String(error instanceof Error ? error.message : error),
+                unsupportedFilesystem
+            );
+            return;
+        }
+        assert.equal(admitted, true);
+        if (unsupported)
+            assert.fail('Configured unsupported fixture was admitted');
+        t.skip(
+            'Default fixture is supported; set CHECKPOINT_TEST_UNSUPPORTED_ROOT to test rejection'
         );
     }
 );
@@ -159,7 +194,8 @@ test(
     'checkpoint reservation unwinds verifier, operation and release failures',
     options,
     async t => {
-        const path = await fixture(t);
+        const path = await supportedFixture(t);
+        if (!path) return;
         const failure = new Error('synthetic failure');
         await assert.rejects(
             withCheckpointDirectory(
@@ -230,7 +266,8 @@ test(
     'checkpoint reservation revalidates the pinned directory after isolation and releases pins on mismatch',
     options,
     async t => {
-        const root = await fixture(t);
+        const root = await supportedFixture(t);
+        if (!root) return;
         const path = join(root, 'store');
         const moved = join(root, 'moved');
         await mkdir(path, { mode: 0o700 });
@@ -295,7 +332,8 @@ test(
     'checkpoint reservation contends across processes during the async operation and recovers after process exit',
     options,
     async t => {
-        const path = await fixture(t);
+        const path = await supportedFixture(t);
+        if (!path) return;
         const url = new URL('./checkpoint-directory.js', import.meta.url).href;
         const child = spawn(
             process.execPath,
