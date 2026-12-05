@@ -183,14 +183,14 @@ async function revalidate(
  * trusted Linux procfs and mount administration. Ownership, inode checks and
  * flock are not isolation from the worker UID, privileged actors or aliases;
  * the mandatory verifier supplies admission and pins the grant set.
- * The operation gets a borrowed descriptor path, valid only until it settles;
- * use it only in this process, and do not expose it to untrusted code, retain it,
- * or duplicate its descriptor.
+ * The operation gets a borrowed descriptor path and handle, valid only until
+ * it settles. Await all operations on them and never expose, close, retain or
+ * duplicate the handle; this reservation owns it and its lock.
  */
 export async function withCheckpointDirectory<T>(
     path: string,
     verifyIsolation: VerifyIsolation,
-    operation: (descriptorPath: string) => Promise<T>
+    operation: (descriptorPath: string, handle: FileHandle) => Promise<T>
 ): Promise<T> {
     if (process.platform !== 'linux' || process.geteuid === undefined) {
         throw new Error('Checkpoint directory reservation requires Linux');
@@ -224,7 +224,7 @@ export async function withCheckpointDirectory<T>(
             );
         try {
             await revalidate(handle, directory, parts, uid);
-            return await operation(descriptor(handle));
+            return await operation(descriptor(handle), handle);
         } finally {
             await release();
         }
