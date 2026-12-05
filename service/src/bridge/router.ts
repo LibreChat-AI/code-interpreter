@@ -22,6 +22,7 @@ import {
 } from '../../../packages/code/src/protocol';
 import { BridgePairingError, RedisBridgePairingStore } from './pairing';
 import { BridgeStoreError, RedisBridgeStore } from './store';
+import { parseCheckpointProofRequest } from './checkpoint-proof';
 
 const INCARNATION_ID_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
 const MAX_LEASE_WAIT_MS = 30_000;
@@ -818,6 +819,23 @@ router.post(
       }
       throw error;
     }
+  }),
+);
+
+// Not mounted by the production store. This route cannot settle, release or replay an assignment.
+if (options.authMode === 'paired' && options.store.checkpointProofRetrievalEnabled) router.post(
+  '/workers/:workerId/assignments/:assignmentId/checkpoint-proof',
+  (_req, res, next) => { res.set('Cache-Control', 'no-store'); next(); },
+  pairedWorkerAuth,
+  asyncRoute(async (req, res) => {
+    const { workerId, assignmentId } = req.params;
+    const body = parseCheckpointProofRequest(req.body);
+    if (body == null || !configuredWorker(workerId)) {
+      res.json({ state: 'unavailable' });
+      return;
+    }
+    const authorization = res.locals.bridgeWorkerAuthorization as Awaited<ReturnType<RedisBridgePairingStore['authorize']>>;
+    res.json(await options.store.checkpointProof(workerId, assignmentId, body, authorization));
   }),
 );
 

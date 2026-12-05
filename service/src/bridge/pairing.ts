@@ -403,11 +403,11 @@ function decryptEnrollmentReplay(ciphertext: string, approval: string, key: Buff
   }
 }
 
-function credentialDigestKey(credentialDigest: string): string {
+export function credentialDigestKey(credentialDigest: string): string {
   return `${PREFIX}:credential:${credentialDigest}`;
 }
 
-function workerIdentityKey(workerId: string): string {
+export function workerIdentityKey(workerId: string): string {
   return `${PREFIX}:identity:${workerId}`;
 }
 
