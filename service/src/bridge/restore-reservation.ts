@@ -1,5 +1,7 @@
 import type Redis from 'ioredis';
 
+import { isValidBridgeWorkerId } from '../../../packages/code/src/protocol';
+
 export interface RestoreCheckout {
   workerId: string;
   workerIdentityId: string;
@@ -36,7 +38,7 @@ function text(value: string, max: number): boolean {
 
 function checkoutKeys(input: RestoreCheckout) {
   const { workerId, workerIdentityId, pairingGeneration, tenantId, checkoutIncarnation, device, inode } = input;
-  if (!matches(workerId, /^[a-zA-Z0-9_-]{1,128}$/) ||
+  if ((typeof workerId !== 'string' || !isValidBridgeWorkerId(workerId)) ||
     !matches(workerIdentityId, /^[a-zA-Z0-9_-]{24}$/) ||
     !Number.isSafeInteger(pairingGeneration) || pairingGeneration < 0 ||
     !text(tenantId, 256) || !matches(checkoutIncarnation, digest) ||
@@ -47,6 +49,7 @@ function checkoutKeys(input: RestoreCheckout) {
     key: `codeapi:bridge:restore-reservations:v1:${workerId}`,
     // An alias or pairing change must not put writers in a different gate.
     field: `checkout:${device}:${inode}`,
+    enrollment: `enrollment:${checkoutIncarnation}`,
     binding: JSON.stringify([workerId, workerIdentityId, pairingGeneration, tenantId, checkoutIncarnation, device, inode]) + ':',
   };
 }
@@ -54,17 +57,20 @@ function checkoutKeys(input: RestoreCheckout) {
 // A single key and one mutating command per transition. Redis Lua does not roll
 // back earlier writes if a subsequent write errors.
 const transition = `
-local command, checkout, binding, operation, exact = unpack(ARGV)
+local command, checkout, enrollment, binding, operation, exact = unpack(ARGV)
 local key = KEYS[1]
 local ttl = redis.call('PTTL', key)
 if ttl ~= -1 and ttl ~= -2 then return 'unavailable' end
 local state = redis.call('HGET', key, checkout)
+local enrolled = redis.call('HGET', key, enrollment)
 if command == 'enroll' then
-  if state then return 'unavailable' end
-  redis.call('HSET', key, checkout, binding .. 'idle:0')
+  if state or enrolled then return 'unavailable' end
+  redis.call('HSET', key, checkout, binding .. 'idle:0', enrollment, binding)
   return 'enrolled'
 end
-if not state or string.sub(state, 1, #binding) ~= binding then return 'unavailable' end
+if enrolled ~= binding or not state or string.sub(state, 1, #binding) ~= binding then
+  return 'unavailable'
+end
 state = string.sub(state, #binding + 1)
 local idle = string.match(state, '^idle:(%d+)$')
 if idle and (#idle > 10 or tonumber(idle) > 2147483647 or tostring(tonumber(idle)) ~= idle) then
@@ -82,6 +88,7 @@ if command == 'finish' then
   return 'finished'
 end
 local record = redis.call('HGET', key, operation)
+exact = binding .. exact
 local held = 'restore:' .. operation
 if state == held and record == exact then return 'existing' end
 if command ~= 'reserve' or not idle or record then return 'unavailable' end
@@ -137,8 +144,8 @@ export class RedisRestoreReservations {
     ]));
   }
 
-  private run(checkout: RestoreCheckout, command: string, operation = '', exact = '') {
-    const { key, field, binding } = checkoutKeys(checkout);
-    return this.redis.eval(transition, 1, key, command, field, binding, operation, exact);
+  private run(checkout: RestoreCheckout, command: 'enroll' | 'claim' | 'finish' | 'lookup' | 'reserve', operation = '', exact = '') {
+    const { key, field, enrollment, binding } = checkoutKeys(checkout);
+    return this.redis.eval(transition, 1, key, command, field, enrollment, binding, operation, exact);
   }
 }
