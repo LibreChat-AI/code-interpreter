@@ -34,7 +34,7 @@ import { hasLaneGit, laneGitPolicy } from './lane-git';
 import { BridgeAdmissionQueue, durableAdmissionFence, durableQueuedClaimFence } from './admission';
 import type { DurableWorkspaceGuard } from './admission';
 import { BridgeWorkspaceSlots } from './slots';
-import type { CheckpointCandidate, CheckpointContext } from './checkpoint';
+import type { CheckpointAdmission, CheckpointCandidate, CheckpointContext } from './checkpoint';
 import type { CheckpointProof, CheckpointProofDurability, CheckpointProofRequest } from './checkpoint-proof';
 import { readCheckpointProof } from './checkpoint-proof';
 import { checkpointTransition, isCheckpointDigest, readCheckpointAdmission } from './checkpoint';
@@ -55,6 +55,8 @@ export type CodeBridgeSettlement = BridgeSettlement<
   }
 >;
 export type CodeBridgeWorkspaceSettlement = BridgeSettlement<WorkspaceToolResult>;
+type PairedAuthorization = Awaited<ReturnType<RedisBridgePairingStore['authorize']>>;
+
 type AnyCodeBridgeSettlement =
   | CodeBridgeSettlement
   | CodeBridgeWorkspaceSettlement;
@@ -2051,6 +2053,7 @@ export class RedisBridgeStore {
     identityId?: string,
     quarantineWorkspace = false,
     checkpointCandidate?: CheckpointCandidate,
+    authorization?: PairedAuthorization,
   ): Promise<void> {
     settlement = withValidCommandFailure(settlement);
     if (quarantineWorkspace) {
@@ -2206,9 +2209,10 @@ export class RedisBridgeStore {
       String(settlementKeys.length - Number(validatedWorkspaceTool)),
     ];
     const checkpoint = this.checkpointProofEnabled && settlement.status === 'fulfilled' &&
-      checkpointCandidate != null && assignment.worktreeOwnerScope != null
+      checkpointCandidate != null && isCheckpointDigest(checkpointCandidate.commitment) &&
+      authorization != null && assignment.worktreeOwnerScope != null
       ? checkpointTransition(settlementKeys, settlementArgs,
-        await this.readCheckpointContext(assignment, signal),
+        await this.readCheckpointContext(assignment, { authorization, signal }),
         { kind: 'settlement', candidate: checkpointCandidate, digest: tokenHash(serializedSettlement), ackKey: settlementKeys[3] })
       : [];
     const script = [
@@ -2409,6 +2413,7 @@ export class RedisBridgeStore {
     signal?: AbortSignal,
     identityId?: string,
     checkpointCandidate?: CheckpointCandidate,
+    authorization?: PairedAuthorization,
   ): Promise<void> {
     await this.quarantineSettledWorkspace(
       workerId,
@@ -2418,6 +2423,7 @@ export class RedisBridgeStore {
       identityId,
       false,
       checkpointCandidate,
+      authorization,
     );
   }
 
@@ -2429,7 +2435,7 @@ export class RedisBridgeStore {
     workerId: string,
     assignmentId: string,
     request: CheckpointProofRequest,
-    authorization: Awaited<ReturnType<RedisBridgePairingStore['authorize']>>,
+    authorization: PairedAuthorization,
   ): Promise<CheckpointProof> {
     const durability = this.checkpointProofDurability;
     if (!this.checkpointProofEnabled || durability == null || authorization.workerId !== workerId ||
@@ -2474,24 +2480,51 @@ export class RedisBridgeStore {
     };
   }
 
-  private async readCheckpointContext(assignment: StoredAssignment, signal?: AbortSignal, tenantId?: string) {
+  private checkpointVoteAuthority(
+    receipt: AssignmentOwnership,
+    admission: CheckpointAdmission,
+    authorization: PairedAuthorization,
+  ): CheckpointContext['authority'] {
+    if (authorization.workerId !== receipt.workerId || authorization.identityId == null ||
+      authorization.identityId !== receipt.workerIdentityId || authorization.binding?.tenantId !== admission.tenantId ||
+      !Number.isSafeInteger(authorization.pairingGeneration) ||
+      String(authorization.pairingGeneration) !== admission.pairingGeneration ||
+      !isCheckpointDigest(authorization.activeCredentialId) || !isCheckpointDigest(authorization.credentialId)) return;
+    return { workerId: receipt.workerId, activeCredentialId: authorization.activeCredentialId,
+      credentialId: authorization.credentialId };
+  }
+
+  private async readCheckpointContext(
+    assignment: StoredAssignment,
+    source: { authorization: PairedAuthorization; signal?: AbortSignal } | { tenantId: string },
+  ): Promise<CheckpointContext | undefined> {
     if (assignment.executionKind !== 'workspace_tool' || assignment.durableRequestKey == null ||
       assignment.workspaceLeaseSlot === undefined || assignment.worktreeOwnerScope == null ||
       !isWorkspaceToolRequest(assignment.request) || assignment.request.operation !== 'create_worktree') return;
     try {
-      const raw = await this.leaseCommand(this.redis.hgetall(workspaceFenceReceiptKey(assignment.assignmentId)),
-        signal, 'Checkpoint receipt read');
-      if (raw.metadata == null) return;
-      const receipt = JSON.parse(raw.metadata) as AssignmentOwnership | null;
-      const admission = readCheckpointAdmission(raw.checkpointAdmissionV1, raw.epoch);
+      const [metadata, checkpointAdmissionV1, epoch, activeCredentialId] = await this.leaseCommand(
+        this.redis.hmget(workspaceFenceReceiptKey(assignment.assignmentId),
+          'metadata', 'checkpointAdmissionV1', 'epoch', 'checkpointActiveCredentialId'),
+        'authorization' in source ? source.signal : undefined, 'Checkpoint receipt read');
+      if (metadata == null || checkpointAdmissionV1 == null || epoch == null) return;
+      const receipt = JSON.parse(metadata) as AssignmentOwnership | null;
+      const admission = readCheckpointAdmission(checkpointAdmissionV1, epoch);
       if (receipt == null || admission == null || admission.ownerScope !== assignment.worktreeOwnerScope ||
-        (tenantId != null && admission.tenantId !== tenantId) ||
+        ('tenantId' in source && admission.tenantId !== source.tenantId) ||
         receipt.assignmentId !== assignment.assignmentId || receipt.workerId !== assignment.workerId ||
         receipt.incarnationId !== assignment.incarnationId || receipt.generation !== assignment.generation ||
         receipt.workspaceLeaseSlot !== assignment.workspaceLeaseSlot || receipt.workspaceFence !== assignment.workspaceFence ||
         receipt.workerIdentityId !== assignment.workerIdentityId || receipt.leaseTokenHash !== assignment.leaseTokenHash ||
-        receipt.durableRequestKey !== assignment.durableRequestKey) return;
-      return this.checkpointContext(receipt, raw);
+        receipt.durableRequestKey !== assignment.durableRequestKey || receipt.expiresAt !== assignment.expiresAt) return;
+      const context = this.checkpointContext(receipt, { metadata, checkpointAdmissionV1, epoch });
+      if (context == null) return;
+      // The reconciler has no signed request. It can only extend the authority
+      // accepted by settlement, not acquire a new one after rotation/re-pairing.
+      const authority = 'authorization' in source
+        ? this.checkpointVoteAuthority(receipt, admission, source.authorization)
+        : activeCredentialId != null && isCheckpointDigest(activeCredentialId)
+          ? { workerId: receipt.workerId, activeCredentialId } : undefined;
+      if (authority != null) return { ...context, authority };
     } catch { /* An unavailable receipt must not decide ordinary settlement or cleanup. */ }
   }
 
@@ -2503,6 +2536,7 @@ export class RedisBridgeStore {
     identityId?: string,
     quarantine = true,
     checkpointCandidate?: CheckpointCandidate,
+    authorization?: PairedAuthorization,
   ): Promise<void> {
     // Keep a small, expiring ownership receipt separate from assignment cleanup.
     // A local guard can fail to clear after the result has already committed.
@@ -2563,10 +2597,16 @@ export class RedisBridgeStore {
     quarantine ? '1' : '0',
     this.detachedFenceTtlSeconds(receipt),
     ];
-    const checkpoint = this.checkpointProofEnabled && !quarantine && checkpointCandidate != null
-      ? checkpointTransition(keys, args, this.checkpointContext(receipt, raw),
-        { kind: 'cleanup', candidate: checkpointCandidate })
-      : [];
+    let checkpoint: string[] = [];
+    if (this.checkpointProofEnabled && !quarantine && checkpointCandidate != null && authorization != null) {
+      const admission = readCheckpointAdmission(raw.checkpointAdmissionV1, raw.epoch);
+      if (admission != null) {
+        const authority = this.checkpointVoteAuthority(receipt, admission, authorization);
+        const context = authority == null ? undefined : this.checkpointContext(receipt, raw);
+        if (context != null) checkpoint = checkpointTransition(keys, args, { ...context, authority },
+          { kind: 'cleanup', candidate: checkpointCandidate });
+      }
+    }
     const accepted = Number(
       await this.leaseCommand(
         this.redis.eval(
@@ -3122,7 +3162,7 @@ export class RedisBridgeStore {
         record.id === assignment.assignmentId && record.workerId === assignment.workerId &&
         record.request.operation === 'create_worktree' && assignment.worktreeOwnerScope != null &&
         isWorkspaceToolResult(record.request, settlement.result, record.registration.capabilities.workspaceTools)
-        ? checkpointTransition(keys, args, await this.readCheckpointContext(assignment, undefined, record.tenantId), {
+        ? checkpointTransition(keys, args, await this.readCheckpointContext(assignment, { tenantId: record.tenantId }), {
           kind: 'finalization', key: durableKey, digest: record.checkpointSettlementDigest,
           outcome: record.rawOutcome, assignment: record.rawAssignment,
         })
