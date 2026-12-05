@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { link, open, opendir, unlink } from 'node:fs/promises';
+import { link, lstat, open, opendir, unlink } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 
 export const maxStagePayloadBytes = 16 * 1024 * 1024;
@@ -83,6 +83,29 @@ export class CheckpointStage {
         } finally {
             this.busy = false;
         }
+    }
+
+    /** Only after catalog GC proves this exact artifact unreachable under the store lease. */
+    async reclaim(digest: string, payloadBytes: number): Promise<void> {
+        if (!key.test(digest)) unavailable();
+        const path = `${await this.directory()}/${digest}`;
+        const info = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+            if (error.code === 'ENOENT') return undefined;
+            throw error;
+        });
+        if (info) {
+            if (
+                !info.isFile() ||
+                info.uid !== process.getuid?.() ||
+                (info.mode & 0o7777) !== 0o600 ||
+                info.nlink !== 1 ||
+                info.size !== payloadBytes + stageNonceBytes
+            )
+                unavailable();
+            await unlink(path);
+        }
+        // A retry after unlink but before metadata commit must sync absence too.
+        await this.root.sync();
     }
 
     /** Only returns intact staged bytes; a caller must separately consume fresh bridge proof. */
