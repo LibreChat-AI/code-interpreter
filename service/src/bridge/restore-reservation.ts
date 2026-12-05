@@ -28,6 +28,66 @@ const digest = /^[0-9a-f]{64}$/;
 const decimal = /^(0|[1-9][0-9]{0,19})$/;
 const maxRevision = 2147483647;
 
+const idleRevision = `
+local function idleRevision(state)
+  local rev = string.match(state, '^idle:(%d+)$')
+  if rev and #rev <= 10 and tonumber(rev) <= 2147483647 and tostring(tonumber(rev)) == rev then return rev end
+end
+`;
+
+/** Internal only. Callers must pin the route to the verified physical checkout,
+ * exclude legacy replicas and other ingress, and prove the lane drained before
+ * opting in. Never derive this configuration from requests or registration. */
+export interface RestoreDispatchEnrollment {
+    readonly checkout: Readonly<RestoreCheckout>;
+    readonly workspaceId: string;
+}
+
+/** Compose with bridge admission; claim *before* publishing executable work.
+ * If a later command in the same script fails, the claim deliberately stays. */
+export function restoreDispatchWriter(checkout: RestoreCheckout) {
+    const { key, field, enrollment, binding } = checkoutKeys(checkout);
+    const prefix = (
+        key: string,
+        field: string,
+        enrollment: string,
+        binding: string
+    ) => `
+    local function dispatchState()
+      if redis.call('PTTL', ${key}) ~= -1 or redis.call('HGET', ${key}, ${enrollment}) ~= ${binding} then return '' end
+      local state = redis.call('HGET', ${key}, ${field})
+      if not state or string.sub(state, 1, #${binding}) ~= ${binding} then return '' end
+      return string.sub(state, #${binding} + 1)
+    end`;
+    return {
+        key,
+        args: [field, enrollment, binding],
+        claim: (
+            key: string,
+            field: string,
+            enrollment: string,
+            binding: string,
+            exact: string
+        ) => `
+      ${idleRevision}
+      ${prefix(key, field, enrollment, binding)}
+      local rev = idleRevision(dispatchState())
+      if not rev or tonumber(rev) == 2147483647 then return -5 end
+      redis.call('HSET', ${key}, ${field}, ${binding} .. 'dispatch:' .. tostring(tonumber(rev) + 1) .. ':' .. ${exact})`,
+        finish: (
+            key: string,
+            field: string,
+            enrollment: string,
+            binding: string,
+            exact: string
+        ) => `
+      ${prefix(key, field, enrollment, binding)}
+      ${idleRevision}
+      local rev, owner = string.match(dispatchState(), '^dispatch:(%d+):(.+)$')
+      if owner == ${exact} and idleRevision('idle:' .. rev) and rev ~= '0' then redis.call('HSET', ${key}, ${field}, ${binding} .. 'idle:' .. rev) end`,
+    };
+}
+
 function matches(value: string, pattern: RegExp): boolean {
   return typeof value === 'string' && pattern.test(value);
 }
@@ -57,6 +117,7 @@ function checkoutKeys(input: RestoreCheckout) {
 // A single key and one mutating command per transition. Redis Lua does not roll
 // back earlier writes if a subsequent write errors.
 const transition = `
+${idleRevision}
 local command, checkout, enrollment, binding, operation, exact = unpack(ARGV)
 local key = KEYS[1]
 local ttl = redis.call('PTTL', key)
@@ -72,10 +133,7 @@ if enrolled ~= binding or not state or string.sub(state, 1, #binding) ~= binding
   return 'unavailable'
 end
 state = string.sub(state, #binding + 1)
-local idle = string.match(state, '^idle:(%d+)$')
-if idle and (#idle > 10 or tonumber(idle) > 2147483647 or tostring(tonumber(idle)) ~= idle) then
-  return 'unavailable'
-end
+local idle = idleRevision(state)
 if command == 'claim' then
   if not idle or tonumber(idle) == 2147483647 then return 'unavailable' end
   local revision = tostring(tonumber(idle) + 1)

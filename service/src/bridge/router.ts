@@ -907,7 +907,8 @@ router.post(
         if (req.path.endsWith('/workspace-cleanup')) {
           await options.store.confirmWorkspaceCleanup(req.params.workerId, req.params.assignmentId,
             settlement, settlementController.signal,
-            (res.locals.bridgeWorkerAuthorization as {identityId: string} | undefined)?.identityId);
+            (res.locals.bridgeWorkerAuthorization as {identityId: string} | undefined)?.identityId,
+            undefined, res.locals.bridgeWorkerAuthorization);
         } else await options.store.settle(
           req.params.workerId,
           req.params.assignmentId,
@@ -919,6 +920,7 @@ router.post(
               | undefined
           )?.identityId,
           req.path.endsWith('/quarantine'),
+          undefined, res.locals.bridgeWorkerAuthorization,
         );
         if (!settlementController.signal.aborted) {
           res.json({
