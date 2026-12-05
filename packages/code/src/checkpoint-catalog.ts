@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, open, rename } from 'node:fs/promises';
+import { lstat, open, rename, unlink } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 
 const ceiling = 1024 * 1024;
@@ -112,6 +112,54 @@ export class CheckpointCatalog {
         await store.read();
         await root.sync();
         return store;
+    }
+
+    /**
+     * Discard only an unpublished replacement, never complete initialization or
+     * promote staging bytes. Returns false when there was nothing to discard.
+     * The caller must retain the same exclusive lease and open handle through
+     * validation and directory sync. The trusted validator must not reenter
+     * catalog operations, mutate the directory, or release the handle or lease.
+     */
+    static async recoverInterruptedReplacement(
+        root: FileHandle,
+        validate: (payload: Buffer) => boolean | Promise<boolean>
+    ): Promise<boolean> {
+        return new CheckpointCatalog(root).run(async directory => {
+            const payload = await read(`${directory}/${catalog}`);
+            if ((await validate(payload)) !== true) {
+                throw new Error('Invalid checkpoint catalog semantics');
+            }
+
+            const path = `${directory}/${temporary}`;
+            const info = await lstat(path).catch(
+                (error: NodeJS.ErrnoException) => {
+                    if (error.code === 'ENOENT') return null;
+                    throw error;
+                }
+            );
+            if (info) {
+                // A crash before chmod/write can leave a umask-restricted mode
+                // and any size from zero to the full record. Do not read it.
+                if (
+                    !info.isFile() ||
+                    info.uid !== process.geteuid?.() ||
+                    (info.mode & 0o7777 & ~0o600) !== 0 ||
+                    info.nlink !== 1 ||
+                    info.size > ceiling
+                ) {
+                    throw new Error(
+                        'Invalid checkpoint catalog temporary file'
+                    );
+                }
+                // Linux unlinks by name, not inode. The lease and private
+                // directory exclude swaps between lstat and unlink.
+                await unlink(path);
+            }
+            // Also sync on a retry after an unlink whose sync failed.
+            await root.sync();
+            return info !== null;
+        });
     }
 
     read(): Promise<Buffer> {
