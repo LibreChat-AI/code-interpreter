@@ -1,3 +1,5 @@
+import type { BridgeSettlement } from '../../../packages/code/src/protocol';
+
 /** Private receipt data. Admission/negotiation must write this alongside the
  * exact ownership metadata and epoch; no production path enrolls it yet. */
 export interface CheckpointAdmission {
@@ -15,6 +17,42 @@ export interface CheckpointCandidate {
 
 export function isCheckpointDigest(value: string | undefined): value is string {
   return value != null && value.length === 64 && /^[a-f0-9]+$/.test(value);
+}
+
+/** Internal HTTP sidecar, not part of the shared BridgeSettlement protocol. */
+function parseCheckpointCandidate(value: unknown): CheckpointCandidate | undefined {
+  if (value == null || typeof value !== 'object' || Array.isArray(value)) return;
+  let fields = 0;
+  for (const key in value) {
+    if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+    if (key !== 'version' && key !== 'epoch' && key !== 'commitment') return;
+    fields++;
+  }
+  if (fields !== 3) return;
+  const { version, epoch, commitment } = value as Record<string, unknown>;
+  if (
+    version !== 1 ||
+    typeof epoch !== 'string' ||
+    epoch.length > 19 ||
+    !/^[1-9][0-9]*$/.test(epoch) ||
+    typeof commitment !== 'string' ||
+    !isCheckpointDigest(commitment)
+  ) return;
+  return { epoch, commitment };
+}
+
+/** Keep ordinary settlement bytes (including key order) independent of the sidecar. */
+export function splitCheckpointSettlement<TResult>(
+  body: BridgeSettlement<TResult> & { checkpointCandidateV1?: unknown },
+): {
+  settlement: BridgeSettlement<TResult>;
+  candidate?: CheckpointCandidate;
+} {
+  if (!Object.prototype.hasOwnProperty.call(body, 'checkpointCandidateV1')) return { settlement: body };
+  const settlement = { ...body };
+  delete settlement.checkpointCandidateV1;
+  const candidate = parseCheckpointCandidate(body.checkpointCandidateV1);
+  return candidate === undefined ? { settlement } : { settlement, candidate };
 }
 
 function decimal(value: unknown): value is string {

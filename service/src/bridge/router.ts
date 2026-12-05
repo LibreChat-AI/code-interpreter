@@ -22,6 +22,7 @@ import {
 } from '../../../packages/code/src/protocol';
 import { BridgePairingError, RedisBridgePairingStore } from './pairing';
 import { BridgeStoreError, RedisBridgeStore } from './store';
+import { splitCheckpointSettlement } from './checkpoint';
 import { parseCheckpointProofRequest } from './checkpoint-proof';
 
 const INCARNATION_ID_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
@@ -895,11 +896,13 @@ router.post(
   ],
   workerAuth,
   asyncRoute(async (req, res) => {
-    const settlement = req.body as unknown;
-    if (!isSettlement(settlement)) {
+    const body = req.body as unknown;
+    if (!isSettlement(body)) {
       res.status(400).json({ error: 'Invalid bridge settlement' });
       return;
     }
+    // Do not forward candidates until the vote CAS can revalidate the paired credential.
+    const { settlement } = splitCheckpointSettlement(body);
     try {
       const settlementController = new AbortController();
       const abortSettlement = (): void => settlementController.abort();
