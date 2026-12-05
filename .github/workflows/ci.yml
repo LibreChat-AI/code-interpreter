@@ -284,6 +284,16 @@ jobs:
       - name: Install dependencies
         run: bun ci
 
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.22.1
+
+      # The restore dispatch spec imports the worker source. Its descriptor
+      # operations resolve koffi from packages/code, not service/node_modules.
+      - name: Install native worker dependencies for restore dispatch tests
+        working-directory: packages/code
+        run: npm ci --omit=dev
+
       - name: Install Redis for ledger integration tests
         run: sudo apt-get update && sudo apt-get install -y redis-server
 
@@ -306,7 +316,11 @@ jobs:
           bun test scripts/dependency-compat.test.cjs
 
       - name: Bun tests
-        run: bun run test
+        run: |
+          # Keep physical worktree fixtures on the runner's local home filesystem.
+          scratch="$(mktemp -d "$HOME/codeapi-test.XXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+          TMPDIR="$scratch" bun run test
 
   code-package-tests:
     name: Code Package Tests (Node ${{ matrix.node-version }})
