@@ -2,12 +2,14 @@ import type {
     Artifact,
     Lane,
     Publication,
+    RestoreHold,
     State,
 } from './checkpoint-retention.js';
 
 import { isValidBridgeWorkerId } from './protocol.js';
 import { maxStagePayloadBytes, stageNonceBytes } from './checkpoint-stage.js';
 import {
+    isCheckpointHead,
     isLane,
     maxArtifacts,
     maxBytes,
@@ -15,7 +17,7 @@ import {
 } from './checkpoint-retention.js';
 
 // At most 256 lane records and 256 charged artifacts with fixed-width IDs
-// and bounded publication bindings, below the catalog cap.
+// and bounded publication bindings plus at most one hold per lane.
 const v1Limit = 128 * 1024;
 const limit = 256 * 1024;
 
@@ -66,7 +68,7 @@ function wire(state: State) {
                 lane.verified?.publication || lane.pending?.publication,
         ) || state.garbage.some(artifact => artifact.publication);
     return {
-        version: bound ? 2 : 1,
+        version: lanes.some(([, lane]) => lane.restore) ? 3 : bound ? 2 : 1,
         lanes,
         garbage: state.garbage,
         artifacts: state.artifacts,
@@ -82,7 +84,8 @@ function validate(value: unknown): State {
         'artifacts',
         'bytes',
     ]);
-    if (root.version !== 1 && root.version !== 2) invalid();
+    if (root.version !== 1 && root.version !== 2 && root.version !== 3)
+        invalid();
     const artifacts = integer(root.artifacts, 0, maxArtifacts);
     const bytes = integer(root.bytes, 0, maxBytes);
     const lanes = new Map<string, Lane>();
@@ -123,7 +126,7 @@ function validate(value: unknown): State {
         pending = false,
     ): Artifact {
         const bound =
-            root.version === 2 &&
+            root.version !== 1 &&
             typeof value === 'object' &&
             value !== null &&
             Object.hasOwn(value, 'publication');
@@ -154,10 +157,19 @@ function validate(value: unknown): State {
             : artifact;
     }
 
+    const restores = new Set<string>();
+    const destinations = new Set<string>();
     for (const pair of list(root.lanes, maxLanes)) {
         const [lane, item] = list(pair, 2);
         if (!isLane(lane) || lanes.has(lane)) invalid();
-        const entry = record(item, ['sequence', 'pending', 'verified']);
+        const keys = ['sequence', 'pending', 'verified'];
+        const held =
+            root.version === 3 &&
+            item !== null &&
+            typeof item === 'object' &&
+            Object.hasOwn(item, 'restore');
+        if (held) keys.push('restore');
+        const entry = record(item, keys);
         const sequence = integer(entry.sequence, 0);
         const verified =
             entry.verified === null ? null : charge(entry.verified, lane);
@@ -174,7 +186,61 @@ function validate(value: unknown): State {
                         verified.publication.ownerScope))
         )
             invalid();
-        lanes.set(lane, { sequence, pending, verified });
+        let restore: RestoreHold | undefined;
+        if (held) {
+            const {
+                key,
+                restoreId,
+                destinationReservation,
+                sequence: selected,
+                digest,
+                head,
+                phase,
+            } = record(entry.restore, [
+                'key',
+                'restoreId',
+                'destinationReservation',
+                'sequence',
+                'digest',
+                'head',
+                'phase',
+            ]);
+            if (
+                !isLane(key) ||
+                !isLane(restoreId) ||
+                !isLane(destinationReservation) ||
+                !isLane(digest) ||
+                !isCheckpointHead(head) ||
+                (phase !== 'held' && phase !== 'released') ||
+                restores.has(restoreId) ||
+                destinations.has(destinationReservation)
+            )
+                invalid();
+            const seq = integer(selected, 1, sequence);
+            if (
+                phase === 'held' &&
+                (verified?.ref.sequence !== seq ||
+                    verified.publication?.digest !== digest)
+            )
+                invalid();
+            restores.add(restoreId);
+            destinations.add(destinationReservation);
+            restore = {
+                key,
+                restoreId,
+                destinationReservation,
+                sequence: seq,
+                digest,
+                head,
+                phase,
+            };
+        }
+        lanes.set(lane, {
+            sequence,
+            pending,
+            verified,
+            ...(restore ? { restore } : {}),
+        });
     }
 
     const garbage = list(root.garbage, maxArtifacts).map(item => {

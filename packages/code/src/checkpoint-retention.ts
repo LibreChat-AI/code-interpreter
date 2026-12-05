@@ -16,10 +16,20 @@ export type Artifact = Readonly<{
     publication?: Publication;
 }>;
 type Pending = Artifact & Readonly<{ expiresAt: number }>;
+export type RestoreHold = Readonly<{
+    key: string;
+    restoreId: string;
+    destinationReservation: string;
+    sequence: number;
+    digest: string;
+    head: string;
+    phase: 'held' | 'released';
+}>;
 export type Lane = Readonly<{
     sequence: number;
     pending: Pending | null;
     verified: Artifact | null;
+    restore?: RestoreHold;
 }>;
 export type State = Readonly<{
     lanes: ReadonlyMap<string, Lane>;
@@ -68,6 +78,14 @@ export function isLane(value: unknown): value is string {
         typeof value === 'string' &&
         value.length === 64 &&
         incarnation.test(value)
+    );
+}
+
+export function isCheckpointHead(value: unknown): value is string {
+    return (
+        typeof value === 'string' &&
+        (value.length === 40 || value.length === 64) &&
+        /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value)
     );
 }
 
@@ -178,6 +196,8 @@ export function transitionRetention(
             { garbage: [...state.garbage, candidate] },
         );
     }
+    // Rotation would remove the exact verified root needed for restart.
+    if (current.restore?.phase === 'held') return reject('conflict');
     if (!time(command.now)) return reject('invalid');
     if (pending.expiresAt <= command.now) return reject('expired');
     if (!same(current.verified?.ref ?? null, command.expectedVerified))

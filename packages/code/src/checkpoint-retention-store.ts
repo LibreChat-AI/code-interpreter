@@ -3,7 +3,19 @@ import type {
     PublicationAttempt,
     PublicationAuthority,
 } from './checkpoint-publication.js';
-import type { Ref } from './checkpoint-retention.js';
+import type { Ref, RestoreHold, State } from './checkpoint-retention.js';
+import type {
+    RestoreAuthority,
+    RestoreReleaseAuthority,
+    RestoreRequest,
+} from './checkpoint-restore.js';
+
+import { reconcileRestoreJournal } from './restore-journal.js';
+import { assertRestorePin } from './restore-overlay.js';
+import {
+    decodeRestoreCheckpoint,
+    restoreBinding,
+} from './checkpoint-restore.js';
 
 import {
     decodeRetention,
@@ -11,6 +23,7 @@ import {
 } from './checkpoint-retention-codec.js';
 import {
     emptyRetention,
+    isCheckpointHead,
     isLane,
     transitionRetention,
 } from './checkpoint-retention.js';
@@ -195,6 +208,7 @@ export async function publishRetentionCheckpoint(
         const { lane, sequence } = requested.ref;
         const current = state.lanes.get(lane);
         if (!current) return 'missing';
+        if (current.restore?.phase === 'held') return 'conflict';
         if (!matchesScope(requested, current.verified?.publication))
             return 'conflict';
         const pending = current.pending;
@@ -236,6 +250,241 @@ export async function publishRetentionCheckpoint(
         });
         if (result.status === 'applied')
             await catalog.replace(encodeRetention(result.state));
+        return result.status;
+    });
+}
+
+function replaceHold(state: State, lane: string, restore: RestoreHold): Buffer {
+    const entry = state.lanes.get(lane);
+    if (!entry) throw new Error('Retained restore source is missing');
+    const lanes = new Map(state.lanes);
+    lanes.set(lane, { ...entry, restore });
+    return encodeRetention({ ...state, lanes });
+}
+
+/**
+ * Exact restore read under the private store lease AND an independently admitted
+ * exclusive destination reservation. Status may only resume an existing hold.
+ * No journal or destination is created here. The caller keeps its destination
+ * fence through consumption; the durable retention hold outlives either lease.
+ * The producer must already have durably installed the worker-owned Git ref.
+ * All removers of those refs must take the same lease and check holds below.
+ * Unsupported, revoked or mismatched reservations must never reach materialization.
+ */
+export async function readHeldCheckpoint(
+    root: FileHandle,
+    request: RestoreRequest,
+    mode: 'start' | 'status',
+    authority: RestoreAuthority,
+    signal: AbortSignal,
+) {
+    if (mode !== 'start' && mode !== 'status') return;
+    const requested = structuredClone(request);
+    const { publication, digest, restoreId, destinationReservation } =
+        requested;
+    const { key, prefix } = restoreBinding(requested);
+    const { lane, sequence } = publication.ref;
+    return use(root, async () => {
+        if (
+            signal.aborted ||
+            authority.isCurrent(structuredClone(requested)) !== true
+        )
+            return;
+        const catalog = await CheckpointCatalog.open(root);
+        const state = decodeRetention(await catalog.read());
+        const current = state.lanes.get(lane);
+        const artifact = current?.verified;
+        const binding = artifact?.publication;
+        if (
+            artifact?.ref.sequence !== sequence ||
+            !binding ||
+            binding.digest !== digest ||
+            !matchesScope(publication, binding)
+        )
+            return;
+        const prior = current?.restore;
+        if (prior) {
+            if (
+                prior.phase !== 'held' ||
+                prior.key !== key ||
+                prior.restoreId !== restoreId ||
+                prior.destinationReservation !== destinationReservation
+            )
+                return;
+        } else {
+            if (mode !== 'start') return;
+            for (const entry of state.lanes.values()) {
+                if (
+                    entry.restore?.restoreId === restoreId ||
+                    entry.restore?.destinationReservation ===
+                        destinationReservation
+                )
+                    return;
+            }
+        }
+        const bytes = await new CheckpointStage(root).read(
+            digest,
+            binding.payloadBytes,
+        );
+        if (
+            bytes.length <= prefix.length ||
+            !bytes.subarray(0, prefix.length).equals(prefix)
+        )
+            return;
+        const checkpoint = decodeRestoreCheckpoint(
+            bytes.subarray(prefix.length),
+        );
+        if (prior && prior.head !== checkpoint.head) return;
+        await assertRestorePin(authority.git, checkpoint.head, signal);
+        // A matching ref alone doesn't establish that its commit is present.
+        const type = await authority.git(['cat-file', '-t', checkpoint.head], {
+            maxBytes: 32,
+            signal,
+        });
+        if (!type.equals(Buffer.from('commit\n'))) return;
+        if (
+            signal.aborted ||
+            authority.isCurrent(structuredClone(requested)) !== true
+        )
+            return;
+        if (!prior) {
+            await catalog.replace(
+                replaceHold(state, lane, {
+                    key,
+                    restoreId,
+                    destinationReservation,
+                    sequence,
+                    digest,
+                    head: checkpoint.head,
+                    phase: 'held',
+                }),
+            );
+            if (
+                signal.aborted ||
+                authority.isCurrent(structuredClone(requested)) !== true
+            )
+                return;
+        }
+        return { selector: { sequence, digest }, checkpoint };
+    });
+}
+
+/**
+ * Compare-release under the same exclusive destination fence as the reader.
+ * Borrow its already isolated journal; acquire the destination fence before
+ * the store lease. Only an exact durable journal outcome can permit release.
+ * As with restore status, reconciling an interrupted reservation requires
+ * proving the old materializer is stopped before borrowing this journal.
+ * Never infer terminality from lease loss, process death or elapsed time. The
+ * tombstone prevents the source's one-shot restore journal from being reopened
+ * as a different attempt; it does not keep the artifact rooted.
+ */
+export async function releaseCheckpointHold(
+    root: FileHandle,
+    request: RestoreRequest,
+    journal: FileHandle,
+    authority: RestoreReleaseAuthority,
+    signal: AbortSignal,
+): Promise<boolean> {
+    const requested = structuredClone(request);
+    const { key } = restoreBinding(requested);
+    const { lane } = requested.publication.ref;
+    return use(root, async () => {
+        if (
+            signal.aborted ||
+            authority.isCurrent(structuredClone(requested)) !== true
+        )
+            return false;
+        const catalog = await CheckpointCatalog.open(root);
+        const state = decodeRetention(await catalog.read());
+        const prior = state.lanes.get(lane)?.restore;
+        if (
+            !prior ||
+            prior.key !== key ||
+            prior.restoreId !== requested.restoreId ||
+            prior.destinationReservation !== requested.destinationReservation
+        )
+            return false;
+        if (prior.phase === 'released') return true;
+        if (root === journal) return false;
+        const terminal = await reconcileRestoreJournal(
+            journal,
+            prior.destinationReservation,
+        );
+        if (terminal.phase === 'absent') return false;
+        if (
+            terminal.phase === 'restored' &&
+            (signal.aborted ||
+                authority.isCurrent(structuredClone(requested)) !== true ||
+                (await authority.canReleaseRestored(
+                    structuredClone(requested),
+                    terminal.target,
+                    signal,
+                )) !== true)
+        )
+            return false;
+        if (
+            signal.aborted ||
+            authority.isCurrent(structuredClone(requested)) !== true
+        )
+            return false;
+        await catalog.replace(
+            replaceHold(state, lane, { ...prior, phase: 'released' }),
+        );
+        return true;
+    });
+}
+
+/**
+ * Required fence for worker-owned checkpoint HEAD ref removal. Callers hold the
+ * same exclusive private store lease and must separately exclude all other
+ * Git retention roots and concurrent writers. A common Git directory must not
+ * share checkpoint refs with an unfenced reclamation path or another catalog.
+ * Keep the lease until deletion (and any Git subprocess) has fully settled.
+ * This never runs Git GC, removes a source lane, or releases a catalog charge.
+ */
+export function withUnheldCheckpointHead(
+    root: FileHandle,
+    head: string,
+    reclaim: () => Promise<void>,
+): Promise<boolean> {
+    return use(root, async () => {
+        if (!isCheckpointHead(head)) return false;
+        const catalog = await CheckpointCatalog.open(root);
+        const state = decodeRetention(await catalog.read());
+        for (const lane of state.lanes.values()) {
+            if (lane.restore?.phase === 'held' && lane.restore.head === head)
+                return false;
+        }
+        await reclaim();
+        return true;
+    });
+}
+
+/** Reclaim one known proof-bound garbage entry, never a pending or verified root. */
+export function reclaimRetentionCheckpoint(
+    root: FileHandle,
+    ref: Ref,
+    digest: string,
+): Promise<Status> {
+    const requested = structuredClone(ref);
+    return use(root, async () => {
+        const catalog = await CheckpointCatalog.open(root);
+        const state = decodeRetention(await catalog.read());
+        const entry = state.garbage.find(
+            ({ ref }) =>
+                ref.lane === requested.lane &&
+                ref.sequence === requested.sequence,
+        );
+        const binding = entry?.publication;
+        if (!binding || binding.digest !== digest) return 'conflict';
+        const result = transitionRetention(state, {
+            kind: 'reclaimed',
+            ref: requested,
+        });
+        if (result.status !== 'applied') return result.status;
+        await new CheckpointStage(root).reclaim(digest, binding.payloadBytes);
+        await catalog.replace(encodeRetention(result.state));
         return result.status;
     });
 }
