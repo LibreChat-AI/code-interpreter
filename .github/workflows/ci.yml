@@ -287,6 +287,9 @@ jobs:
       - name: Install Redis for ledger integration tests
         run: sudo apt-get update && sudo apt-get install -y redis-server
 
+      - name: Verify isolated Redis AOF reopen after process exit
+        run: bun test src/test/redis.test.ts
+
       - name: Verify fleet admission with isolated Redis
         run: |
           redis_socket="$RUNNER_TEMP/byom-admission.sock"
