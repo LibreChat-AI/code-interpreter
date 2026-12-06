@@ -117,22 +117,16 @@ export interface BridgeWorkerOptions {
   incarnationId?: string;
 }
 
-export interface InterruptedLane {
-  workspaceId: string;
-  worktree?: string;
-  operation: string;
-  quarantinedAt: string;
-}
+export type InterruptedLane = { workspaceId: string; worktree?: string; operation: string; quarantinedAt: string };
+
+type ResumableLane = InterruptedLane & { clear(): Promise<void> };
 
 export interface WorkspaceMutationQuarantine {
   /**
-   * Clears every marker, and returns them, only when each records a mutation an earlier
-   * incarnation left pending settlement. Any other marker keeps the workspace quarantined.
-   * `restore` writes a released marker back unchanged.
+   * The workspace's markers, when every one records a mutation an earlier incarnation left
+   * pending settlement; `clear` removes exactly those. Any other marker returns undefined.
    */
-  releaseInterrupted?(): Promise<
-    { operation: string; quarantinedAt: string; restore(): Promise<void> }[]
-  >;
+  findInterrupted?(): Promise<{ operation: string; quarantinedAt: string; clear(): Promise<void> } | undefined>;
   /**
    * `isLive` names assignments still running in this worker. A marker one of them
    * owns is in flight, not left behind, and does not make the workspace unavailable.
@@ -568,10 +562,10 @@ export class BridgeWorker {
   private maintenanceOnly = false;
   private mutationGuardArmed = false;
   private readonly quarantinedWorkspaces = new Set<string>();
-  /** Released at startup, each awaiting its Code API fence reset. */
-  private released?: (InterruptedLane & { markers: { restore(): Promise<void> }[] })[];
-  /** Reset lanes whose next call is answered with the interruption notice instead of running. */
-  private readonly interrupted = new Map<string, InterruptedLane>();
+  /** Lanes found at startup with only interrupted mutations, awaiting their Code API reset. */
+  private found?: ResumableLane[];
+  /** Reset lanes whose next call gets the notice; their markers stay until it is accepted. */
+  private readonly interrupted = new Map<string, ResumableLane & { delivering?: Promise<void> }>();
   /** Lane quarantine receipts a stopped run could not deliver, by assignment ID. */
   private readonly undeliveredQuarantineReceipts = new Map<string, BridgeAssignment>();
   private readonly activeWorkspaceAssignments = new Map<
@@ -765,8 +759,9 @@ export class BridgeWorker {
           !this.maintenanceOnly &&
           (this.options.capabilities.workspaceLeaseSlots ?? 1) === 1
         ) {
-          for (const guard of this.options.workspaceQuarantines?.values() ?? [])
-            await guard.assertAvailable();
+          for (const [id, guard] of this.options.workspaceQuarantines ?? [])
+            if (!this.interrupted.has(id) && this.found?.some((lane) => lane.worktree == null && lane.workspaceId === id) !== true)
+              await guard.assertAvailable();
         }
       } catch (error) {
         if (
@@ -995,9 +990,9 @@ export class BridgeWorker {
   }
 
   /** Once per worker, before registration: lanes whose only markers are interrupted mutations. */
-  private async releaseInterrupted(): Promise<void> {
-    if (this.released != null) return;
-    this.released = [];
+  private async findInterrupted(): Promise<void> {
+    if (this.found != null) return;
+    this.found = [];
     for (const root of this.options.capabilities.workspaceTools?.workspaces ?? []) {
       const lanes = root.workspaceScopes?.includes('git_linked_worktree') === true
         ? ((await this.options.linkedWorktreeNames?.(root.id).catch(() => [])) ?? [])
@@ -1007,9 +1002,8 @@ export class BridgeWorker {
           const guard = worktree == null
             ? this.options.workspaceQuarantines?.get(root.id)
             : await this.options.linkedWorktreeQuarantineResolver?.(root.id, worktree);
-          const markers = (await guard?.releaseInterrupted?.()) ?? [];
-          const [{ operation, quarantinedAt } = { operation: '', quarantinedAt: '' }] = markers;
-          if (markers.length > 0) this.released.push({ workspaceId: root.id, worktree, operation, quarantinedAt, markers });
+          const found = await guard?.findInterrupted?.();
+          if (found) this.found.push({ workspaceId: root.id, worktree, ...found });
         } catch (error) {
           this.options.onError?.(error);
         }
@@ -1017,59 +1011,66 @@ export class BridgeWorker {
     }
   }
 
-  /** Removes each released lane's Code API fence before any lease, as the operator's reset does. */
-  private async resetReleased(signal?: AbortSignal): Promise<void> {
-    const pending = this.released ?? [];
-    while (pending.length > 0) {
-      const { markers, ...lane } = pending[0];
+  /** Removes each found lane's Code API fence before any lease, as the operator's reset does. */
+  private async resetFound(signal?: AbortSignal): Promise<void> {
+    for (const lane of this.found?.splice(0) ?? []) {
       let reset = false;
       for (let attempt = 0; attempt < 3 && !reset && !signal?.aborted; attempt++) {
         try {
           if (attempt > 0)
             await abortableDelay(this.options.reconnectDelayMs ?? DEFAULT_RECONNECT_DELAY_MS, signal);
-          await this.resetNativeWorkspace(lane.workspaceId, signal, undefined, lane.worktree);
+          await this.resetNativeWorkspace(lane.workspaceId, signal, undefined, lane.worktree, true);
           reset = true;
         } catch (error) {
           this.options.onError?.(error);
         }
       }
-      // Fail closed: without a reset the markers return and the lane stays quarantined.
-      if (!reset) for (const marker of markers) await marker.restore();
-      pending.shift();
+      // Fail closed: without a reset the markers and the fence keep the lane quarantined.
       if (reset) this.interrupted.set(workspaceIsolationKey(lane.workspaceId, undefined, lane.worktree), lane);
       this.options.onResume?.({ ...lane, ageMs: Date.now() - Date.parse(lane.quarantinedAt), reset });
     }
   }
 
-  /** A run that ends before resetting a released lane writes its markers back. */
-  private async restoreReleased(): Promise<void> {
-    for (const { markers } of this.released?.splice(0) ?? [])
-      for (const marker of markers) await marker.restore().catch((error) => this.options.onError?.(error));
+  /** One call at a time answers a lane's notice; the others wait to learn whether it was accepted. */
+  private async claimInterruption(key: string): Promise<(() => void) | undefined> {
+    for (let lane = this.interrupted.get(key); lane != null; lane = this.interrupted.get(key)) {
+      if (lane.delivering != null) { await lane.delivering; continue; }
+      const claimed = lane;
+      let done!: () => void;
+      claimed.delivering = new Promise<void>((resolve) => { done = resolve; });
+      return () => { claimed.delivering = undefined; done(); };
+    }
+    return undefined;
   }
 
-  /** Answers a lane's first call after its release, once Code API accepts the notice. */
+  /** Rejects the call with the notice and, once Code API accepts it, clears the lane's markers. */
   private async deliverInterruption(assignment: BridgeAssignment, key: string): Promise<void> {
-    const { operation, quarantinedAt } = this.interrupted.get(key)!;
+    const lane = this.interrupted.get(key)!;
+    let accepted = true;
     try {
       await this.rejectUnexecutedAssignment(
         assignment,
-        `${operation} was interrupted at ${quarantinedAt} when the worker restarted. The workspace may hold partial changes. Check it (for example git status) before continuing, and don't repeat the command blindly.`,
+        `${lane.operation} was interrupted at ${lane.quarantinedAt} when the worker restarted. The workspace may hold partial changes. Check it (for example git status) before continuing, and don't repeat the command blindly.`,
         'WORKSPACE_INTERRUPTED',
       );
     } catch (error) {
       // Only a failed cleanup receipt follows an accepted settlement; anything else re-sends it.
-      if (!(error instanceof BridgeWorkspaceQuarantinedError)) return this.options.onError?.(error);
-      this.interrupted.delete(key);
+      accepted = error instanceof BridgeWorkspaceQuarantinedError;
+      if (!accepted) return this.options.onError?.(error);
       throw error;
+    } finally {
+      if (accepted) this.interrupted.delete(key);
+      if (accepted) await lane.clear().catch((error) => this.options.onError?.(error));
     }
-    this.interrupted.delete(key);
   }
 
+  /** `verified`: the caller has classified every local marker as releasable and keeps them. */
   async resetNativeWorkspace(
     workspaceId: string,
     signal?: AbortSignal,
     workspaceInstanceId?: string,
     worktree?: string,
+    verified = false,
   ): Promise<void> {
     const workspace = this.options.capabilities.workspaceTools?.workspaces.find(
       (root) => root.id === workspaceId,
@@ -1109,7 +1110,7 @@ export class BridgeWorker {
     }
     // The operator must have inspected/restored the root and cleared its
     // machine-local guard before the remote fence can be removed.
-    await guard.assertAvailable();
+    if (!verified) await guard.assertAvailable();
     await this.timedRequest(
       `${this.codeApiUrl}${bridgeWorkerPath(
         this.options.workerId,
@@ -1278,14 +1279,6 @@ export class BridgeWorker {
    * then the run returns. Aborting `signal` stops everything, as before.
    */
   async run(signal?: AbortSignal, drain?: AbortSignal): Promise<void> {
-    try {
-      await this.serve(signal, drain);
-    } finally {
-      await this.restoreReleased();
-    }
-  }
-
-  private async serve(signal?: AbortSignal, drain?: AbortSignal): Promise<void> {
     if (this.maintenanceOnly)
       throw new BridgeProtocolError(
         'Maintenance workers cannot execute assignments',
@@ -1294,9 +1287,9 @@ export class BridgeWorker {
     while (!signal?.aborted && !drain?.aborted) {
       try {
         await this.refreshCredential(signal);
-        await this.releaseInterrupted();
+        await this.findInterrupted();
         await this.register(signal);
-        await this.resetReleased(signal);
+        await this.resetFound(signal);
         if (this.negotiatedWorkspaceSlots > 1) {
           await this.runConcurrent(signal, drain);
           return;
@@ -1686,6 +1679,7 @@ export class BridgeWorker {
       });
       this.activeAssignmentIds.add(assignment.assignmentId);
     }
+    const noticed = worktree == null ? undefined : await this.claimInterruption(worktree);
     const adjusted =
       assignment.remainingMs === undefined
         ? assignment
@@ -1701,8 +1695,7 @@ export class BridgeWorker {
       Date.now() + this.assignmentRemainingMs(adjusted),
     );
     try {
-      if (worktree != null && this.interrupted.has(worktree))
-        await this.deliverInterruption(adjusted, worktree);
+      if (noticed) await this.deliverInterruption(adjusted, worktree!).finally(noticed);
       else await this.executeOwned(adjusted, signal);
     } catch (error) {
       if (

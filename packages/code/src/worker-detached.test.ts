@@ -9,7 +9,7 @@ import {
   clearWorkspaceMutationQuarantine,
   detachedWorkspaceMutationQuarantineDirectory,
 } from './storage.js';
-import { workspaceMutationGuard } from './workspace-guards.js';
+import { pendingMutationReason, workspaceMutationGuard } from './workspace-guards.js';
 import type { TestContext } from 'node:test';
 import type {
   BridgeAssignment,
@@ -493,4 +493,32 @@ test('detached commands cannot be advertised with a single lease slot', () => {
       }),
     /Detached commands require at least two lease slots/,
   );
+});
+
+test('a detached command and an ordinary call on a resumed lane get the interruption notice once', async (t) => {
+  const directory = await scratch(t);
+  const previous = harness(t, directory, { incarnationId: 'incarnation-previous' });
+  await workspaceMutationGuard(previous.marker(lane), 'worker', laneKey, 'incarnation-previous')
+    .arm(pendingMutationReason('write_file'), 'lost');
+  const fixture = harness(t, directory);
+  for (const id of ['background', 'ordinary']) fixture.release(id);
+  fixture.leases.push(assignment('background', 0, { detached: true }), assignment('ordinary', 1));
+  const controller = new AbortController();
+  const running = fixture.worker.run(controller.signal);
+  try {
+    const deadline = Date.now() + 5_000;
+    while (fixture.calls.filter((call) => call.action === 'settle').length < 2) {
+      assert.ok(Date.now() < deadline, 'Timed out waiting for both settlements');
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  } finally {
+    controller.abort();
+    await running.catch(() => undefined);
+  }
+  const settled = ['background', 'ordinary'].flatMap((id) => settlements(fixture.calls, id));
+  assert.equal(settled.filter((body) => body.status === 'rejected').length, 1);
+  assert.match(String(settled.find((body) => body.status === 'rejected')?.error), /^write_file was interrupted at /);
+  assert.equal(fixture.executed.length, 1);
+  assert.equal(fixture.calls.filter((call) => call.action === 'reset').length, 1);
+  assert.equal(await exists(fixture.marker(lane)), false);
 });

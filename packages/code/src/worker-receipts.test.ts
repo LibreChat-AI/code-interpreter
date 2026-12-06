@@ -386,6 +386,7 @@ for (const codes of [['WORKSPACE_INTERRUPTED'], undefined]) {
   test(`a restart resets an interrupted root before leasing and answers its next call once (${codes ? 'current' : 'older'} Code API)`, async (t) => {
     const { path, guard } = await interruptedRoot(t);
     let executed = 0;
+    let markersAtNotice = -1;
     let stop = (): void => undefined;
     const lane = laneWorker({
       operation: 'execute_command',
@@ -397,6 +398,8 @@ for (const codes of [['WORKSPACE_INTERRUPTED'], undefined]) {
         return result({ operation: 'execute_command' } as WorkspaceToolRequest);
       },
       receipt: (action, attempt) => {
+        if (action === 'settle' && attempt === 1)
+          void loadWorkspaceMutationQuarantines(path).then((markers) => { markersAtNotice = markers.length; });
         if (action === 'workspace-cleanup' && attempt === 2) stop();
       },
     });
@@ -414,6 +417,7 @@ for (const codes of [['WORKSPACE_INTERRUPTED'], undefined]) {
     assert.equal(next.status, 'fulfilled');
     assert.equal(executed, 1);
     assert.deepEqual(lane.resumed.map((event) => (event as { reset: boolean }).reset), [true]);
+    assert.equal(markersAtNotice, 1, 'the marker stays until Code API accepts the notice');
     assert.deepEqual(await loadWorkspaceMutationQuarantines(path), []);
     assert.deepEqual(lane.errors, []);
   });
@@ -446,7 +450,7 @@ test('an interruption notice Code API refuses is given to the next call instead'
   assert.equal(lane.errors.length, 1);
 });
 
-test('a fence Code API will not reset keeps the lane quarantined with its marker restored', async (t) => {
+test('a fence Code API will not reset keeps the lane quarantined with its marker untouched', async (t) => {
   const { path, guard } = await interruptedRoot(t);
   const [before] = await loadWorkspaceMutationQuarantines(path);
   let stop = (): void => undefined;
@@ -467,7 +471,7 @@ test('a fence Code API will not reset keeps the lane quarantined with its marker
   assert.deepEqual(await loadWorkspaceMutationQuarantines(path), [before]);
 });
 
-test('a run that ends before the reset writes the released marker back', async (t) => {
+test('a run that ends before the reset leaves the marker in place', async (t) => {
   const { path, guard } = await interruptedRoot(t);
   const [before] = await loadWorkspaceMutationQuarantines(path);
   const lane = laneWorker({

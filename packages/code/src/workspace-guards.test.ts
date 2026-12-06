@@ -167,20 +167,33 @@ test('an availability check waits for a marker that is still being armed', async
   await guard(path).assertAvailable();
 });
 
-test('a restart releases the markers an earlier incarnation left on interrupted mutations', async (t) => {
+test('a restart finds the markers an earlier incarnation left on interrupted mutations and clears only those', async (t) => {
   const path = await markerPath(t);
   const earlier = guard(path);
   await earlier.arm(pendingMutationReason('execute_command'), 'command');
   await earlier.detached!.arm(pendingMutationReason('execute_command'), 'background');
-  assert.deepEqual(await earlier.releaseInterrupted!(), [], 'a marker of this run is in flight');
+  assert.equal(await earlier.findInterrupted!(), undefined, 'a marker of this run is in flight');
 
   const restarted = guard(path, 'incarnation-2');
-  const released = await restarted.releaseInterrupted!();
-  assert.deepEqual(released.map(({ operation }) => operation), ['execute_command', 'execute_command']);
-  assert.ok(released.every(({ quarantinedAt }) => !Number.isNaN(Date.parse(quarantinedAt))));
+  const found = await restarted.findInterrupted!();
+  assert.equal(found?.operation, 'execute_command');
+  assert.ok(!Number.isNaN(Date.parse(found?.quarantinedAt ?? '')));
+  assert.equal((await loadWorkspaceMutationQuarantines(path)).length, 2, 'finding keeps every marker');
+  await found!.clear();
   assert.deepEqual(await loadWorkspaceMutationQuarantines(path), []);
   await restarted.assertAvailable();
-  assert.deepEqual(await restarted.releaseInterrupted!(), []);
+  assert.equal(await restarted.findInterrupted!(), undefined);
+});
+
+test('clearing a found lane never removes a marker armed after it was found', async (t) => {
+  const path = await markerPath(t);
+  await guard(path).arm(pendingMutationReason('write_file'), 'lost');
+  const restarted = guard(path, 'incarnation-2');
+  const found = await restarted.findInterrupted!();
+  await clearWorkspaceMutationQuarantine(path);
+  await restarted.arm(pendingMutationReason('edit_file'), 'newer');
+  await assert.rejects(found!.clear());
+  assert.equal((await loadWorkspaceMutationQuarantines(path))[0]?.ownerId, 'incarnation-2:newer');
 });
 
 for (const reason of [
@@ -193,7 +206,7 @@ for (const reason of [
     const earlier = guard(path);
     await earlier.arm(reason, 'other');
     await earlier.detached!.arm(pendingMutationReason('execute_command'), 'background');
-    assert.deepEqual(await guard(path, 'incarnation-2').releaseInterrupted!(), []);
+    assert.equal(await guard(path, 'incarnation-2').findInterrupted!(), undefined);
     assert.equal((await loadWorkspaceMutationQuarantines(path)).length, 2);
   });
 }

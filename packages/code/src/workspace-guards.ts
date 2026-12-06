@@ -78,15 +78,14 @@ export function workspaceMutationGuard(
           'WORKSPACE_QUARANTINED',
         );
     },
-    async releaseInterrupted() {
-      return exclusive(path, async () => {
-        const files = [path, ...(await detachedWorkspaceMutationQuarantinePaths(path))];
-        const markers = [];
-        for (const file of files) {
+    async findInterrupted() {
+      const markers = await exclusive(path, async () => {
+        const found = [];
+        for (const file of [path, ...(await detachedWorkspaceMutationQuarantinePaths(path))]) {
           const record = await loadWorkspaceMutationQuarantine(file);
           if (record == null) continue;
           const operation = PENDING_MUTATION.exec(record.reason)?.[1];
-          // Setup, runtime and operator markers, and this run's own, are never released.
+          // Setup, runtime and operator markers, and this run's own, keep the workspace quarantined.
           if (
             operation == null ||
             !isWorkspaceMutationOperation(operation as BridgeWorkspaceToolOperation) ||
@@ -94,16 +93,21 @@ export function workspaceMutationGuard(
             record.ownerId?.startsWith(liveOwnerPrefix) !== false
           )
             return [];
-          markers.push({ file, record, operation });
+          found.push({ file, record, operation });
         }
-        for (const { file, record } of markers)
-          await clearWorkspaceMutationQuarantine(file, record.ownerId);
-        return markers.map(({ file, record, operation }) => ({
-          operation,
-          quarantinedAt: record.quarantinedAt,
-          restore: () => exclusive(path, () => saveWorkspaceMutationQuarantine(file, record)),
-        }));
+        return found;
       });
+      const [first] = markers;
+      if (first == null) return undefined;
+      return {
+        operation: first.operation,
+        quarantinedAt: first.record.quarantinedAt,
+        // Removes only these records: a marker armed since then has another owner and stays.
+        clear: () =>
+          exclusive(path, async () => {
+            for (const { file, record } of markers) await clearWorkspaceMutationQuarantine(file, record.ownerId);
+          }),
+      };
     },
     async hasMarker(assignmentId) {
       const expectedOwner = owner(assignmentId);
