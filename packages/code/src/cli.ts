@@ -1532,6 +1532,12 @@ async function run(
                 id,
                 incarnationId,
             );
+            // Never run setup over a half-applied change; the worker resumes the root, the next start sets up.
+            const interrupted = await guard.findInterrupted?.();
+            if (interrupted) {
+                process.stdout.write(`librechat-code: environment ${id} setup deferred after an interrupted ${interrupted.operation}\n`);
+                continue;
+            }
             await guard.assertAvailable();
             let armed = false;
             const preparation = await prepareCodeEnvironment({
@@ -1591,10 +1597,7 @@ async function run(
       onResume: ({ workspaceId, worktree, operation, ageMs, reset }) => {
         const lane = `${workspaceId}${worktree ? `/${worktree}` : ''}`;
         const age = `${Math.round(ageMs / 1000)} s old`;
-        if (reset) {
-          process.stdout.write(`librechat-code: resumed ${lane} after an interrupted ${operation} (${age})\n`);
-          return;
-        }
+        if (reset) return void process.stdout.write(`librechat-code: resumed ${lane} after an interrupted ${operation} (${age})\n`);
         const root = roots.find((candidate) => candidate.id === workspaceId)?.root ?? '<root>';
         const directory = worktree ? join(root, LINKED_WORKTREE_DIRECTORY, worktree) : root;
         process.stderr.write(
