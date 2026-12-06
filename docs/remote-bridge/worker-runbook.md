@@ -386,8 +386,8 @@ Restart=always
 RestartSec=5s
 # Only the worker receives SIGTERM, so it can drain; anything left gets SIGKILL at the timeout.
 KillMode=mixed
-# Must exceed the worker's 335 s drain grace: the 300 s command ceiling, the 5 s
-# settlement reserve and the 30 s window for an acknowledged rejection.
+# Must exceed the drain: at least 335 s (workspace tools), longer for a runtime or
+# programmatic job, which runs to JOB_TIMEOUT + 30 s. Use JOB_TIMEOUT + 60 s if served.
 TimeoutStopSec=360s
 # A command the kernel kills for memory fails on its own instead of stopping the worker.
 OOMPolicy=continue
@@ -413,9 +413,14 @@ sudo systemctl enable --now librechat-code.service
 
 The first SIGTERM or SIGINT drains the worker: it stops leasing, lets leased
 work finish and settle, and exits. An idle worker exits at once. A second signal,
-or 335 s without the work settling, aborts the rest as before, which quarantines
-any workspace mutation still running. To stop at once during a drain, send the
-second signal to the worker alone:
+or the end of the drain without the work settling, aborts the rest as before,
+which quarantines any workspace mutation still running. The drain waits at least
+335 s, and longer while a leased assignment's own deadline is later: a workspace
+tool reaches at most 335 s, and a runtime or programmatic job reaches Code
+API's `JOB_TIMEOUT` plus 30 s. `TimeoutStopSec` must exceed the longest of these:
+`360s` covers workspace-tool workers, and a worker that serves runtime jobs needs
+`JOB_TIMEOUT` + 60 s. To stop at once during a drain, send the second signal to
+the worker alone:
 
 ```bash
 sudo systemctl kill --kill-whom=main --signal=SIGTERM librechat-code.service
@@ -438,7 +443,7 @@ systemctl show librechat-code.service -p KillMode -p TimeoutStopUSec -p OOMPolic
 ```
 
 A container runtime needs the same budget: set the stop grace period, such as
-Compose `stop_grace_period: 6m`, above the 335 s drain grace.
+Compose `stop_grace_period: 6m`, above the same drain budget.
 
 ## 11. Run under launchd on macOS
 

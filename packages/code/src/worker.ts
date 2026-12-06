@@ -163,8 +163,8 @@ const CREDENTIAL_REFRESH_RETRY_DELAY_MS = 100;
 const SETTLEMENT_RETRY_DELAY_MS = 100;
 const REJECTION_ACK_GRACE_MS = 30_000;
 /**
- * Longest a leased assignment can still run and settle: the command ceiling, its settlement
- * reserve, and the retry window for an acknowledged rejection. A draining worker aborts after it.
+ * Minimum drain wait: the command ceiling, its settlement reserve, and the retry window for an
+ * acknowledged rejection. A drain extends past it to cover any leased assignment's own deadline.
  */
 export const WORKER_DRAIN_GRACE_MS =
   BRIDGE_WORKSPACE_COMMAND_MAX_TIMEOUT_MS +
@@ -557,6 +557,8 @@ export class BridgeWorker {
     { id: string; done: Promise<void> }
   >();
   private readonly activeAssignmentIds = new Set<string>();
+  /** Local deadline of each executing assignment, by assignment ID. */
+  private readonly leasedDeadlines = new Map<string, number>();
   private readonly isLiveAssignment = (assignmentId: string): boolean =>
     this.activeAssignmentIds.has(assignmentId);
   private readonly armedWorkspaces = new Set<string>();
@@ -1591,6 +1593,10 @@ export class BridgeWorker {
               assignment.remainingMs - (Date.now() - waitingAt),
             ),
           };
+    this.leasedDeadlines.set(
+      assignment.assignmentId,
+      Date.now() + this.assignmentRemainingMs(adjusted),
+    );
     try {
       await this.executeOwned(adjusted, signal);
     } catch (error) {
@@ -1606,12 +1612,24 @@ export class BridgeWorker {
       }
       throw error;
     } finally {
+      this.leasedDeadlines.delete(assignment.assignmentId);
       if (root != null) {
         this.activeWorkspaceAssignments.delete(root);
         this.activeAssignmentIds.delete(assignment.assignmentId);
         release();
       }
     }
+  }
+
+  /** Time until every leased assignment's own deadline and its settlement retry window have passed. */
+  drainRemainingMs(): number {
+    if (this.leasedDeadlines.size === 0) return 0;
+    const latest = Math.max(...this.leasedDeadlines.values());
+    const settle = Math.max(
+      0,
+      this.options.rejectionAckGraceMs ?? REJECTION_ACK_GRACE_MS,
+    );
+    return Math.max(0, latest + settle - Date.now());
   }
 
   /** An active assignment on the same key, the key's parent checkout, or a lane beneath it. */

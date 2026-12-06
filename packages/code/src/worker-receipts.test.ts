@@ -297,6 +297,22 @@ for (const single of [true, false]) {
   });
 }
 
+test('a drain waits for a leased assignment until its own deadline and settle window pass', async () => {
+  const drain = new AbortController();
+  let remaining = 0;
+  const lane: ReturnType<typeof laneWorker> = laneWorker({
+    operation: 'execute_command',
+    execute: async () => {
+      drain.abort();
+      remaining = lane.worker.drainRemainingMs();
+      return result({ operation: 'execute_command' } as WorkspaceToolRequest);
+    },
+  });
+  await lane.run(drain.signal).done;
+  assert.ok(remaining > 30_000, `drain remaining ${remaining} ms`);
+  assert.equal(lane.worker.drainRemainingMs(), 0);
+});
+
 test('a command killed by a signal settles as an ordinary result and leaves its lane clean', async () => {
   const drain = new AbortController();
   let quarantined = 0;

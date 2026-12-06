@@ -965,15 +965,25 @@ async function run(
   const controller = new AbortController();
   const drain = new AbortController();
   let serving = false;
+  let drainRemainingMs = (): number => 0;
   // While serving, the first signal drains: no new leases, leased work runs and settles.
-  // A second signal or the grace aborts as before; a third gets the default action.
+  // A second signal, or the grace once every leased deadline has passed, aborts as before;
+  // a third gets the default action.
   const stop = (): void => {
     if (serving && !drain.signal.aborted) {
       drain.abort();
       process.stderr.write(
-        `librechat-code: draining for up to ${WORKER_DRAIN_GRACE_MS / 1000} s; signal again to stop now\n`,
+        'librechat-code: draining leased work; signal again to stop now\n',
       );
-      setTimeout(() => controller.abort(), WORKER_DRAIN_GRACE_MS).unref();
+      const expire = (): void => {
+        const remaining = drainRemainingMs();
+        if (remaining > 0) {
+          setTimeout(expire, remaining).unref();
+          return;
+        }
+        controller.abort();
+      };
+      setTimeout(expire, WORKER_DRAIN_GRACE_MS).unref();
       return;
     }
     process.off('SIGINT', stop);
@@ -1788,6 +1798,7 @@ async function run(
       return;
     }
     serving = true;
+    drainRemainingMs = () => worker.drainRemainingMs();
     await worker.run(controller.signal, drain.signal);
     // A finished drain releases everything else bound to this run, as a stop does.
     controller.abort();
