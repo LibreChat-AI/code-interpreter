@@ -782,3 +782,31 @@ test.each([
     status, errorCode, dispatchDurationMs: undefined, outcome: 'completed',
   }));
 });
+
+test('an interrupted workspace change is answered as 422 with its own code', async () => {
+  const app = express();
+  app.use(json());
+  app.use((req, _res, next) => {
+    applyPrincipal(req, { userId: 'user-1', tenantId: 'tenant-1', principalSource: 'librechat_jwt', codeWorkerId: 'user-worker' });
+    next();
+  });
+  const dispatchWorkspaceTool = (async () => ({
+    protocolVersion: 1, generation: 1, leaseToken: 'lease-token', incarnationId: 'incarnation-1',
+    status: 'rejected', error: 'write_file was interrupted', errorCode: 'WORKSPACE_INTERRUPTED',
+  })) as unknown as DispatchWorkspaceTool;
+  app.use(createWorkspaceToolsRouter({
+    backend: 'remote-bridge', configuredWorkerId: 'user-worker', dynamicWorkers: false,
+    store: { dispatchWorkspaceTool },
+  }));
+  server = createServer(app);
+  await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (address == null || typeof address === 'string') throw new Error('Expected TCP listener');
+  const response = await fetch(`http://127.0.0.1:${address.port}/workspace-tools/execute`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ protocolVersion: 1, operation: 'read_file', workspaceId: 'primary', path: 'a.txt' }),
+  });
+  expect(response.status).toBe(422);
+  expect(await response.json()).toEqual({ error: 'write_file was interrupted', code: 'WORKSPACE_INTERRUPTED' });
+});

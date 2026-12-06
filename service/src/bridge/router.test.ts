@@ -601,7 +601,7 @@ describe('paired bridge HTTP API', () => {
         'replace_all',
       ],
       supportedWorkspaceListFileFeatures: ['after_path'],
-      supportedWorkspaceToolErrorCodes: ['NOT_FOUND'],
+      supportedWorkspaceToolErrorCodes: ['NOT_FOUND', 'WORKSPACE_INTERRUPTED'],
     });
 
     const crossDeploymentRevoke = await fetch(
