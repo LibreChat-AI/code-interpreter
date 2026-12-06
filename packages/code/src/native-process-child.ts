@@ -1,3 +1,4 @@
+import { readFileSync, writeFileSync } from 'node:fs';
 import { NativeSrtWorkspaceCommandSandbox } from './native-sandbox.js';
 import { NativeWorkspaceProgrammaticExecutor } from './native-programmatic.js';
 import { WorkspaceToolError } from './workspace.js';
@@ -23,6 +24,17 @@ let credentials: Record<string, string> = {};
 let wrappedCommand: string | undefined;
 
 if (!process.send) throw new Error('Native executor requires IPC');
+/** Commands inherit this, so the kernel's OOM killer picks a runaway command before the worker. */
+const EXECUTOR_OOM_SCORE_ADJ = 500;
+if (process.platform === 'linux') {
+  try {
+    const path = '/proc/self/oom_score_adj';
+    if (Number(readFileSync(path, 'utf8')) < EXECUTOR_OOM_SCORE_ADJ)
+      writeFileSync(path, String(EXECUTOR_OOM_SCORE_ADJ));
+  } catch {
+    // Best effort: a host may forbid it, which leaves the kernel's default choice.
+  }
+}
 function reply(message: object): void {
   if (!process.connected) return;
   try {
@@ -69,9 +81,14 @@ const shutdown = () => {
   );
   setTimeout(() => process.exit(1), 5000);
 };
+// A service stop or Ctrl-C signals the whole group. The parent drains its leased work
+// and then closes this executor, so the group signal must not abort those commands.
+const signalled = (): void => {
+  if (!process.connected) shutdown();
+};
 process.on('disconnect', shutdown);
-process.on('SIGTERM', shutdown);
-process.on('SIGINT', shutdown);
+process.on('SIGTERM', signalled);
+process.on('SIGINT', signalled);
 process.on('SIGHUP', shutdown);
 process.on('message', async (raw: unknown) => {
   if (shuttingDown) return;

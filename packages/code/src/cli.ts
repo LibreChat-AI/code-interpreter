@@ -39,7 +39,7 @@ import {
   saveWorkspaceMutationQuarantine,
   prepareEnvironmentPreparationDirectory,
 } from './storage.js';
-import { BridgeWorker } from './worker.js';
+import { BridgeWorker, WORKER_DRAIN_GRACE_MS } from './worker.js';
 import { LocalWorkspaceTools, SandboxWorkspaceTools } from './workspace.js';
 import { createWorkspaceFileImporter } from './workspace-import.js';
 import { repositoryInstructionsEnabled } from './instructions.js';
@@ -963,8 +963,25 @@ async function run(
     );
   }
   const controller = new AbortController();
-  process.once('SIGINT', () => controller.abort());
-  process.once('SIGTERM', () => controller.abort());
+  const drain = new AbortController();
+  let serving = false;
+  // While serving, the first signal drains: no new leases, leased work runs and settles.
+  // A second signal or the grace aborts as before; a third gets the default action.
+  const stop = (): void => {
+    if (serving && !drain.signal.aborted) {
+      drain.abort();
+      process.stderr.write(
+        `librechat-code: draining for up to ${WORKER_DRAIN_GRACE_MS / 1000} s; signal again to stop now\n`,
+      );
+      setTimeout(() => controller.abort(), WORKER_DRAIN_GRACE_MS).unref();
+      return;
+    }
+    process.off('SIGINT', stop);
+    process.off('SIGTERM', stop);
+    controller.abort();
+  };
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
   const incarnationId = randomBytes(18).toString('base64url');
   const runtimeImage =
     runtimeMode !== 'endpoint'
@@ -1770,7 +1787,10 @@ async function run(
       );
       return;
     }
-    await worker.run(controller.signal);
+    serving = true;
+    await worker.run(controller.signal, drain.signal);
+    // A finished drain releases everything else bound to this run, as a stop does.
+    controller.abort();
   } finally {
     try {
       await worktreeRetirementScheduler?.stop();

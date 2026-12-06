@@ -30,6 +30,8 @@ interface Fixture {
   /** Throw to model a lost control receipt, by 1-based delivery attempt. */
   receipt?: (action: string, attempt: number) => void;
   leaseTtlMs?: number;
+  /** One aggregate slot instead of lane-scoped slots. */
+  single?: boolean;
 }
 
 function result(request: WorkspaceToolRequest): WorkspaceToolResult {
@@ -43,7 +45,7 @@ function laneWorker(fixture: Fixture): {
   worker: BridgeWorker;
   exchanges: Exchange[];
   errors: unknown[];
-  run(): { controller: AbortController; done: Promise<void> };
+  run(drain?: AbortSignal): { controller: AbortController; done: Promise<void> };
 } {
   const exchanges: Exchange[] = [];
   const errors: unknown[] = [];
@@ -69,7 +71,7 @@ function laneWorker(fixture: Fixture): {
       statefulWorkspace: false,
       sandboxProfile: 'native-srt',
       runtimes: [],
-      workspaceLeaseSlots: 2,
+      workspaceLeaseSlots: fixture.single ? 1 : 2,
       requiresReadyConfirmation: true,
       workspaceTools: capabilities,
     },
@@ -97,20 +99,20 @@ function laneWorker(fixture: Fixture): {
         return fixture.registration?.(registrations) ?? Response.json({
           protocolVersion: 1, workerId: 'worker', incarnationId,
           registrationGeneration: registrations, registeredAt: new Date().toISOString(),
-          leaseTtlMs: fixture.leaseTtlMs ?? 60_000, workspaceLeaseSlots: 2,
+          leaseTtlMs: fixture.leaseTtlMs ?? 60_000, workspaceLeaseSlots: fixture.single ? 1 : 2,
           supportedWorkspaceToolOperations: capabilities.operations,
         });
       }
       if (action === 'ready') return Response.json({ protocolVersion: 1, ready: true });
       if (action === 'lease') {
         exchanges.push({ action, body });
-        if (!leased && body.workspaceLeaseSlot === 0) {
+        if (!leased && body.workspaceLeaseSlot === (fixture.single ? undefined : 0)) {
           leased = true;
           return Response.json({
             protocolVersion: 1, serverElapsedMs: 0,
             assignment: {
               protocolVersion: 1, assignmentId: 'assignment-a', workerId: 'worker', incarnationId,
-              generation: 1, leaseToken: 'l'.repeat(43), workspaceLeaseSlot: 0,
+              generation: 1, leaseToken: 'l'.repeat(43), ...(fixture.single ? {} : { workspaceLeaseSlot: 0 }),
               expiresAt: new Date(Date.now() + 30_000).toISOString(), remainingMs: 30_000,
               executionKind: 'workspace_tool', request,
             } satisfies BridgeAssignment,
@@ -132,9 +134,9 @@ function laneWorker(fixture: Fixture): {
     worker,
     exchanges,
     errors,
-    run() {
+    run(drain) {
       controller = new AbortController();
-      return { controller, done: worker.run(controller.signal) };
+      return { controller, done: worker.run(controller.signal, drain) };
     },
   };
 }
@@ -266,3 +268,73 @@ for (const failures of [1, 2]) {
     assert.deepEqual(lane.errors, []);
   });
 }
+
+for (const single of [true, false]) {
+  test(`a drain lets a leased command finish and settle, then stops leasing (${single ? 'one slot' : 'lane slots'})`, async () => {
+    const drain = new AbortController();
+    let leasesAtDrain = 0;
+    let quarantined = 0;
+    let executionAborted: boolean | undefined;
+    const lane: ReturnType<typeof laneWorker> = laneWorker({
+      operation: 'execute_command',
+      single,
+      guard: { async quarantine() { quarantined += 1; } },
+      execute: async (signal) => {
+        leasesAtDrain = lane.exchanges.filter((exchange) => exchange.action === 'lease').length;
+        drain.abort();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        executionAborted = signal?.aborted === true;
+        return result({ operation: 'execute_command' } as WorkspaceToolRequest);
+      },
+    });
+    await lane.run(drain.signal).done;
+    assert.equal(executionAborted, false);
+    assert.equal(quarantined, 0);
+    assert.deepEqual(actions(lane.exchanges), single ? ['settle'] : ['settle', 'workspace-cleanup']);
+    assert.equal(receipt(lane.exchanges, 'settle')?.status, 'fulfilled');
+    assert.equal(lane.exchanges.filter((exchange) => exchange.action === 'lease').length, leasesAtDrain);
+    assert.deepEqual(lane.errors, []);
+  });
+}
+
+test('a command killed by a signal settles as an ordinary result and leaves its lane clean', async () => {
+  const drain = new AbortController();
+  let quarantined = 0;
+  const lane = laneWorker({
+    operation: 'execute_command',
+    guard: { async quarantine() { quarantined += 1; } },
+    execute: async () => ({
+      ...result({ operation: 'execute_command' } as WorkspaceToolRequest),
+      stdout: '',
+      exitCode: null,
+      signal: 'SIGKILL',
+    }) as WorkspaceToolResult,
+    receipt: (action) => {
+      if (action === 'workspace-cleanup') drain.abort();
+    },
+  });
+  await lane.run(drain.signal).done;
+  assert.equal(quarantined, 0);
+  assert.deepEqual(actions(lane.exchanges), ['settle', 'workspace-cleanup']);
+  const settle = receipt(lane.exchanges, 'settle');
+  assert.equal(settle?.status, 'fulfilled');
+  assert.equal((settle?.result as { signal?: string } | undefined)?.signal, 'SIGKILL');
+});
+
+test('a stop during a drain still aborts and quarantines the interrupted command', async () => {
+  const drain = new AbortController();
+  let quarantined = 0;
+  const lane = laneWorker({
+    operation: 'execute_command',
+    guard: { async quarantine() { quarantined += 1; } },
+    execute: async (signal, controller) => {
+      drain.abort();
+      controller.abort();
+      assert.equal(signal?.aborted, true);
+      throw new DOMException('aborted', 'AbortError');
+    },
+  });
+  await lane.run(drain.signal).done;
+  assert.equal(quarantined, 1);
+  assert.deepEqual(actions(lane.exchanges), ['quarantine']);
+});

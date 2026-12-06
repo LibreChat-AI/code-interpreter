@@ -77,6 +77,10 @@ function fixture(
       });
       return true;
     },
+    disconnect() {
+      Object.assign(child, { connected: false });
+      process.nextTick(() => child.emit('disconnect'));
+    },
     kill() {
       killCalls += 1;
       child.emit('exit', 1);
