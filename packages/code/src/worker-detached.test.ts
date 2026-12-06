@@ -522,3 +522,36 @@ test('a detached command and an ordinary call on a resumed lane get the interrup
   assert.equal(fixture.calls.filter((call) => call.action === 'reset').length, 1);
   assert.equal(await exists(fixture.marker(lane)), false);
 });
+
+test('a checkout call on a resumed lane takes its notice instead of quarantining the checkout', async (t) => {
+  const directory = await scratch(t);
+  const previous = harness(t, directory, { incarnationId: 'incarnation-previous' });
+  await workspaceMutationGuard(previous.marker(lane), 'worker', laneKey, 'incarnation-previous')
+    .arm(pendingMutationReason('edit_file'), 'lost');
+  const fixture = harness(t, directory);
+  for (const id of ['checkout', 'after']) fixture.release(id);
+  fixture.leases.push(assignment('checkout', 0, { worktree: undefined }));
+  const controller = new AbortController();
+  const running = fixture.worker.run(controller.signal);
+  const settled = async (id: string): Promise<void> => {
+    const deadline = Date.now() + 5_000;
+    while (settlements(fixture.calls, id).length === 0) {
+      assert.ok(Date.now() < deadline, `Timed out waiting for ${id} to settle`);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  };
+  try {
+    await settled('checkout');
+    fixture.leases.push(assignment('after', 1, { worktree: undefined }));
+    await settled('after');
+  } finally {
+    controller.abort();
+    await running.catch(() => undefined);
+  }
+  assert.equal(settlements(fixture.calls, 'checkout')[0]?.status, 'rejected');
+  assert.match(String(settlements(fixture.calls, 'checkout')[0]?.error), /^edit_file was interrupted at /);
+  assert.equal(settlements(fixture.calls, 'after')[0]?.status, 'fulfilled');
+  assert.deepEqual(fixture.executed, ['after']);
+  assert.equal(fixture.calls.some((call) => call.action === 'quarantine'), false);
+  assert.equal(await exists(fixture.marker(lane)), false);
+});

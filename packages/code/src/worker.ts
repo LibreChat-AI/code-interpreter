@@ -1031,16 +1031,17 @@ export class BridgeWorker {
     }
   }
 
-  /** One call at a time answers a lane's notice; the others wait to learn whether it was accepted. */
-  private async claimInterruption(key: string): Promise<(() => void) | undefined> {
-    for (let lane = this.interrupted.get(key); lane != null; lane = this.interrupted.get(key)) {
+  /** A call conflicting with a resumed lane (itself, parent or child) takes its notice; one at a time. */
+  private async claimInterruption(key: string): Promise<[string, () => void] | undefined> {
+    for (;;) {
+      const entry = [...this.interrupted].find(([lane]) => workspaceIsolationKeysConflict(lane, key));
+      if (entry == null) return undefined;
+      const [found, lane] = entry;
       if (lane.delivering != null) { await lane.delivering; continue; }
-      const claimed = lane;
       let done!: () => void;
-      claimed.delivering = new Promise<void>((resolve) => { done = resolve; });
-      return () => { claimed.delivering = undefined; done(); };
+      lane.delivering = new Promise<void>((resolve) => { done = resolve; });
+      return [found, () => { lane.delivering = undefined; done(); }];
     }
-    return undefined;
   }
 
   /** Rejects the call with the notice and, once Code API accepts it, clears the lane's markers. */
@@ -1695,7 +1696,7 @@ export class BridgeWorker {
       Date.now() + this.assignmentRemainingMs(adjusted),
     );
     try {
-      if (noticed) await this.deliverInterruption(adjusted, worktree!).finally(noticed);
+      if (noticed) await this.deliverInterruption(adjusted, noticed[0]).finally(noticed[1]);
       else await this.executeOwned(adjusted, signal);
     } catch (error) {
       if (

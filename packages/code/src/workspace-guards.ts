@@ -1,4 +1,4 @@
-import { BridgeProtocolError, isWorkspaceMutationOperation } from './protocol.js';
+import { BridgeProtocolError, isWorkspaceLifecycleOperation, isWorkspaceMutationOperation } from './protocol.js';
 import {
   assertWorkspaceMutationQuarantineOwner,
   clearWorkspaceMutationQuarantine,
@@ -85,10 +85,11 @@ export function workspaceMutationGuard(
           const record = await loadWorkspaceMutationQuarantine(file);
           if (record == null) continue;
           const operation = PENDING_MUTATION.exec(record.reason)?.[1];
-          // Setup, runtime and operator markers, and this run's own, keep the workspace quarantined.
+          // Setup, lifecycle (Git metadata needs inspection), operator and this run's markers stay.
           if (
             operation == null ||
             !isWorkspaceMutationOperation(operation as BridgeWorkspaceToolOperation) ||
+            isWorkspaceLifecycleOperation(operation) ||
             record.workspaceId !== workspaceId ||
             record.ownerId?.startsWith(liveOwnerPrefix) !== false
           )

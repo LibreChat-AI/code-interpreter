@@ -200,6 +200,8 @@ for (const reason of [
   'Environment preparation did not settle',
   'Workspace programmatic execution is pending settlement',
   pendingMutationReason('read_file'),
+  pendingMutationReason('remove_worktree'),
+  pendingMutationReason('create_worktree'),
 ]) {
   test(`a restart keeps every marker beside one that is not an interrupted mutation: ${reason}`, async (t) => {
     const path = await markerPath(t);
