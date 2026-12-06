@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { BridgeWorker } from './worker.js';
+import { loadWorkspaceMutationQuarantines } from './storage.js';
+import { pendingMutationReason, workspaceMutationGuard } from './workspace-guards.js';
+import type { TestContext } from 'node:test';
 import type { WorkspaceMutationQuarantine } from './worker.js';
 import type {
   BridgeAssignment,
@@ -32,6 +38,12 @@ interface Fixture {
   leaseTtlMs?: number;
   /** One aggregate slot instead of lane-scoped slots. */
   single?: boolean;
+  /** Assignments handed out on slot 0, one after another. */
+  leases?: number;
+  /** Added settlement codes the fixture Code API advertises. */
+  codes?: string[];
+  /** Answer a control exchange with a definite refusal, by 1-based attempt. */
+  refuse?: (action: string, attempt: number) => boolean;
 }
 
 function result(request: WorkspaceToolRequest): WorkspaceToolResult {
@@ -45,13 +57,15 @@ function laneWorker(fixture: Fixture): {
   worker: BridgeWorker;
   exchanges: Exchange[];
   errors: unknown[];
+  resumed: unknown[];
   run(drain?: AbortSignal): { controller: AbortController; done: Promise<void> };
 } {
   const exchanges: Exchange[] = [];
   const errors: unknown[] = [];
+  const resumed: unknown[] = [];
   const attempts = new Map<string, number>();
   let registrations = 0;
-  let leased = false;
+  let leased = 0;
   let controller = new AbortController();
   const request = {
     protocolVersion: 1,
@@ -90,6 +104,7 @@ function laneWorker(fixture: Fixture): {
       }],
     ]),
     onError: (error) => errors.push(error),
+    onResume: (event) => resumed.push(event),
     fetchImpl: async (url, init) => {
       const path = new URL(String(url)).pathname;
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
@@ -101,17 +116,18 @@ function laneWorker(fixture: Fixture): {
           registrationGeneration: registrations, registeredAt: new Date().toISOString(),
           leaseTtlMs: fixture.leaseTtlMs ?? 60_000, workspaceLeaseSlots: fixture.single ? 1 : 2,
           supportedWorkspaceToolOperations: capabilities.operations,
+          ...(fixture.codes ? { supportedWorkspaceToolErrorCodes: fixture.codes } : {}),
         });
       }
       if (action === 'ready') return Response.json({ protocolVersion: 1, ready: true });
       if (action === 'lease') {
         exchanges.push({ action, body });
-        if (!leased && body.workspaceLeaseSlot === (fixture.single ? undefined : 0)) {
-          leased = true;
+        if (leased < (fixture.leases ?? 1) && body.workspaceLeaseSlot === (fixture.single ? undefined : 0)) {
+          leased += 1;
           return Response.json({
             protocolVersion: 1, serverElapsedMs: 0,
             assignment: {
-              protocolVersion: 1, assignmentId: 'assignment-a', workerId: 'worker', incarnationId,
+              protocolVersion: 1, assignmentId: leased === 1 ? 'assignment-a' : `assignment-a${leased}`, workerId: 'worker', incarnationId,
               generation: 1, leaseToken: 'l'.repeat(43), ...(fixture.single ? {} : { workspaceLeaseSlot: 0 }),
               expiresAt: new Date(Date.now() + 30_000).toISOString(), remainingMs: 30_000,
               executionKind: 'workspace_tool', request,
@@ -127,6 +143,7 @@ function laneWorker(fixture: Fixture): {
       attempts.set(action, attempt);
       fixture.receipt?.(action, attempt);
       exchanges.push({ action, body });
+      if (fixture.refuse?.(action, attempt)) return Response.json({ error: 'Refused', code: 'ASSIGNMENT_FENCED' }, { status: 409 });
       return Response.json({ protocolVersion: 1, accepted: true });
     },
   });
@@ -134,6 +151,7 @@ function laneWorker(fixture: Fixture): {
     worker,
     exchanges,
     errors,
+    resumed,
     run(drain) {
       controller = new AbortController();
       return { controller, done: worker.run(controller.signal, drain) };
@@ -353,4 +371,112 @@ test('a stop during a drain still aborts and quarantines the interrupted command
   await lane.run(drain.signal).done;
   assert.equal(quarantined, 1);
   assert.deepEqual(actions(lane.exchanges), ['quarantine']);
+});
+
+/** Root `a` as an earlier incarnation left it: one write still pending settlement on disk. */
+async function interruptedRoot(t: TestContext): Promise<{ path: string; guard: WorkspaceMutationQuarantine }> {
+  const directory = await mkdtemp(join(tmpdir(), 'librechat-code-resume-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, 'state', 'workspace.json');
+  await workspaceMutationGuard(path, 'worker', 'a', 'earlier').arm(pendingMutationReason('write_file'), 'lost');
+  return { path, guard: workspaceMutationGuard(path, 'worker', 'a', incarnationId) };
+}
+
+for (const codes of [['WORKSPACE_INTERRUPTED'], undefined]) {
+  test(`a restart resets an interrupted root before leasing and answers its next call once (${codes ? 'current' : 'older'} Code API)`, async (t) => {
+    const { path, guard } = await interruptedRoot(t);
+    let executed = 0;
+    let stop = (): void => undefined;
+    const lane = laneWorker({
+      operation: 'execute_command',
+      leases: 2,
+      codes,
+      guard,
+      execute: async () => {
+        executed += 1;
+        return result({ operation: 'execute_command' } as WorkspaceToolRequest);
+      },
+      receipt: (action, attempt) => {
+        if (action === 'workspace-cleanup' && attempt === 2) stop();
+      },
+    });
+    const run = lane.run();
+    stop = () => run.controller.abort();
+    await run.done;
+    const order = lane.exchanges.map(({ action }) => action);
+    assert.ok(order.indexOf('reset') < order.indexOf('lease'), 'the fence must be reset before any lease');
+    assert.equal(receipt(lane.exchanges, 'reset')?.runtimeSessionId, 'native-workspace:a');
+    assert.deepEqual(actions(lane.exchanges), ['reset', 'settle', 'workspace-cleanup', 'settle', 'workspace-cleanup']);
+    const [notice, next] = lane.exchanges.filter(({ action }) => action === 'settle').map(({ body }) => body);
+    assert.equal(notice.status, 'rejected');
+    assert.equal(notice.errorCode, codes ? 'WORKSPACE_INTERRUPTED' : 'EXECUTION_ABORTED');
+    assert.match(String(notice.error), /^write_file was interrupted at \S+ when the worker restarted\./);
+    assert.equal(next.status, 'fulfilled');
+    assert.equal(executed, 1);
+    assert.deepEqual(lane.resumed.map((event) => (event as { reset: boolean }).reset), [true]);
+    assert.deepEqual(await loadWorkspaceMutationQuarantines(path), []);
+    assert.deepEqual(lane.errors, []);
+  });
+}
+
+test('an interruption notice Code API refuses is given to the next call instead', async (t) => {
+  const { guard } = await interruptedRoot(t);
+  let executed = 0;
+  let stop = (): void => undefined;
+  const lane = laneWorker({
+    operation: 'execute_command',
+    leases: 3,
+    codes: ['WORKSPACE_INTERRUPTED'],
+    guard,
+    refuse: (action, attempt) => action === 'settle' && attempt === 1,
+    execute: async () => {
+      executed += 1;
+      return result({ operation: 'execute_command' } as WorkspaceToolRequest);
+    },
+    receipt: (action, attempt) => {
+      if (action === 'workspace-cleanup' && attempt === 2) stop();
+    },
+  });
+  const run = lane.run();
+  stop = () => run.controller.abort();
+  await run.done;
+  const settles = lane.exchanges.filter(({ action }) => action === 'settle').map(({ body }) => body);
+  assert.deepEqual(settles.map(({ errorCode, status }) => errorCode ?? status), ['WORKSPACE_INTERRUPTED', 'WORKSPACE_INTERRUPTED', 'fulfilled']);
+  assert.equal(executed, 1);
+  assert.equal(lane.errors.length, 1);
+});
+
+test('a fence Code API will not reset keeps the lane quarantined with its marker restored', async (t) => {
+  const { path, guard } = await interruptedRoot(t);
+  const [before] = await loadWorkspaceMutationQuarantines(path);
+  let stop = (): void => undefined;
+  const lane = laneWorker({
+    operation: 'read_file',
+    guard,
+    refuse: (action) => action === 'reset',
+    execute: async () => result({ operation: 'read_file' } as WorkspaceToolRequest),
+    receipt: (action, attempt) => {
+      if (action === 'reset' && attempt === 3) stop();
+    },
+  });
+  const run = lane.run();
+  stop = () => run.controller.abort();
+  await run.done;
+  assert.deepEqual(actions(lane.exchanges), ['reset', 'reset', 'reset']);
+  assert.deepEqual(lane.resumed.map((event) => (event as { reset: boolean }).reset), [false]);
+  assert.deepEqual(await loadWorkspaceMutationQuarantines(path), [before]);
+});
+
+test('a run that ends before the reset writes the released marker back', async (t) => {
+  const { path, guard } = await interruptedRoot(t);
+  const [before] = await loadWorkspaceMutationQuarantines(path);
+  const lane = laneWorker({
+    operation: 'read_file',
+    guard,
+    registration: () => Response.json({ error: 'Worker request proof has already been used', code: 'PROOF_REPLAYED' }, { status: 401 }),
+    execute: async () => result({ operation: 'read_file' } as WorkspaceToolRequest),
+  });
+  await assert.rejects(lane.run().done, { status: 401 });
+  assert.deepEqual(actions(lane.exchanges), []);
+  assert.deepEqual(await loadWorkspaceMutationQuarantines(path), [before]);
 });

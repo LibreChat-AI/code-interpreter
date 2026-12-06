@@ -1,15 +1,24 @@
-import { BridgeProtocolError } from './protocol.js';
+import { BridgeProtocolError, isWorkspaceMutationOperation } from './protocol.js';
 import {
   assertWorkspaceMutationQuarantineOwner,
   clearWorkspaceMutationQuarantine,
   detachedWorkspaceMutationQuarantinePath,
+  detachedWorkspaceMutationQuarantinePaths,
+  loadWorkspaceMutationQuarantine,
   loadWorkspaceMutationQuarantines,
   saveWorkspaceMutationQuarantine,
 } from './storage.js';
+import type { BridgeWorkspaceToolOperation } from './protocol.js';
 import type { WorkspaceMutationQuarantineRecord } from './storage.js';
 import type { WorkspaceMutationQuarantine } from './worker.js';
 
 const markerOperations = new Map<string, Promise<void>>();
+const PENDING_MUTATION = /^Workspace mutation ([a-z_]+) is pending settlement$/;
+
+/** What a mutation's marker records until its settlement is accepted. */
+export function pendingMutationReason(operation: string): string {
+  return `Workspace mutation ${operation} is pending settlement`;
+}
 
 /**
  * Detached commands let one workspace's markers be armed, cleared and checked at
@@ -68,6 +77,33 @@ export function workspaceMutationGuard(
           undefined,
           'WORKSPACE_QUARANTINED',
         );
+    },
+    async releaseInterrupted() {
+      return exclusive(path, async () => {
+        const files = [path, ...(await detachedWorkspaceMutationQuarantinePaths(path))];
+        const markers = [];
+        for (const file of files) {
+          const record = await loadWorkspaceMutationQuarantine(file);
+          if (record == null) continue;
+          const operation = PENDING_MUTATION.exec(record.reason)?.[1];
+          // Setup, runtime and operator markers, and this run's own, are never released.
+          if (
+            operation == null ||
+            !isWorkspaceMutationOperation(operation as BridgeWorkspaceToolOperation) ||
+            record.workspaceId !== workspaceId ||
+            record.ownerId?.startsWith(liveOwnerPrefix) !== false
+          )
+            return [];
+          markers.push({ file, record, operation });
+        }
+        for (const { file, record } of markers)
+          await clearWorkspaceMutationQuarantine(file, record.ownerId);
+        return markers.map(({ file, record, operation }) => ({
+          operation,
+          quarantinedAt: record.quarantinedAt,
+          restore: () => exclusive(path, () => saveWorkspaceMutationQuarantine(file, record)),
+        }));
+      });
     },
     async hasMarker(assignmentId) {
       const expectedOwner = owner(assignmentId);

@@ -11,7 +11,7 @@ import {
   loadWorkspaceMutationQuarantine,
   loadWorkspaceMutationQuarantines,
 } from './storage.js';
-import { workspaceMutationGuard } from './workspace-guards.js';
+import { pendingMutationReason, workspaceMutationGuard } from './workspace-guards.js';
 
 import type { FileHandle } from 'node:fs/promises';
 import type { TestContext } from 'node:test';
@@ -166,3 +166,34 @@ test('an availability check waits for a marker that is still being armed', async
   await guard(path).detached!.clear('assignment');
   await guard(path).assertAvailable();
 });
+
+test('a restart releases the markers an earlier incarnation left on interrupted mutations', async (t) => {
+  const path = await markerPath(t);
+  const earlier = guard(path);
+  await earlier.arm(pendingMutationReason('execute_command'), 'command');
+  await earlier.detached!.arm(pendingMutationReason('execute_command'), 'background');
+  assert.deepEqual(await earlier.releaseInterrupted!(), [], 'a marker of this run is in flight');
+
+  const restarted = guard(path, 'incarnation-2');
+  const released = await restarted.releaseInterrupted!();
+  assert.deepEqual(released.map(({ operation }) => operation), ['execute_command', 'execute_command']);
+  assert.ok(released.every(({ quarantinedAt }) => !Number.isNaN(Date.parse(quarantinedAt))));
+  assert.deepEqual(await loadWorkspaceMutationQuarantines(path), []);
+  await restarted.assertAvailable();
+  assert.deepEqual(await restarted.releaseInterrupted!(), []);
+});
+
+for (const reason of [
+  'Environment preparation did not settle',
+  'Workspace programmatic execution is pending settlement',
+  pendingMutationReason('read_file'),
+]) {
+  test(`a restart keeps every marker beside one that is not an interrupted mutation: ${reason}`, async (t) => {
+    const path = await markerPath(t);
+    const earlier = guard(path);
+    await earlier.arm(reason, 'other');
+    await earlier.detached!.arm(pendingMutationReason('execute_command'), 'background');
+    assert.deepEqual(await guard(path, 'incarnation-2').releaseInterrupted!(), []);
+    assert.equal((await loadWorkspaceMutationQuarantines(path)).length, 2);
+  });
+}
