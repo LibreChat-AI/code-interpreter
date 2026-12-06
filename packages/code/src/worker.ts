@@ -4,6 +4,8 @@ import {
   BRIDGE_CANCELLED_WORKSPACE_SETTLEMENT_GRACE_MS,
   BRIDGE_PROTOCOL_VERSION,
   BRIDGE_WORKSPACE_COMMAND_DEFAULT_TIMEOUT_MS,
+  BRIDGE_WORKSPACE_COMMAND_MAX_TIMEOUT_MS,
+  BRIDGE_WORKSPACE_COMMAND_SETTLEMENT_RESERVE_MS,
   BridgeProtocolError,
   bridgeWorkerPath,
   isBridgeWorkspaceProgrammaticRequest,
@@ -160,6 +162,14 @@ const CONCURRENT_HEARTBEAT_RETRIES = 1;
 const CREDENTIAL_REFRESH_RETRY_DELAY_MS = 100;
 const SETTLEMENT_RETRY_DELAY_MS = 100;
 const REJECTION_ACK_GRACE_MS = 30_000;
+/**
+ * Minimum drain wait: the command ceiling, its settlement reserve, and the retry window for an
+ * acknowledged rejection. A drain extends past it to cover any leased assignment's own deadline.
+ */
+export const WORKER_DRAIN_GRACE_MS =
+  BRIDGE_WORKSPACE_COMMAND_MAX_TIMEOUT_MS +
+  BRIDGE_WORKSPACE_COMMAND_SETTLEMENT_RESERVE_MS +
+  REJECTION_ACK_GRACE_MS;
 const MAX_SETTLEMENT_ERROR_LENGTH = 4_096;
 
 export function reconnectDelayMs(
@@ -547,6 +557,8 @@ export class BridgeWorker {
     { id: string; done: Promise<void> }
   >();
   private readonly activeAssignmentIds = new Set<string>();
+  /** Local deadline of each executing assignment, by assignment ID. */
+  private readonly leasedDeadlines = new Map<string, number>();
   private readonly isLiveAssignment = (assignmentId: string): boolean =>
     this.activeAssignmentIds.has(assignmentId);
   private readonly armedWorkspaces = new Set<string>();
@@ -1022,9 +1034,11 @@ export class BridgeWorker {
     this.quarantinedWorkspaces.delete(key);
   }
 
+  /** `drain` ends only the long poll; an assignment it returned is still acknowledged. */
   async lease(
     signal?: AbortSignal,
     workspaceLeaseSlot?: number,
+    drain?: AbortSignal,
   ): Promise<BridgeAssignment | undefined> {
     if (
       workspaceLeaseSlot !== undefined &&
@@ -1043,10 +1057,11 @@ export class BridgeWorker {
     );
     const leaseController = new AbortController();
     const abortLease = (): void => leaseController.abort();
-    if (signal?.aborted) {
+    if (signal?.aborted || drain?.aborted) {
       abortLease();
     } else {
       signal?.addEventListener('abort', abortLease, { once: true });
+      drain?.addEventListener('abort', abortLease, { once: true });
     }
     const timeout = setTimeout(
       abortLease,
@@ -1073,6 +1088,7 @@ export class BridgeWorker {
     } finally {
       clearTimeout(timeout);
       signal?.removeEventListener('abort', abortLease);
+      drain?.removeEventListener('abort', abortLease);
     }
     if (
       response.assignment != null &&
@@ -1164,21 +1180,25 @@ export class BridgeWorker {
     };
   }
 
-  async run(signal?: AbortSignal): Promise<void> {
+  /**
+   * `drain` stops leasing: work already leased still runs and settles under `signal`,
+   * then the run returns. Aborting `signal` stops everything, as before.
+   */
+  async run(signal?: AbortSignal, drain?: AbortSignal): Promise<void> {
     if (this.maintenanceOnly)
       throw new BridgeProtocolError(
         'Maintenance workers cannot execute assignments',
       );
     let reconnectAttempt = 0;
-    while (!signal?.aborted) {
+    while (!signal?.aborted && !drain?.aborted) {
       try {
         await this.refreshCredential(signal);
         await this.register(signal);
         if (this.negotiatedWorkspaceSlots > 1) {
-          await this.runConcurrent(signal);
+          await this.runConcurrent(signal, drain);
           return;
         }
-        const assignment = await this.lease(signal);
+        const assignment = await this.lease(signal, undefined, drain);
         reconnectAttempt = 0;
         if (!assignment) continue;
         await this.executeAndSettle(assignment, signal);
@@ -1196,6 +1216,7 @@ export class BridgeWorker {
         ) {
           throw error;
         }
+        if (drain?.aborted) return;
         this.options.onError?.(error);
         const delay = reconnectDelayMs(
           reconnectAttempt,
@@ -1209,7 +1230,7 @@ export class BridgeWorker {
     }
   }
 
-  private async runConcurrent(signal?: AbortSignal): Promise<void> {
+  private async runConcurrent(signal?: AbortSignal, drain?: AbortSignal): Promise<void> {
     const controller = new AbortController();
     const abort = (): void => controller.abort(signal?.reason);
     signal?.addEventListener('abort', abort, { once: true });
@@ -1233,10 +1254,10 @@ export class BridgeWorker {
     }
     const lane = async (slot?: number): Promise<void> => {
       let retries = 0;
-      while (!controller.signal.aborted) {
+      while (!controller.signal.aborted && !drain?.aborted) {
         let assignment: BridgeAssignment | undefined;
         try {
-          assignment = await this.lease(controller.signal, slot);
+          assignment = await this.lease(controller.signal, slot, drain);
           retries = 0;
           if (assignment == null) continue;
           await this.executeAndSettle(assignment, controller.signal);
@@ -1282,6 +1303,7 @@ export class BridgeWorker {
             fail(error);
             return;
           }
+          if (drain?.aborted) return;
           this.options.onError?.(error);
           await abortableDelay(
             reconnectDelayMs(
@@ -1571,6 +1593,10 @@ export class BridgeWorker {
               assignment.remainingMs - (Date.now() - waitingAt),
             ),
           };
+    this.leasedDeadlines.set(
+      assignment.assignmentId,
+      Date.now() + this.assignmentRemainingMs(adjusted),
+    );
     try {
       await this.executeOwned(adjusted, signal);
     } catch (error) {
@@ -1586,12 +1612,24 @@ export class BridgeWorker {
       }
       throw error;
     } finally {
+      this.leasedDeadlines.delete(assignment.assignmentId);
       if (root != null) {
         this.activeWorkspaceAssignments.delete(root);
         this.activeAssignmentIds.delete(assignment.assignmentId);
         release();
       }
     }
+  }
+
+  /** Time until every leased assignment's own deadline and its settlement retry window have passed. */
+  drainRemainingMs(): number {
+    if (this.leasedDeadlines.size === 0) return 0;
+    const latest = Math.max(...this.leasedDeadlines.values());
+    const settle = Math.max(
+      0,
+      this.options.rejectionAckGraceMs ?? REJECTION_ACK_GRACE_MS,
+    );
+    return Math.max(0, latest + settle - Date.now());
   }
 
   /** An active assignment on the same key, the key's parent checkout, or a lane beneath it. */

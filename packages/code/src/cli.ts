@@ -39,7 +39,7 @@ import {
   saveWorkspaceMutationQuarantine,
   prepareEnvironmentPreparationDirectory,
 } from './storage.js';
-import { BridgeWorker } from './worker.js';
+import { BridgeWorker, WORKER_DRAIN_GRACE_MS } from './worker.js';
 import { LocalWorkspaceTools, SandboxWorkspaceTools } from './workspace.js';
 import { createWorkspaceFileImporter } from './workspace-import.js';
 import { repositoryInstructionsEnabled } from './instructions.js';
@@ -963,8 +963,35 @@ async function run(
     );
   }
   const controller = new AbortController();
-  process.once('SIGINT', () => controller.abort());
-  process.once('SIGTERM', () => controller.abort());
+  const drain = new AbortController();
+  let serving = false;
+  let drainRemainingMs = (): number => 0;
+  // While serving, the first signal drains: no new leases, leased work runs and settles.
+  // A second signal, or the grace once every leased deadline has passed, aborts as before;
+  // a third gets the default action.
+  const stop = (): void => {
+    if (serving && !drain.signal.aborted) {
+      drain.abort();
+      process.stderr.write(
+        'librechat-code: draining leased work; signal again to stop now\n',
+      );
+      const expire = (): void => {
+        const remaining = drainRemainingMs();
+        if (remaining > 0) {
+          setTimeout(expire, remaining).unref();
+          return;
+        }
+        controller.abort();
+      };
+      setTimeout(expire, WORKER_DRAIN_GRACE_MS).unref();
+      return;
+    }
+    process.off('SIGINT', stop);
+    process.off('SIGTERM', stop);
+    controller.abort();
+  };
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
   const incarnationId = randomBytes(18).toString('base64url');
   const runtimeImage =
     runtimeMode !== 'endpoint'
@@ -1770,7 +1797,11 @@ async function run(
       );
       return;
     }
-    await worker.run(controller.signal);
+    serving = true;
+    drainRemainingMs = () => worker.drainRemainingMs();
+    await worker.run(controller.signal, drain.signal);
+    // A finished drain releases everything else bound to this run, as a stop does.
+    controller.abort();
   } finally {
     try {
       await worktreeRetirementScheduler?.stop();

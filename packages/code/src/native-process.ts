@@ -706,6 +706,8 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
     this.terminationTimer = setTimeout(() => child.kill('SIGKILL'), 6000);
     this.terminationTimer.unref();
     child.once('exit', () => clearTimeout(this.terminationTimer));
+    // A connected executor leaves SIGTERM to its parent; disconnecting starts its shutdown.
+    if (child.connected) child.disconnect();
     child.kill('SIGTERM');
   }
 }

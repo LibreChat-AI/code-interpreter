@@ -384,8 +384,13 @@ ExecStart=/usr/local/bin/librechat-code run \
   --allow-workspace-commands
 Restart=always
 RestartSec=5s
-TimeoutStopSec=35s
-KillMode=control-group
+# Only the worker receives SIGTERM, so it can drain; anything left gets SIGKILL at the timeout.
+KillMode=mixed
+# Must exceed the drain: at least 335 s (workspace tools), longer for a runtime or
+# programmatic job, which runs to JOB_TIMEOUT + 30 s. Use JOB_TIMEOUT + 60 s if served.
+TimeoutStopSec=360s
+# A command the kernel kills for memory fails on its own instead of stopping the worker.
+OOMPolicy=continue
 UMask=0077
 LimitNOFILE=65536
 
@@ -403,6 +408,42 @@ sudo systemctl enable --now librechat-code.service
 ```
 
 `systemctl restart` alone does not load a changed unit definition.
+
+#### Stopping without quarantine
+
+The first SIGTERM or SIGINT drains the worker: it stops leasing, lets leased
+work finish and settle, and exits. An idle worker exits at once. A second signal,
+or the end of the drain without the work settling, aborts the rest as before,
+which quarantines any workspace mutation still running. The drain waits at least
+335 s, and longer while a leased assignment's own deadline is later: a workspace
+tool reaches at most 335 s, and a runtime or programmatic job reaches Code
+API's `JOB_TIMEOUT` plus 30 s. `TimeoutStopSec` must exceed the longest of these:
+`360s` covers workspace-tool workers, and a worker that serves runtime jobs needs
+`JOB_TIMEOUT` + 60 s. To stop at once during a drain, send the second signal to
+the worker alone:
+
+```bash
+sudo systemctl kill --kill-whom=main --signal=SIGTERM librechat-code.service
+```
+
+The worker also raises the OOM score of the commands it spawns, so the kernel
+kills a runaway command before the worker. With `OOMPolicy=continue` that
+command fails as an ordinary result, and its workspace stays usable.
+
+An existing unit keeps `TimeoutStopSec=35s`, `KillMode=control-group` and the
+default `OOMPolicy=stop` until it is changed. Install
+[`librechat-code-drain.conf`](librechat-code-drain.conf) as a drop-in; it takes
+effect after a reload, without a restart:
+
+```bash
+sudo install -D -m 0644 librechat-code-drain.conf \
+  /etc/systemd/system/librechat-code.service.d/drain.conf
+sudo systemctl daemon-reload
+systemctl show librechat-code.service -p KillMode -p TimeoutStopUSec -p OOMPolicy
+```
+
+A container runtime needs the same budget: set the stop grace period, such as
+Compose `stop_grace_period: 6m`, above the same drain budget.
 
 ## 11. Run under launchd on macOS
 
