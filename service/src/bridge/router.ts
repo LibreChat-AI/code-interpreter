@@ -639,7 +639,7 @@ router.post(
         supportedWorkspaceProgrammaticLanguages: ['bash'],
         supportedWorkspaceInstanceTypes: ['git_worktree'],
         supportedWorkspaceScopes: ['git_linked_worktree'],
-        supportedWorkspaceToolErrorCodes: ['NOT_FOUND'],
+        supportedWorkspaceToolErrorCodes: ['NOT_FOUND', 'WORKSPACE_INTERRUPTED'],
       });
     } catch (error) {
       if (error instanceof BridgeStoreError) {

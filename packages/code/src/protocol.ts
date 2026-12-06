@@ -1216,7 +1216,8 @@ export type WorkspaceToolErrorCode =
   | 'SEARCH_UNAVAILABLE'
   | 'COMMAND_TIMEOUT'
   | 'COMMAND_UNAVAILABLE'
-  | 'COMMAND_DISABLED';
+  | 'COMMAND_DISABLED'
+  | 'WORKSPACE_INTERRUPTED';
 
 const WORKSPACE_TOOL_ERROR_CODES = new Set<WorkspaceToolErrorCode>([
   'INVALID_PATH',
@@ -1236,6 +1237,7 @@ const WORKSPACE_TOOL_ERROR_CODES = new Set<WorkspaceToolErrorCode>([
   'COMMAND_TIMEOUT',
   'COMMAND_UNAVAILABLE',
   'COMMAND_DISABLED',
+  'WORKSPACE_INTERRUPTED',
 ]);
 
 /**
@@ -1245,7 +1247,7 @@ const WORKSPACE_TOOL_ERROR_CODES = new Set<WorkspaceToolErrorCode>([
  */
 export const WORKSPACE_TOOL_ERROR_CODE_FALLBACKS: Readonly<
   Partial<Record<WorkspaceToolErrorCode, WorkspaceToolErrorCode>>
-> = { NOT_FOUND: 'INVALID_PATH' };
+> = { NOT_FOUND: 'INVALID_PATH', WORKSPACE_INTERRUPTED: 'EXECUTION_ABORTED' };
 
 export function isWorkspaceToolErrorCode(
   value: unknown,

@@ -1532,6 +1532,12 @@ async function run(
                 id,
                 incarnationId,
             );
+            // Never run setup over a half-applied change; the worker resumes the root, the next start sets up.
+            const interrupted = await guard.findInterrupted?.();
+            if (interrupted) {
+                process.stdout.write(`librechat-code: environment ${id} setup deferred after an interrupted ${interrupted.operation}\n`);
+                continue;
+            }
             await guard.assertAvailable();
             let armed = false;
             const preparation = await prepareCodeEnvironment({
@@ -1587,6 +1593,18 @@ async function run(
     const worker = new BridgeWorker({
       onCommandFailure: event => {
         process.stderr.write(commandFailureLogLine(event));
+      },
+      onResume: ({ workspaceId, worktree, operation, ageMs, reset }) => {
+        const lane = `${workspaceId}${worktree ? `/${worktree}` : ''}`;
+        const age = `${Math.round(ageMs / 1000)} s old`;
+        if (reset) return void process.stdout.write(`librechat-code: resumed ${lane} after an interrupted ${operation} (${age})\n`);
+        const root = roots.find((candidate) => candidate.id === workspaceId)?.root ?? '<root>';
+        const directory = worktree ? join(root, LINKED_WORKTREE_DIRECTORY, worktree) : root;
+        process.stderr.write(
+          `librechat-code: ${lane} stays quarantined after an interrupted ${operation} (${age}): Code API did not reset its fence. ` +
+            `Restart the worker to retry, or with it stopped run \`librechat-code clear-workspace-quarantine --worker-dir ${directory} --workspace-id ${workspaceId}\` ` +
+            `and start it once with \`--reset-workspace-quarantine ${workspaceId}${worktree ? ` --reset-workspace-worktree ${worktree}` : ''}\`\n`,
+        );
       },
       onReady: () => {
         if (readinessReported) return;
