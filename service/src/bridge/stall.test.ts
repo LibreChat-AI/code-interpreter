@@ -25,6 +25,7 @@ const capabilities: BridgeWorkspaceToolCapabilities = {
   protocolVersion: 1,
   operations: ['execute_command'],
   workspaces: [{ id: 'repo', workspaceScopes: ['git_linked_worktree'] }],
+  commandFeatures: ['detached'],
 };
 const PENDING = /^Workspace mutation (execute_command|write_file|edit_file|import_file) is pending settlement$/;
 
@@ -36,7 +37,7 @@ interface Harness {
   dir: string;
   guards: Map<string, ReturnType<typeof memoryGuard>>;
   state: HarnessState;
-  dispatch(worktree: string | undefined, command: string, waitMs?: number): Promise<Dispatched>;
+  dispatch(worktree: string | undefined, command: string, waitMs?: number, detached?: boolean): Promise<Dispatched>;
   pid(file: string): Promise<number>;
   stop(): Promise<void>;
 }
@@ -53,6 +54,10 @@ interface HarnessState {
   ready: number;
   /** Answers a worker request before the store sees it. */
   respond?: (action: string, id: string) => Response | undefined;
+  /** Delays a worker request before the store sees it. */
+  hold?: (action: string, id: string) => Promise<void> | undefined;
+  /** Assignment IDs in the order the worker leased them. */
+  leasedIds: string[];
   /** Code API before this change: a registration that expired reads as a cancelled assignment. */
   legacyCancellation: boolean;
   /** Holds registrations after the stall, the worst order for a host that thaws. */
@@ -80,8 +85,9 @@ async function until(condition: () => boolean | Promise<boolean>, ms = 8_000): P
  * The durable guard's rules over memory, for one incarnation: its file storage needs a
  * root-owned path, and workspace-guards.test.ts covers that storage and classification.
  */
-function memoryGuard(): { guard: WorkspaceMutationQuarantine; markers: Map<string, string> } {
+function memoryGuard(): { guard: WorkspaceMutationQuarantine; markers: Map<string, string>; finds: { count: number } } {
   const markers = new Map<string, string>();
+  const finds = { count: 0 };
   const guard: WorkspaceMutationQuarantine = {
     async assertAvailable(isLive) {
       for (const id of markers.keys()) if (isLive?.(id) !== true) throw new Error('Workspace is quarantined');
@@ -97,6 +103,7 @@ function memoryGuard(): { guard: WorkspaceMutationQuarantine; markers: Map<strin
     },
     async quarantine() {},
     async findInterrupted(released) {
+      finds.count += 1;
       const found = [...markers];
       if (found.length === 0 || found.some(([id, reason]) => !PENDING.test(reason) || released?.(id) !== true)) return undefined;
       return {
@@ -108,7 +115,8 @@ function memoryGuard(): { guard: WorkspaceMutationQuarantine; markers: Map<strin
       };
     },
   };
-  return { guard, markers };
+  guard.detached = { arm: guard.arm, clear: guard.clear, quarantine: guard.quarantine };
+  return { guard, markers, finds };
 }
 
 /** The native sandbox's outcome rules on a real process group: an abort rejects, a signal is a result. */
@@ -147,8 +155,11 @@ async function run(
   };
 }
 
-/** A real store and worker over fetch, with three linked-worktree lanes of one checkout. */
-async function harness(ttlSeconds: number): Promise<Harness> {
+/**
+ * A real store and worker over fetch, with three linked-worktree lanes of one checkout. `leaseTtlMs`
+ * is the registration lifetime the worker is told; the store keeps its own TTL in seconds.
+ */
+async function harness(ttlSeconds: number, leaseTtlMs = ttlSeconds * 1000): Promise<Harness> {
   const redis = new RedisMock() as unknown as Redis;
   await redis.flushall();
   const store = new RedisBridgeStore(redis, ttlSeconds, 1000, 4);
@@ -159,7 +170,7 @@ async function harness(ttlSeconds: number): Promise<Harness> {
   const controller = new AbortController();
   const state: HarnessState = {
     actions: [], leased: new Map(), started: [], quarantined: [], resumed: [], lapses: [], errors: [],
-    cancelled: 0, ready: 0, legacyCancellation: false,
+    cancelled: 0, ready: 0, legacyCancellation: false, leasedIds: [],
   };
   /** The legacy order is fixed by a cancellation answered during the lapse; otherwise by the first refusal. */
   const refused = (action: string): void => {
@@ -172,6 +183,7 @@ async function harness(ttlSeconds: number): Promise<Harness> {
     const signal = init?.signal ?? undefined;
     const [id, action] = path.split('/').slice(-2);
     if (action !== 'lease') state.actions.push(action);
+    await state.hold?.(action, id);
     const injected = state.respond?.(action, id);
     if (injected != null) {
       refused(action);
@@ -184,10 +196,11 @@ async function harness(ttlSeconds: number): Promise<Harness> {
         return Response.json({
           protocolVersion: 1, workerId, incarnationId,
           registrationGeneration: await store.register(body),
-          registeredAt: new Date().toISOString(), leaseTtlMs: ttlSeconds * 1000,
+          registeredAt: new Date().toISOString(), leaseTtlMs,
           workspaceLeaseSlots: store.workspaceLeaseCapacity(4),
           supportedWorkspaceToolOperations: ['execute_command'],
           supportedWorkspaceScopes: ['git_linked_worktree'],
+          supportedWorkspaceCommandFeatures: ['detached'],
           supportedWorkspaceToolErrorCodes: ['NOT_FOUND', 'WORKSPACE_INTERRUPTED'],
         });
       }
@@ -200,6 +213,7 @@ async function harness(ttlSeconds: number): Promise<Harness> {
         )) as BridgeAssignment | null;
         const worktree = (assignment?.request as { worktree?: string } | undefined)?.worktree;
         if (assignment != null && worktree != null) state.leased.set(worktree, assignment.assignmentId);
+        if (assignment != null) state.leasedIds.push(assignment.assignmentId);
         return Response.json({ protocolVersion: 1, serverElapsedMs: 0, assignment });
       }
       case 'ack':
@@ -268,12 +282,12 @@ async function harness(ttlSeconds: number): Promise<Harness> {
   await until(() => state.ready > 0);
   return {
     redis, store, dir, guards, state,
-    dispatch: async (worktree: string | undefined, command: string, waitMs = 10_000): Promise<Dispatched> =>
+    dispatch: async (worktree: string | undefined, command: string, waitMs = 10_000, detached = false): Promise<Dispatched> =>
       store.dispatchWorkspaceTool({
         workerId, signal: controller.signal, deadlineAtMs: Date.now() + waitMs,
         request: {
           protocolVersion: 1, operation: 'execute_command', workspaceId: 'repo',
-          ...(worktree == null ? {} : { worktree }), command, timeoutMs: 20_000,
+          ...(worktree == null ? {} : { worktree }), ...(detached ? { detached: true } : {}), command, timeoutMs: 20_000,
         },
       }).catch((error: { code?: string }) => ({ code: error.code })),
     pid: async (file: string): Promise<number> => Number((await readFile(join(dir, file), 'utf8').catch(() => '')).trim()),
@@ -299,7 +313,7 @@ for (const legacyCancellation of [false, true]) {
     legacyCancellation ? ', against a Code API that reads the lapse as a cancellation' : ''
   }`, async () => {
     const warn = spyOn(logger, 'warn');
-    const h = await harness(1);
+    const h = await harness(60, 1_000);
     h.state.legacyCancellation = legacyCancellation;
     try {
       const calls = [
@@ -309,18 +323,22 @@ for (const legacyCancellation of [false, true]) {
       ];
       await until(async () => h.state.started.length === 3 && (await h.pid('one.pid')) > 0);
       const pid = await h.pid('one.pid');
-      // Right after a heartbeat the host freezes past the 1 s TTL, and the kernel kills lane one's command.
+      // Right after a heartbeat the host freezes past the worker's 1 s registration, and the kernel kills lane
+      // one's command. ioredis-mock expires keys with timers that a frozen loop defers until they delete keys set
+      // again after it, so the keys a TTL expires are dropped here, as Redis would have expired them.
       await new Promise<void>((resolve) => {
         h.state.onReady = (): void => {
           h.state.onReady = undefined;
-          let resolveHeld!: () => void;
-          h.state.held = { promise: new Promise<void>((resolve) => { resolveHeld = resolve; }), resolve: (): void => resolveHeld() };
-          setTimeout(() => h.state.held?.resolve(), 3_000);
-          spawn('/bin/sh', ['-c', `sleep 0.3; kill -KILL ${pid}`], { stdio: 'ignore' });
-          stall(1_600);
           resolve();
         };
       });
+      const registration = `codeapi:bridge:v1:worker:${workerId}`;
+      await h.redis.del(registration, `${registration}:incarnation`, `${registration}:workspace-slot-capacity`, `${registration}:ready`);
+      let resolveHeld!: () => void;
+      h.state.held = { promise: new Promise<void>((resolve) => { resolveHeld = resolve; }), resolve: (): void => resolveHeld() };
+      setTimeout(() => h.state.held?.resolve(), 3_000);
+      spawn('/bin/sh', ['-c', `sleep 0.3; kill -KILL ${pid}`], { stdio: 'ignore' });
+      stall(1_600);
       const [one, two, three] = await Promise.all(calls);
       expect(one).toMatchObject({ status: 'fulfilled', result: { exitCode: null, signal: 'SIGKILL' } });
       expect(two).toMatchObject({ status: 'fulfilled', result: { exitCode: 0, stdout: 'two\n' } });
@@ -404,6 +422,43 @@ test('a cancelled command whose rejection was refused runs once, leaves the othe
     expect(await h.dispatch('one', 'echo again')).toMatchObject({ status: 'rejected', errorCode: 'WORKSPACE_INTERRUPTED' });
     expect(await h.dispatch('one', 'echo after')).toMatchObject({ status: 'fulfilled', result: { stdout: 'after\n' } });
     expect((await readFile(join(h.dir, 'one.runs'), 'utf8')).trim().split('\n')).toHaveLength(1);
+  } catch (error) {
+    throw new AggregateError([error, ...h.state.errors], `Worker actions: ${h.state.actions.join(',')}`);
+  } finally {
+    await h.stop();
+  }
+}, 30_000);
+
+test('two detached commands quarantined on one lane resume together when their receipts overlap', async () => {
+  const h = await harness(60);
+  try {
+    const refused = new Set<string>();
+    h.state.respond = (action, id): Response | undefined => {
+      // Only the two detached commands: the notice and the calls after it settle normally.
+      if (action !== 'settle' || refused.size >= 2 || refused.has(id)) return undefined;
+      refused.add(id);
+      return Response.json({ error: 'Bridge assignment has expired', code: 'ASSIGNMENT_EXPIRED' }, { status: 409 });
+    };
+    const lane = h.guards.get('one')!;
+    const slow = h.dispatch('one', 'sleep 1; echo slow', 10_000, true);
+    await until(() => h.state.started.length === 1);
+    // The slow command's receipt is still pending when the idle check next looks at the lane. Startup's #459
+    // scan already classified it once, so only a later check counts.
+    const startupFinds = lane.finds.count;
+    h.state.hold = async (action, id): Promise<void> => {
+      if (action === 'quarantine' && id === h.state.leasedIds[0]) await until(() => lane.finds.count > startupFinds);
+    };
+    const fast = h.dispatch('one', 'echo fast', 10_000, true);
+    const [first, second] = await Promise.all([slow, fast]);
+    expect(first).toMatchObject({ status: 'rejected', error: 'Workspace requires inspection before reset.' });
+    expect(second).toMatchObject({ status: 'rejected', error: 'Workspace requires inspection before reset.' });
+    expect(lane.finds.count).toBeGreaterThan(startupFinds + 1);
+    await until(() => h.state.resumed.length > 0);
+    expect(h.state.resumed).toEqual(['one']);
+    expect(await h.dispatch('one', 'echo again')).toMatchObject({ status: 'rejected', errorCode: 'WORKSPACE_INTERRUPTED' });
+    expect(lane.markers.size).toBe(0);
+    expect(await h.dispatch('one', 'echo after')).toMatchObject({ status: 'fulfilled', result: { stdout: 'after\n' } });
+    expect(h.state.quarantined).toEqual(['one', 'one']);
   } catch (error) {
     throw new AggregateError([error, ...h.state.errors], `Worker actions: ${h.state.actions.join(',')}`);
   } finally {

@@ -584,7 +584,7 @@ export class BridgeWorker {
   private readonly exited = new Set<string>();
   /** Armed assignments whose settlement was not confirmed; Code API may offer them again. */
   private readonly unconfirmed = new Set<string>();
-  /** Exited assignments Code API settled through an accepted quarantine receipt, with their lane key. */
+  /** Exited assignments Code API settled through an accepted quarantine receipt, with their lane key, until their markers clear. */
   private readonly released = new Map<string, string>();
   /** Lanes with an accepted quarantine receipt, resumed once no assignment runs. */
   private readonly resumable = new Map<string, { workspaceId: string; worktree?: string }>();
@@ -1084,8 +1084,11 @@ export class BridgeWorker {
       if (!accepted) return this.options.onError?.(error);
       throw error;
     } finally {
-      if (accepted) this.interrupted.delete(key);
-      if (accepted) await lane.clear().catch((error) => this.options.onError?.(error));
+      if (accepted) {
+        this.interrupted.delete(key);
+        // A release proof lasts exactly as long as the marker it releases.
+        await lane.clear().then(() => this.forgetReleased(key), (error) => this.options.onError?.(error));
+      }
     }
   }
 
@@ -1106,9 +1109,10 @@ export class BridgeWorker {
         } catch (error) {
           this.options.onError?.(error);
         }
-        // Any other marker, none, or an unreadable one keeps the lane quarantined until a restart or an operator.
+        // Any other marker, none, or an unreadable one keeps the lane quarantined until a restart, an operator, or
+        // another accepted receipt (a marker whose receipt is still pending) makes it resumable again.
         if (found == null) {
-          this.forgetResumable(key);
+          this.resumable.delete(key);
           continue;
         }
         let done!: () => void;
@@ -1119,7 +1123,7 @@ export class BridgeWorker {
         this.interrupted.set(key, entry);
         try {
           await this.resetNativeWorkspace(lane.workspaceId, signal, undefined, lane.worktree, true);
-          this.forgetResumable(key);
+          this.resumable.delete(key);
           const ageMs = Date.now() - Date.parse(found.quarantinedAt);
           this.options.onResume?.({ ...lane, operation: found.operation, quarantinedAt: found.quarantinedAt, ageMs, reset: true, live: true });
         } catch (error) {
@@ -1136,8 +1140,7 @@ export class BridgeWorker {
     });
   }
 
-  private forgetResumable(key: string): void {
-    this.resumable.delete(key);
+  private forgetReleased(key: string): void {
     for (const [id, owner] of this.released) if (owner === key) this.released.delete(id);
   }
 
