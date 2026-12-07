@@ -212,3 +212,30 @@ for (const reason of [
     assert.equal((await loadWorkspaceMutationQuarantines(path)).length, 2);
   });
 }
+
+test('a live run releases only the markers of its own assignments that it names', async (t) => {
+  const path = await markerPath(t);
+  const running = guard(path);
+  await running.arm(pendingMutationReason('execute_command'), 'killed');
+  await running.detached!.arm(pendingMutationReason('execute_command'), 'background');
+  assert.equal(await running.findInterrupted!(live('killed')), undefined, 'an unnamed marker of this run stays');
+  const found = await running.findInterrupted!(live('killed', 'background'));
+  assert.equal(found?.operation, 'execute_command');
+  assert.equal((await loadWorkspaceMutationQuarantines(path)).length, 2, 'finding keeps every marker');
+  await found!.clear();
+  assert.deepEqual(await loadWorkspaceMutationQuarantines(path), []);
+});
+
+for (const reason of [
+  'Environment preparation did not settle',
+  'Workspace programmatic execution is pending settlement',
+  pendingMutationReason('create_worktree'),
+  pendingMutationReason('remove_worktree'),
+]) {
+  test(`a live run never releases a marker that is not an interrupted mutation: ${reason}`, async (t) => {
+    const path = await markerPath(t);
+    await guard(path).arm(reason, 'named');
+    assert.equal(await guard(path).findInterrupted!(live('named')), undefined);
+    assert.equal((await loadWorkspaceMutationQuarantines(path)).length, 1);
+  });
+}

@@ -64,7 +64,7 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
 }
 
 test(
-  'executor raises its OOM score so the commands it spawns are chosen before the worker',
+  'executor raises its OOM score above the worker and below the commands it spawns',
   { skip: process.platform !== 'linux', timeout: 10_000 },
   async (t) => {
     const { child, probe } = executor();
@@ -74,7 +74,7 @@ test(
     await probe('startup-probe');
     const own = Number(await readFile('/proc/self/oom_score_adj', 'utf8'));
     const adjusted = Number(await readFile(`/proc/${child.pid}/oom_score_adj`, 'utf8'));
-    assert.equal(adjusted, Math.max(own, 500));
+    assert.equal(adjusted, Math.max(own, 250));
   },
 );
 

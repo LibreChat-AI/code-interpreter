@@ -10,7 +10,7 @@ import {
   resolve,
   sep,
 } from 'node:path';
-import { constants as fsConstants } from 'node:fs';
+import { constants as fsConstants, readFileSync, writeFileSync } from 'node:fs';
 import type { Dirent, Stats } from 'node:fs';
 import { access, mkdtemp, open, readdir, realpath, rm, stat } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
@@ -169,6 +169,41 @@ type SpawnCommand = (
   args: readonly string[],
   options: SpawnOptionsWithoutStdio,
 ) => ChildProcessWithoutNullStreams;
+
+const OOM_SCORE_ADJ = '/proc/self/oom_score_adj';
+
+/** Raises this process's OOM score to at least `value` and returns the previous one. Best effort, Linux only. */
+export function raiseOomScore(value: number): number | undefined {
+  if (process.platform !== 'linux') return undefined;
+  try {
+    const previous = Number(readFileSync(OOM_SCORE_ADJ, 'utf8'));
+    if (previous < value) writeFileSync(OOM_SCORE_ADJ, String(value));
+    return previous;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Spawns at `score` or above: fork copies the score, and this process returns to its own at
+ * once, so the kernel's OOM killer picks a runaway command before the executor that runs it.
+ */
+export function oomScoredSpawn(score: number, spawner: SpawnCommand = spawn): SpawnCommand {
+  return (command, args, options) => {
+    const previous = raiseOomScore(score);
+    try {
+      return spawner(command, args, options);
+    } finally {
+      if (previous != null && previous < score) {
+        try {
+          writeFileSync(OOM_SCORE_ADJ, String(previous));
+        } catch {
+          // A host that refuses the lower score keeps the executor at the command's, as before.
+        }
+      }
+    }
+  };
+}
 
 export interface NativeSrtWorkspaceCommandSandboxOptions {
   /** Explicit operator-approved stores, never inferred from process environment. */
