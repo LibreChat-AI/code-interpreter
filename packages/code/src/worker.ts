@@ -1108,7 +1108,7 @@ export class BridgeWorker {
         }
         // Any other marker, none, or an unreadable one keeps the lane quarantined until a restart or an operator.
         if (found == null) {
-          this.resumable.delete(key);
+          this.forgetResumable(key);
           continue;
         }
         let done!: () => void;
@@ -1119,8 +1119,7 @@ export class BridgeWorker {
         this.interrupted.set(key, entry);
         try {
           await this.resetNativeWorkspace(lane.workspaceId, signal, undefined, lane.worktree, true);
-          this.resumable.delete(key);
-          for (const [id, owner] of this.released) if (owner === key) this.released.delete(id);
+          this.forgetResumable(key);
           const ageMs = Date.now() - Date.parse(found.quarantinedAt);
           this.options.onResume?.({ ...lane, operation: found.operation, quarantinedAt: found.quarantinedAt, ageMs, reset: true, live: true });
         } catch (error) {
@@ -1135,6 +1134,11 @@ export class BridgeWorker {
     })().catch((error) => this.options.onError?.(error)).finally(() => {
       this.resuming = undefined;
     });
+  }
+
+  private forgetResumable(key: string): void {
+    this.resumable.delete(key);
+    for (const [id, owner] of this.released) if (owner === key) this.released.delete(id);
   }
 
   /**
@@ -2273,7 +2277,6 @@ export class BridgeWorker {
             }),
           },
         );
-        if (workspaceMutationArmed) this.exited.add(assignment.assignmentId);
         if (
           workspaceRequest.operation === 'list_files' &&
           !advertised.listFileFeatures?.includes('after_path') &&
@@ -2297,6 +2300,7 @@ export class BridgeWorker {
             'Workspace mutation executor returned an invalid result',
           );
         }
+        if (workspaceMutationArmed) this.exited.add(assignment.assignmentId);
         if (executionController.signal.aborted) {
           throw (
             executionController.signal.reason ??
