@@ -3139,24 +3139,28 @@ export class BridgeWorker {
     executionController: AbortController,
     signal: AbortSignal,
   ): Promise<void> {
-    while (!signal.aborted && !executionController.signal.aborted) {
-      try {
-        await this.delay(
-          Math.max(
-            1,
-            this.options.cancellationPollIntervalMs ??
-              DEFAULT_CANCELLATION_POLL_INTERVAL_MS,
-          ),
-          signal,
-        );
-      } catch (error) {
+    /** A cancellation a lapsed registration may explain stays pending through one more poll, even once the command finished. */
+    let confirming = false;
+    while (!executionController.signal.aborted && (confirming || !signal.aborted)) {
+      if (!confirming) {
+        try {
+          await this.delay(
+            Math.max(
+              1,
+              this.options.cancellationPollIntervalMs ??
+                DEFAULT_CANCELLATION_POLL_INTERVAL_MS,
+            ),
+            signal,
+          );
+        } catch (error) {
+          if (signal.aborted || executionController.signal.aborted) return;
+          throw error;
+        }
         if (signal.aborted || executionController.signal.aborted) return;
-        throw error;
       }
-      if (signal.aborted || executionController.signal.aborted) return;
       const pollController = new AbortController();
       const abortPoll = (): void => pollController.abort();
-      signal.addEventListener('abort', abortPoll, { once: true });
+      if (!confirming) signal.addEventListener('abort', abortPoll, { once: true });
       executionController.signal.addEventListener('abort', abortPoll, {
         once: true,
       });
@@ -3188,12 +3192,17 @@ export class BridgeWorker {
           },
         );
         if (response.cancelled) {
-          if (await this.renewedAfterLapse(sentAtRegistrationMs, executionController.signal)) continue;
+          if (!confirming && (await this.renewedAfterLapse(sentAtRegistrationMs, executionController.signal))) {
+            confirming = true;
+            continue;
+          }
           executionController.abort();
           return;
         }
+        confirming = false;
       } catch (error) {
-        if (error instanceof BridgeProtocolError && error.status === 404) {
+        // A cancellation the confirmation poll could not overturn stands.
+        if (confirming || (error instanceof BridgeProtocolError && error.status === 404)) {
           executionController.abort();
           return;
         }
