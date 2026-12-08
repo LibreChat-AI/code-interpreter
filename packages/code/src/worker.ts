@@ -1112,7 +1112,8 @@ export class BridgeWorker {
         // Any other marker, none, or an unreadable one keeps the lane quarantined until a restart, an operator, or
         // another accepted receipt (a marker whose receipt is still pending) makes it resumable again.
         if (found == null) {
-          this.resumable.delete(key);
+          // A receipt accepted during the scan queued a new entry for the lane: it stays for the next idle check.
+          if (this.resumable.get(key) === lane) this.resumable.delete(key);
           continue;
         }
         let done!: () => void;
@@ -1123,7 +1124,7 @@ export class BridgeWorker {
         this.interrupted.set(key, entry);
         try {
           await this.resetNativeWorkspace(lane.workspaceId, signal, undefined, lane.worktree, true);
-          this.resumable.delete(key);
+          if (this.resumable.get(key) === lane) this.resumable.delete(key);
           const ageMs = Date.now() - Date.parse(found.quarantinedAt);
           this.options.onResume?.({ ...lane, operation: found.operation, quarantinedAt: found.quarantinedAt, ageMs, reset: true, live: true });
         } catch (error) {

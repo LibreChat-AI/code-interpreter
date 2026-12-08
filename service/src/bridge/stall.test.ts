@@ -58,6 +58,8 @@ interface HarnessState {
   hold?: (action: string, id: string) => Promise<void> | undefined;
   /** Assignment IDs in the order the worker leased them. */
   leasedIds: string[];
+  /** Assignment IDs whose quarantine receipt the store accepted. */
+  receipts: string[];
   /** Code API before this change: a registration that expired reads as a cancelled assignment. */
   legacyCancellation: boolean;
   /** Holds registrations after the stall, the worst order for a host that thaws. */
@@ -85,9 +87,18 @@ async function until(condition: () => boolean | Promise<boolean>, ms = 8_000): P
  * The durable guard's rules over memory, for one incarnation: its file storage needs a
  * root-owned path, and workspace-guards.test.ts covers that storage and classification.
  */
-function memoryGuard(): { guard: WorkspaceMutationQuarantine; markers: Map<string, string>; finds: { count: number } } {
+interface MemoryGuard {
+  guard: WorkspaceMutationQuarantine;
+  markers: Map<string, string>;
+  finds: { count: number };
+  /** Runs after a scan has read the markers and before it answers, as file I/O can be overtaken. */
+  pause: { scan?: () => Promise<void> };
+}
+
+function memoryGuard(): MemoryGuard {
   const markers = new Map<string, string>();
   const finds = { count: 0 };
+  const pause: MemoryGuard['pause'] = {};
   const guard: WorkspaceMutationQuarantine = {
     async assertAvailable(isLive) {
       for (const id of markers.keys()) if (isLive?.(id) !== true) throw new Error('Workspace is quarantined');
@@ -105,7 +116,9 @@ function memoryGuard(): { guard: WorkspaceMutationQuarantine; markers: Map<strin
     async findInterrupted(released) {
       finds.count += 1;
       const found = [...markers];
-      if (found.length === 0 || found.some(([id, reason]) => !PENDING.test(reason) || released?.(id) !== true)) return undefined;
+      const releasable = found.length > 0 && found.every(([id, reason]) => PENDING.test(reason) && released?.(id) === true);
+      await pause.scan?.();
+      if (!releasable) return undefined;
       return {
         operation: PENDING.exec(found[0][1])![1],
         quarantinedAt: new Date().toISOString(),
@@ -116,7 +129,7 @@ function memoryGuard(): { guard: WorkspaceMutationQuarantine; markers: Map<strin
     },
   };
   guard.detached = { arm: guard.arm, clear: guard.clear, quarantine: guard.quarantine };
-  return { guard, markers, finds };
+  return { guard, markers, finds, pause };
 }
 
 /** The native sandbox's outcome rules on a real process group: an abort rejects, a signal is a result. */
@@ -170,7 +183,7 @@ async function harness(ttlSeconds: number, leaseTtlMs = ttlSeconds * 1000): Prom
   const controller = new AbortController();
   const state: HarnessState = {
     actions: [], leased: new Map(), started: [], quarantined: [], resumed: [], lapses: [], errors: [],
-    cancelled: 0, ready: 0, legacyCancellation: false, leasedIds: [],
+    cancelled: 0, ready: 0, legacyCancellation: false, leasedIds: [], receipts: [],
   };
   /** The legacy order is fixed by a cancellation answered during the lapse; otherwise by the first refusal. */
   const refused = (action: string): void => {
@@ -236,6 +249,7 @@ async function harness(ttlSeconds: number, leaseTtlMs = ttlSeconds * 1000): Prom
         return Response.json({ protocolVersion: 1, reset: true });
       default:
         await store.settle(workerId, id, body, signal, undefined, action === 'quarantine');
+        if (action === 'quarantine') state.receipts.push(id);
         return Response.json({ protocolVersion: 1, accepted: true });
       }
     } catch (error) {
@@ -460,6 +474,55 @@ test('two detached commands quarantined on one lane resume together when their r
     expect(lane.markers.size).toBe(0);
     expect(await h.dispatch('one', 'echo after')).toMatchObject({ status: 'fulfilled', result: { stdout: 'after\n' } });
     expect(h.state.quarantined).toEqual(['one', 'one']);
+  } catch (error) {
+    throw new AggregateError([error, ...h.state.errors], `Worker actions: ${h.state.actions.join(',')}`);
+  } finally {
+    await h.stop();
+  }
+}, 30_000);
+
+test('a quarantine receipt accepted while the idle check scans its lane still queues that lane', async () => {
+  const h = await harness(60);
+  try {
+    const refused = new Set<string>();
+    h.state.respond = (action, id): Response | undefined => {
+      // Only the two detached commands: the notice and the calls after it settle normally.
+      if (action !== 'settle' || refused.size >= 2 || refused.has(id)) return undefined;
+      refused.add(id);
+      return Response.json({ error: 'Bridge assignment has expired', code: 'ASSIGNMENT_EXPIRED' }, { status: 409 });
+    };
+    const lane = h.guards.get('one')!;
+    const startupFinds = lane.finds.count;
+    let scanning!: () => void;
+    const scanned = new Promise<void>((resolve) => {
+      scanning = resolve;
+    });
+    let paused = false;
+    // The first idle scan reads both markers, the slow one not yet released, then waits while that receipt is accepted.
+    lane.pause.scan = async (): Promise<void> => {
+      if (paused || lane.finds.count <= startupFinds) return;
+      paused = true;
+      scanning();
+      const slow = h.state.leasedIds[0];
+      await until(() => h.state.receipts.includes(slow));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    };
+    h.state.hold = async (action, id): Promise<void> => {
+      if (action === 'quarantine' && id === h.state.leasedIds[0]) await scanned;
+    };
+    const slow = h.dispatch('one', 'sleep 1; echo slow', 10_000, true);
+    await until(() => h.state.started.length === 1);
+    const fast = h.dispatch('one', 'echo fast', 10_000, true);
+    expect(await Promise.all([slow, fast])).toMatchObject([
+      { status: 'rejected', error: 'Workspace requires inspection before reset.' },
+      { status: 'rejected', error: 'Workspace requires inspection before reset.' },
+    ]);
+    expect(paused).toBe(true);
+    await until(() => h.state.resumed.length > 0);
+    expect(h.state.resumed).toEqual(['one']);
+    expect(await h.dispatch('one', 'echo again')).toMatchObject({ status: 'rejected', errorCode: 'WORKSPACE_INTERRUPTED' });
+    expect(lane.markers.size).toBe(0);
+    expect(await h.dispatch('one', 'echo after')).toMatchObject({ status: 'fulfilled', result: { stdout: 'after\n' } });
   } catch (error) {
     throw new AggregateError([error, ...h.state.errors], `Worker actions: ${h.state.actions.join(',')}`);
   } finally {
