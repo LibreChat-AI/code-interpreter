@@ -452,9 +452,10 @@ test('two detached commands quarantined on one lane resume together when their r
     const [first, second] = await Promise.all([slow, fast]);
     expect(first).toMatchObject({ status: 'rejected', error: 'Workspace requires inspection before reset.' });
     expect(second).toMatchObject({ status: 'rejected', error: 'Workspace requires inspection before reset.' });
-    expect(lane.finds.count).toBeGreaterThan(startupFinds + 1);
     await until(() => h.state.resumed.length > 0);
     expect(h.state.resumed).toEqual(['one']);
+    // One idle check declined the lane while the slow receipt was pending, and a later one resumed it.
+    expect(lane.finds.count).toBeGreaterThanOrEqual(startupFinds + 2);
     expect(await h.dispatch('one', 'echo again')).toMatchObject({ status: 'rejected', errorCode: 'WORKSPACE_INTERRUPTED' });
     expect(lane.markers.size).toBe(0);
     expect(await h.dispatch('one', 'echo after')).toMatchObject({ status: 'fulfilled', result: { stdout: 'after\n' } });
