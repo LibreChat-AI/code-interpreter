@@ -1,5 +1,4 @@
-import { readFileSync, writeFileSync } from 'node:fs';
-import { NativeSrtWorkspaceCommandSandbox } from './native-sandbox.js';
+import { NativeSrtWorkspaceCommandSandbox, oomScoredSpawn, raiseOomScore } from './native-sandbox.js';
 import { NativeWorkspaceProgrammaticExecutor } from './native-programmatic.js';
 import { WorkspaceToolError } from './workspace.js';
 import { commandFailureDiagnostic } from './command-diagnostics.js';
@@ -24,17 +23,13 @@ let credentials: Record<string, string> = {};
 let wrappedCommand: string | undefined;
 
 if (!process.send) throw new Error('Native executor requires IPC');
-/** Commands inherit this, so the kernel's OOM killer picks a runaway command before the worker. */
-const EXECUTOR_OOM_SCORE_ADJ = 500;
-if (process.platform === 'linux') {
-  try {
-    const path = '/proc/self/oom_score_adj';
-    if (Number(readFileSync(path, 'utf8')) < EXECUTOR_OOM_SCORE_ADJ)
-      writeFileSync(path, String(EXECUTOR_OOM_SCORE_ADJ));
-  } catch {
-    // Best effort: a host may forbid it, which leaves the kernel's default choice.
-  }
-}
+/**
+ * The kernel's OOM killer picks a runaway command first, then this executor, then the worker:
+ * losing the executor leaves its command's outcome unknown, so the lane needs an operator.
+ */
+const EXECUTOR_OOM_SCORE_ADJ = 250;
+const COMMAND_OOM_SCORE_ADJ = 500;
+raiseOomScore(EXECUTOR_OOM_SCORE_ADJ);
 function reply(message: object): void {
   if (!process.connected) return;
   try {
@@ -135,6 +130,7 @@ process.on('message', async (raw: unknown) => {
       programmaticFileUpstream = upstream;
       sandbox = new NativeSrtWorkspaceCommandSandbox({
         ...options,
+        spawnCommand: oomScoredSpawn(COMMAND_OOM_SCORE_ADJ),
         ...(variables
           ? {
               maskedEnvironment: {

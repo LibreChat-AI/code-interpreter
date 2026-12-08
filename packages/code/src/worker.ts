@@ -107,8 +107,17 @@ export interface BridgeWorkerOptions {
   /** Local-only, allowlisted command failure metadata; never contains request data. */
   onCommandFailure?: (event: CommandFailureEvent) => void | Promise<void>;
   onIdentityChange?: (identity: BridgeWorkerIdentity) => void | Promise<void>;
-  /** A lane an earlier incarnation left with an interrupted mutation, and whether Code API reset it. */
-  onResume?: (event: InterruptedLane & { ageMs: number; reset: boolean }) => void;
+  /** A lane left with an interrupted mutation and whether Code API reset it; `live` when no restart was needed. */
+  onResume?: (event: InterruptedLane & { ageMs: number; reset: boolean; live?: boolean }) => void;
+  /** A lane one of its assignments quarantined, before its receipt is delivered. */
+  onQuarantine?: (event: {
+    workspaceId?: string;
+    worktree?: string;
+    assignmentId: string;
+    error: BridgeWorkspaceQuarantinedError;
+  }) => void;
+  /** A registration that started this long after the last one: Code API may have expired it in between. */
+  onLapse?: (event: { gapMs: number }) => void;
   onRegistered?: (
     registration: BridgeWorkerRegistrationResponse,
   ) => void | Promise<void>;
@@ -119,14 +128,17 @@ export interface BridgeWorkerOptions {
 
 export type InterruptedLane = { workspaceId: string; worktree?: string; operation: string; quarantinedAt: string };
 
-type ResumableLane = InterruptedLane & { clear(): Promise<void> };
+type ResumableLane = InterruptedLane & { clear(): Promise<void>; live?: boolean };
 
 export interface WorkspaceMutationQuarantine {
   /**
-   * The workspace's markers, when every one records a mutation an earlier incarnation left
-   * pending settlement; `clear` removes exactly those. Any other marker returns undefined.
+   * The workspace's markers, when every one records a mutation an earlier incarnation, or an
+   * assignment of this one that `released` names, left pending settlement; `clear` removes
+   * exactly those. Any other marker returns undefined.
    */
-  findInterrupted?(): Promise<{ operation: string; quarantinedAt: string; clear(): Promise<void> } | undefined>;
+  findInterrupted?(
+    released?: (assignmentId: string) => boolean,
+  ): Promise<{ operation: string; quarantinedAt: string; clear(): Promise<void> } | undefined>;
   /**
    * `isLive` names assignments still running in this worker. A marker one of them
    * owns is in flight, not left behind, and does not make the workspace unavailable.
@@ -568,6 +580,15 @@ export class BridgeWorker {
   private readonly interrupted = new Map<string, ResumableLane & { delivering?: Promise<void> }>();
   /** Lane quarantine receipts a stopped run could not deliver, by assignment ID. */
   private readonly undeliveredQuarantineReceipts = new Map<string, BridgeAssignment>();
+  /** Armed assignments whose processes provably exited, until their markers clear. */
+  private readonly exited = new Set<string>();
+  /** Armed assignments whose settlement was not confirmed; Code API may offer them again. */
+  private readonly unconfirmed = new Set<string>();
+  /** Exited assignments Code API settled through an accepted quarantine receipt, with their lane key, until their markers clear. */
+  private readonly released = new Map<string, string>();
+  /** Lanes with an accepted quarantine receipt, resumed once no assignment runs. */
+  private readonly resumable = new Map<string, { workspaceId: string; worktree?: string }>();
+  private resuming?: Promise<void>;
   private readonly activeWorkspaceAssignments = new Map<
     string,
     { id: string; done: Promise<void> }
@@ -911,6 +932,7 @@ export class BridgeWorker {
     if (Number.isFinite(registeredAtMs)) {
       this.serverClockOffsetMs = registeredAtMs - registrationStartedAtMs;
     }
+    const previousTtlMs = this.registrationTtlMs;
     this.registrationTtlMs = registration.leaseTtlMs;
     this.activeCapabilities = this.registrationCapabilities;
     this.settlementErrorCodes = new Set(
@@ -925,6 +947,8 @@ export class BridgeWorker {
     ) {
       await this.confirmReady(registration, signal);
     }
+    const gapMs = registrationStartedAtMs - this.lastRegisteredAtMs;
+    if (this.lastRegisteredAtMs > 0 && gapMs >= previousTtlMs) this.options.onLapse?.({ gapMs });
     this.lastRegisteredAtMs = registrationStartedAtMs;
     if (!this.maintenanceOnly) await this.options.onReady?.();
     return registration;
@@ -1051,7 +1075,7 @@ export class BridgeWorker {
     try {
       await this.rejectUnexecutedAssignment(
         assignment,
-        `${lane.operation} was interrupted at ${lane.quarantinedAt} when the worker restarted. The workspace may hold partial changes. Check it (for example git status) before continuing, and don't repeat the command blindly.`,
+        `${lane.operation} was interrupted at ${lane.quarantinedAt} ${lane.live ? 'before its result was confirmed' : 'when the worker restarted'}. The workspace may hold partial changes. Check it (for example git status) before continuing, and don't repeat the command blindly.`,
         'WORKSPACE_INTERRUPTED',
       );
     } catch (error) {
@@ -1060,8 +1084,80 @@ export class BridgeWorker {
       if (!accepted) return this.options.onError?.(error);
       throw error;
     } finally {
-      if (accepted) this.interrupted.delete(key);
-      if (accepted) await lane.clear().catch((error) => this.options.onError?.(error));
+      if (accepted) {
+        this.interrupted.delete(key);
+        // A release proof lasts exactly as long as the marker it releases.
+        await lane.clear().then(() => this.forgetReleased(key), (error) => this.options.onError?.(error));
+      }
+    }
+  }
+
+  /**
+   * Resumes a lane quarantined during this run through the startup path: once no assignment
+   * runs (the reset requires it) and only when every marker is one `findInterrupted` releases.
+   */
+  private resumeIdle(signal: AbortSignal): void {
+    if (this.resuming != null || this.resumable.size === 0 || this.activeWorkspaceAssignments.size > 0) return;
+    this.resuming = (async () => {
+      for (const [key, lane] of this.resumable) {
+        let found: Awaited<ReturnType<NonNullable<WorkspaceMutationQuarantine['findInterrupted']>>>;
+        try {
+          const guard = lane.worktree == null
+            ? this.options.workspaceQuarantines?.get(lane.workspaceId)
+            : await this.options.linkedWorktreeQuarantineResolver?.(lane.workspaceId, lane.worktree);
+          found = await guard?.findInterrupted?.((id) => this.released.get(id) === key);
+        } catch (error) {
+          this.options.onError?.(error);
+        }
+        // Any other marker, none, or an unreadable one keeps the lane quarantined until a restart, an operator, or
+        // another accepted receipt (a marker whose receipt is still pending) makes it resumable again.
+        if (found == null) {
+          // A receipt accepted during the scan queued a new entry for the lane: it stays for the next idle check.
+          if (this.resumable.get(key) === lane) this.resumable.delete(key);
+          continue;
+        }
+        let done!: () => void;
+        // Closed until the reset settles: a call that conflicts with the lane waits for its notice.
+        const entry: ResumableLane & { delivering?: Promise<void> } = {
+          ...lane, ...found, live: true, delivering: new Promise<void>((resolve) => { done = resolve; }),
+        };
+        this.interrupted.set(key, entry);
+        try {
+          await this.resetNativeWorkspace(lane.workspaceId, signal, undefined, lane.worktree, true);
+          if (this.resumable.get(key) === lane) this.resumable.delete(key);
+          const ageMs = Date.now() - Date.parse(found.quarantinedAt);
+          this.options.onResume?.({ ...lane, operation: found.operation, quarantinedAt: found.quarantinedAt, ageMs, reset: true, live: true });
+        } catch (error) {
+          // Busy or unreachable: markers and fence stay, and a later idle lease cycle retries.
+          this.interrupted.delete(key);
+          this.options.onError?.(error);
+        } finally {
+          entry.delivering = undefined;
+          done();
+        }
+      }
+    })().catch((error) => this.options.onError?.(error)).finally(() => {
+      this.resuming = undefined;
+    });
+  }
+
+  private forgetReleased(key: string): void {
+    for (const [id, owner] of this.released) if (owner === key) this.released.delete(id);
+  }
+
+  /**
+   * True after a refusal that a registration lapsed since the request was sent (a host stall
+   * past its TTL) explains, once the worker is registered again: ask once more, and that answer
+   * is final. An older Code API reads a lapsed registration as a replaced worker.
+   */
+  private async renewedAfterLapse(sentAtRegistrationMs: number, signal?: AbortSignal): Promise<boolean> {
+    if (sentAtRegistrationMs === 0 || Date.now() - sentAtRegistrationMs < this.registrationTtlMs) return false;
+    try {
+      if (this.lastRegisteredAtMs <= sentAtRegistrationMs) await this.registerWithPolicy(signal, true);
+      return true;
+    } catch (error) {
+      this.options.onError?.(error);
+      return false;
     }
   }
 
@@ -1353,6 +1449,7 @@ export class BridgeWorker {
       let retries = 0;
       while (!controller.signal.aborted && !drain?.aborted) {
         let assignment: BridgeAssignment | undefined;
+        this.resumeIdle(controller.signal);
         try {
           assignment = await this.lease(controller.signal, slot, drain);
           retries = 0;
@@ -1366,6 +1463,12 @@ export class BridgeWorker {
             // The durable local guard is retained. A distinct receipt tells
             // Code API to release this slot without declaring the root clean.
             // A stopping run still delivers it: the lane's fence outlives this run.
+            this.options.onQuarantine?.({
+              workspaceId: this.assignmentBaseWorkspaceId(assignment),
+              worktree: this.assignmentWorktree(assignment),
+              assignmentId: assignment.assignmentId,
+              error,
+            });
             try {
               await this.deliverQuarantineReceipt(assignment);
               this.options.onError?.(error);
@@ -1389,8 +1492,9 @@ export class BridgeWorker {
             }
           }
           if (controller.signal.aborted) return;
+          // A slot's failed assignment stays in its slot; a revoked or fenced worker, or the legacy lane, stops them all.
           if (
-            assignment != null ||
+            (assignment != null && slot === undefined) ||
             (error instanceof BridgeProtocolError &&
               (error.status === 401 ||
                 error.status === 403 ||
@@ -1680,7 +1784,9 @@ export class BridgeWorker {
       });
       this.activeAssignmentIds.add(assignment.assignmentId);
     }
-    const noticed = worktree == null ? undefined : await this.claimInterruption(worktree);
+    // Code API offers an assignment again until a settlement commits: never run it twice.
+    const replayed = this.unconfirmed.delete(assignment.assignmentId);
+    const noticed = worktree == null || replayed ? undefined : await this.claimInterruption(worktree);
     const adjusted =
       assignment.remainingMs === undefined
         ? assignment
@@ -1696,6 +1802,7 @@ export class BridgeWorker {
       Date.now() + this.assignmentRemainingMs(adjusted),
     );
     try {
+      if (replayed) throw new BridgeWorkspaceQuarantinedError('Workspace requires inspection: this call already ran without a confirmed result');
       if (noticed) await this.deliverInterruption(adjusted, noticed[0]).finally(noticed[1]);
       else await this.executeOwned(adjusted, signal);
     } catch (error) {
@@ -2197,6 +2304,7 @@ export class BridgeWorker {
             'Workspace mutation executor returned an invalid result',
           );
         }
+        if (workspaceMutationArmed) this.exited.add(assignment.assignmentId);
         if (executionController.signal.aborted) {
           throw (
             executionController.signal.reason ??
@@ -2290,6 +2398,7 @@ export class BridgeWorker {
           assignment.request,
           executionController.signal,
         );
+        this.exited.add(assignment.assignmentId);
         workspaceMutationApplied = true;
         if (executionController.signal.aborted) {
           throw (
@@ -2429,6 +2538,9 @@ export class BridgeWorker {
         this.options.workspaceProgrammatic?.mutationFailuresAreAtomic ===
           true &&
         !error.requiresQuarantine;
+      // An atomic executor's failure without quarantine confirms that its process terminated.
+      if (workspaceMutationArmed && (knownAtomicWorkspaceToolFailure || knownAtomicProgrammaticFailure))
+        this.exited.add(assignment.assignmentId);
       if (
         workspaceMutationApplied ||
         (workspaceMutationArmed &&
@@ -2590,6 +2702,7 @@ export class BridgeWorker {
           }
           if (armedWorkspace != null) this.armedWorkspaces.delete(armedWorkspace);
           this.mutationGuardArmed = false;
+          this.exited.delete(assignment.assignmentId);
         } catch (error) {
           throw new BridgeWorkspaceQuarantinedError(
             'Workspace mutation settled, but durable quarantine could not be cleared',
@@ -2609,6 +2722,11 @@ export class BridgeWorker {
           );
         }
       }
+    } catch (error) {
+      // Its marker stays and Code API may offer it again: that lease quarantines instead.
+      if (workspaceMutationArmed && !(error instanceof BridgeWorkspaceQuarantinedError))
+        this.unconfirmed.add(assignment.assignmentId);
+      throw error;
     } finally {
       heartbeatController.abort();
       try {
@@ -2632,13 +2750,17 @@ export class BridgeWorker {
       })();
       await this.reportWorkspaceOwnership(assignment, 'quarantine', signal);
       this.undeliveredQuarantineReceipts.delete(assignment.assignmentId);
+      const workspace = this.assignmentWorkspaceId(assignment);
+      const workspaceId = this.assignmentBaseWorkspaceId(assignment);
       // Redis now owns scheduling exclusion for this exact fenced workspace.
       // Keep the on-disk integrity guard, but do not retain a second, unresettable
       // in-memory fence after an authenticated operator clears the remote one.
       // Detached receipts only fence the detached command, not its worktree.
-      if (durable) {
-        const workspace = this.assignmentWorkspaceId(assignment);
-        if (workspace != null) this.quarantinedWorkspaces.delete(workspace);
+      if (durable && workspace != null) this.quarantinedWorkspaces.delete(workspace);
+      // Code API holds a terminal outcome for this exact assignment now, so an exited one's marker may be released.
+      if (workspace != null && workspaceId != null && this.assignmentWorkspaceInstanceId(assignment) == null) {
+        if (this.exited.delete(assignment.assignmentId)) this.released.set(assignment.assignmentId, workspace);
+        this.resumable.set(workspace, { workspaceId, worktree: this.assignmentWorktree(assignment) });
       }
     } catch (error) {
       const refused =
@@ -2661,6 +2783,7 @@ export class BridgeWorker {
   ): Promise<void> {
     let failure: unknown;
     for (let attempt = 0; attempt < 3 && !signal?.aborted; attempt++) {
+      const sentAtRegistrationMs = this.lastRegisteredAtMs;
       try {
         await this.timedRequest(
           this.assignmentUrl(assignment, operation),
@@ -2689,8 +2812,10 @@ export class BridgeWorker {
           error.status < 500 &&
           error.status !== 408 &&
           error.status !== 429
-        )
+        ) {
+          if (error.code === 'ASSIGNMENT_FENCED' && await this.renewedAfterLapse(sentAtRegistrationMs, signal)) continue;
           throw error;
+        }
         await abortableDelay(100 * (attempt + 1), signal);
       }
     }
@@ -2931,6 +3056,7 @@ export class BridgeWorker {
     let lastError: unknown;
     try {
       while (!settlementController.signal.aborted) {
+        const sentAtRegistrationMs = this.lastRegisteredAtMs;
         try {
           await this.request<BridgeSettlementResponse>(
             this.assignmentUrl(assignment, 'settle'),
@@ -2962,6 +3088,11 @@ export class BridgeWorker {
             error.status !== 408 &&
             error.status !== 429
           ) {
+            if (
+              error.code === 'ASSIGNMENT_FENCED' &&
+              await this.renewedAfterLapse(sentAtRegistrationMs, settlementController.signal)
+            )
+              continue;
             if (
               (assignment.runtimeSessionId != null ||
                 fulfilledWorkspaceMutation) &&
@@ -3012,24 +3143,28 @@ export class BridgeWorker {
     executionController: AbortController,
     signal: AbortSignal,
   ): Promise<void> {
-    while (!signal.aborted && !executionController.signal.aborted) {
-      try {
-        await this.delay(
-          Math.max(
-            1,
-            this.options.cancellationPollIntervalMs ??
-              DEFAULT_CANCELLATION_POLL_INTERVAL_MS,
-          ),
-          signal,
-        );
-      } catch (error) {
+    /** A cancellation a lapsed registration may explain stays pending through one more poll, even once the command finished. */
+    let confirming = false;
+    while (!executionController.signal.aborted && (confirming || !signal.aborted)) {
+      if (!confirming) {
+        try {
+          await this.delay(
+            Math.max(
+              1,
+              this.options.cancellationPollIntervalMs ??
+                DEFAULT_CANCELLATION_POLL_INTERVAL_MS,
+            ),
+            signal,
+          );
+        } catch (error) {
+          if (signal.aborted || executionController.signal.aborted) return;
+          throw error;
+        }
         if (signal.aborted || executionController.signal.aborted) return;
-        throw error;
       }
-      if (signal.aborted || executionController.signal.aborted) return;
       const pollController = new AbortController();
       const abortPoll = (): void => pollController.abort();
-      signal.addEventListener('abort', abortPoll, { once: true });
+      if (!confirming) signal.addEventListener('abort', abortPoll, { once: true });
       executionController.signal.addEventListener('abort', abortPoll, {
         once: true,
       });
@@ -3041,6 +3176,7 @@ export class BridgeWorker {
             DEFAULT_CANCELLATION_TRANSPORT_TIMEOUT_MS,
         ),
       );
+      const sentAtRegistrationMs = this.lastRegisteredAtMs;
       try {
         const response = await this.request<{ cancelled: boolean }>(
           this.assignmentUrl(assignment, 'cancellation'),
@@ -3060,11 +3196,17 @@ export class BridgeWorker {
           },
         );
         if (response.cancelled) {
+          if (!confirming && (await this.renewedAfterLapse(sentAtRegistrationMs, executionController.signal))) {
+            confirming = true;
+            continue;
+          }
           executionController.abort();
           return;
         }
+        confirming = false;
       } catch (error) {
-        if (error instanceof BridgeProtocolError && error.status === 404) {
+        // A cancellation the confirmation poll could not overturn stands.
+        if (confirming || (error instanceof BridgeProtocolError && error.status === 404)) {
           executionController.abort();
           return;
         }

@@ -78,20 +78,22 @@ export function workspaceMutationGuard(
           'WORKSPACE_QUARANTINED',
         );
     },
-    async findInterrupted() {
+    async findInterrupted(released) {
       const markers = await exclusive(path, async () => {
         const found = [];
         for (const file of [path, ...(await detachedWorkspaceMutationQuarantinePaths(path))]) {
           const record = await loadWorkspaceMutationQuarantine(file);
           if (record == null) continue;
           const operation = PENDING_MUTATION.exec(record.reason)?.[1];
-          // Setup, lifecycle (Git metadata needs inspection), operator and this run's markers stay.
+          const own = record.ownerId?.startsWith(liveOwnerPrefix);
+          // Setup, lifecycle (Git metadata needs inspection), operator and this run's markers stay,
+          // apart from this run's assignments that `released` names.
           if (
             operation == null ||
             !isWorkspaceMutationOperation(operation as BridgeWorkspaceToolOperation) ||
             isWorkspaceLifecycleOperation(operation) ||
             record.workspaceId !== workspaceId ||
-            record.ownerId?.startsWith(liveOwnerPrefix) !== false
+            (own !== false && !(own === true && released?.(record.ownerId!.slice(liveOwnerPrefix.length)) === true))
           )
             return [];
           found.push({ file, record, operation });

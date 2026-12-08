@@ -1594,10 +1594,21 @@ async function run(
       onCommandFailure: event => {
         process.stderr.write(commandFailureLogLine(event));
       },
-      onResume: ({ workspaceId, worktree, operation, ageMs, reset }) => {
+      onQuarantine: ({ workspaceId, worktree, assignmentId, error }) => {
+        const cause = error.cause instanceof Error
+          ? `: ${error.cause instanceof BridgeProtocolError && error.cause.code ? `${error.cause.code} ` : ''}${error.cause.message}`
+          : '';
+        process.stderr.write(
+          `librechat-code: ${workspaceId ?? 'workspace'}${worktree ? `/${worktree}` : ''} quarantined (${assignmentId}): ${error.message}${cause}`.slice(0, 600) + '\n',
+        );
+      },
+      onLapse: ({ gapMs }) => {
+        process.stderr.write(`librechat-code: re-registered ${Math.round(gapMs / 1000)} s after the last registration; Code API may have expired it\n`);
+      },
+      onResume: ({ workspaceId, worktree, operation, ageMs, reset, live }) => {
         const lane = `${workspaceId}${worktree ? `/${worktree}` : ''}`;
         const age = `${Math.round(ageMs / 1000)} s old`;
-        if (reset) return void process.stdout.write(`librechat-code: resumed ${lane} after an interrupted ${operation} (${age})\n`);
+        if (reset) return void process.stdout.write(`librechat-code: resumed ${lane} after an interrupted ${operation} (${age})${live ? ' without a restart' : ''}\n`);
         const root = roots.find((candidate) => candidate.id === workspaceId)?.root ?? '<root>';
         const directory = worktree ? join(root, LINKED_WORKTREE_DIRECTORY, worktree) : root;
         process.stderr.write(

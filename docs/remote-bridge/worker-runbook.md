@@ -426,9 +426,13 @@ the worker alone:
 sudo systemctl kill --kill-whom=main --signal=SIGTERM librechat-code.service
 ```
 
-The worker also raises the OOM score of the commands it spawns, so the kernel
-kills a runaway command before the worker. With `OOMPolicy=continue` that
-command fails as an ordinary result, and its workspace stays usable.
+The worker also raises the OOM scores of its native executor (250) and of the
+commands that executor spawns (500), so the kernel kills a runaway command
+first, then the executor, and the worker last. With `OOMPolicy=continue` that
+command fails as an ordinary result, and its workspace stays usable. A host that
+stalls past the 60 s registration while it reclaims memory no longer quarantines
+the lanes that were running: the worker registers again and re-sends the
+results Code API refused because the registration had expired.
 
 An existing unit keeps `TimeoutStopSec=35s`, `KillMode=control-group` and the
 default `OOMPolicy=stop` until it is changed. Install
@@ -561,6 +565,18 @@ replace the local clear command.
 
 Never clear quarantine merely to make the worker start. It represents a setup,
 command, cancellation, or settlement whose effects may be incomplete.
+
+The worker resumes a root or linked-worktree lane by itself in two cases. After
+a restart, it resumes a lane whose only markers are mutations an earlier
+incarnation left pending. While running, it resumes a lane once no assignment
+runs, when every marker belongs to an assignment whose process provably exited
+and whose quarantine receipt Code API accepted. In both cases the lane's next
+call is answered once with `WORKSPACE_INTERRUPTED` (the change may be partly
+applied) and the call after it runs normally. Worktree creation or removal,
+environment setup, programmatic execution, and a command whose executor was lost
+still need the procedure above. The log names each quarantine and its cause
+(`<lane> quarantined (<assignment>): …`) and each live resume (`resumed <lane>
+after an interrupted <operation> (…) without a restart`).
 
 ### Disk filled by task worktrees
 

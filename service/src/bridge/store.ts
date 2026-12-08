@@ -543,6 +543,67 @@ function tokenHash(token: string): string {
   return createHash('sha256').update(token).digest('hex');
 }
 
+/** The first lease field a worker's request does not match: its name only, never a value. */
+function staleOwnership(
+  owner: Pick<AssignmentOwnership, 'incarnationId' | 'generation' | 'leaseTokenHash' | 'workerIdentityId'>,
+  claim: { incarnationId: string; generation: number; leaseToken: string },
+  identityId: string | undefined,
+): string | undefined {
+  if (claim.incarnationId !== owner.incarnationId) return 'incarnation';
+  if (claim.generation !== owner.generation) return 'generation';
+  if (tokenHash(claim.leaseToken) !== owner.leaseTokenHash) return 'lease_token';
+  if (owner.workerIdentityId !== identityId) return 'worker_identity';
+  return undefined;
+}
+
+/** A registration that expired between heartbeats reads `registration_missing`, a successor `registration_incarnation`. */
+function staleRegistration(registration: RegisteredBridgeWorker | undefined, incarnationId: string): string | undefined {
+  if (registration == null) return 'registration_missing';
+  return registration.incarnationId === incarnationId ? undefined : 'registration_incarnation';
+}
+
+/** Why a poll's assignment belongs to another incarnation; a lapsed registration is not one. */
+function replacedIncarnation(
+  assignment: StoredAssignment | undefined,
+  workerId: string,
+  incarnationId: string,
+  registration: RegisteredBridgeWorker | undefined,
+): string | undefined {
+  if (assignment == null) return 'assignment_missing';
+  if (assignment.workerId !== workerId || assignment.incarnationId !== incarnationId) return 'incarnation';
+  if (registration != null && registration.incarnationId !== incarnationId) return 'registration_incarnation';
+  return undefined;
+}
+
+function staleReceipt(
+  receipt: AssignmentOwnership | undefined,
+  workerId: string,
+  assignmentId: string,
+  settlement: AnyCodeBridgeSettlement,
+  identityId: string | undefined,
+): string | undefined {
+  if (receipt == null) return 'receipt_missing';
+  if (receipt.workerId !== workerId || receipt.assignmentId !== assignmentId ||
+    receipt.workspaceFence == null || receipt.workspaceLeaseSlot === undefined) return 'receipt_changed';
+  if (settlement.status !== 'rejected') return 'status';
+  return staleOwnership(receipt, settlement, identityId);
+}
+
+/** Why a quarantine or cleanup receipt's commit refused, by the script's return code. */
+const RECEIPT_REFUSALS: Record<number, string> = {
+  [-1]: 'receipt_changed', [-2]: 'registration_missing', [-3]: 'registration_incarnation',
+  [-4]: 'worker_identity', [-5]: 'fence_epoch', [-6]: 'fence_quarantined',
+};
+
+function logFenced(operation: string, workerId: string, assignmentId: string, reason: string): void {
+  logger.warn('Bridge assignment fenced', {
+    'codeapi.worker.id': workerId,
+    'codeapi.request.id': assignmentId,
+    'codeapi.bridge.operation': operation,
+    'codeapi.bridge.fence_reason': reason,
+  });
+}
+
 function assignmentTtlSeconds(deadlineAtMs: number): number {
   return Math.max(1, Math.ceil((deadlineAtMs - Date.now()) / 1000) + 30);
 }
@@ -910,6 +971,8 @@ export class RedisBridgeStore {
       'end',
       'local registrationGeneration = tonumber(redis.call(\'GET\', KEYS[10]) or \"0\")',
       "local registrationGenerationIncarnation = redis.call('GET', KEYS[11])",
+      // The same incarnation without a current registration: it expired between heartbeats.
+      'local lapsed = (not current and registrationGenerationIncarnation == ARGV[1]) and 1 or 0',
       'local registrationGenerationChanged = false',
       'if registrationGeneration < 1 or registrationGenerationIncarnation ~= ARGV[1] then',
       "  registrationGeneration = redis.call('INCR', KEYS[10])",
@@ -920,48 +983,52 @@ export class RedisBridgeStore {
       'redis.call(\'SET\', KEYS[4], ARGV[1], \"EX\", ARGV[3])',
       'redis.call(\'SET\', KEYS[13], ARGV[10], \"EX\", ARGV[3])',
       'if ARGV[9] == "1" and registrationGenerationChanged then redis.call(\'DEL\', KEYS[12]) end',
-      'return registrationGeneration',
+      'return { registrationGeneration, lapsed }',
     ].join('\n');
-    const result = Number(
-      await boundedCommand(
-        this.redis.eval(
-          script,
-          13,
-          workerKey(registration.workerId),
-          incarnationFenceKey(
-            registration.workerId,
-            registration.incarnationId,
-          ),
-          quarantineKey(registration.workerId, registration.incarnationId),
-          workerIncarnationKey(registration.workerId),
-          lockKey(registration.workerId),
-          lockIncarnationKey(registration.workerId),
-          `${PREFIX}:pairing-generation:${registration.workerId}`,
-          `${PREFIX}:stable-identity:${registration.workerId}`,
-          `${PREFIX}:identity:${registration.workerId}`,
-          workerRegistrationGenerationKey(registration.workerId),
-          workerRegistrationGenerationIncarnationKey(registration.workerId),
-          workerReadyKey(registration.workerId),
-          `${PREFIX}:worker:${encodeURIComponent(registration.workerId)}:workspace-slot-capacity`,
+    const reply: unknown = await boundedCommand(
+      this.redis.eval(
+        script,
+        13,
+        workerKey(registration.workerId),
+        incarnationFenceKey(
+          registration.workerId,
           registration.incarnationId,
-          JSON.stringify(registration),
-          String(this.workerTtlSeconds),
-          `${PREFIX}:worker:${encodeURIComponent(registration.workerId)}:incarnation:`,
-          authorizationObject?.pairingGeneration == null
-            ? ''
-            : String(authorizationObject.pairingGeneration),
-          authorizationObject?.identityId ?? '',
-          expectedActiveCredentialId ?? '',
-          registration.identityId ?? '',
-          registration.capabilities.requiresReadyConfirmation === true
-            ? '1'
-            : '0',
-          String(registration.capabilities.workspaceLeaseSlots ?? 1),
         ),
-        this.redisCommandTimeoutMs,
-        'Bridge worker registration',
+        quarantineKey(registration.workerId, registration.incarnationId),
+        workerIncarnationKey(registration.workerId),
+        lockKey(registration.workerId),
+        lockIncarnationKey(registration.workerId),
+        `${PREFIX}:pairing-generation:${registration.workerId}`,
+        `${PREFIX}:stable-identity:${registration.workerId}`,
+        `${PREFIX}:identity:${registration.workerId}`,
+        workerRegistrationGenerationKey(registration.workerId),
+        workerRegistrationGenerationIncarnationKey(registration.workerId),
+        workerReadyKey(registration.workerId),
+        `${PREFIX}:worker:${encodeURIComponent(registration.workerId)}:workspace-slot-capacity`,
+        registration.incarnationId,
+        JSON.stringify(registration),
+        String(this.workerTtlSeconds),
+        `${PREFIX}:worker:${encodeURIComponent(registration.workerId)}:incarnation:`,
+        authorizationObject?.pairingGeneration == null
+          ? ''
+          : String(authorizationObject.pairingGeneration),
+        authorizationObject?.identityId ?? '',
+        expectedActiveCredentialId ?? '',
+        registration.identityId ?? '',
+        registration.capabilities.requiresReadyConfirmation === true
+          ? '1'
+          : '0',
+        String(registration.capabilities.workspaceLeaseSlots ?? 1),
       ),
+      this.redisCommandTimeoutMs,
+      'Bridge worker registration',
     );
+    const [result, lapsed] = Array.isArray(reply) ? reply.map(Number) : [Number(reply), 0];
+    if (lapsed === 1) {
+      logger.warn('Bridge worker re-registered after its registration expired', {
+        'codeapi.worker.id': registration.workerId,
+      });
+    }
     if (result === -2) {
       throw new BridgeStoreError(
         'WORKER_QUARANTINED',
@@ -1979,14 +2046,13 @@ export class RedisBridgeStore {
       signal,
       'Bridge acknowledgement registration read',
     );
-    if (
-      assignment == null ||
-      assignment.workerId !== workerId ||
-      assignment.incarnationId !== incarnationId ||
-      registration?.incarnationId !== incarnationId ||
-      assignment.generation !== generation ||
-      tokenHash(leaseToken) !== assignment.leaseTokenHash
-    ) {
+    // An acknowledgement does not check the worker identity.
+    const stale = replacedIncarnation(assignment, workerId, incarnationId, registration) ??
+      staleRegistration(registration, incarnationId) ??
+      (assignment == null ? undefined
+        : staleOwnership(assignment, { incarnationId, generation, leaseToken }, assignment.workerIdentityId));
+    if (stale != null || assignment == null) {
+      logFenced('ack', workerId, assignmentId, stale ?? 'assignment_missing');
       throw new BridgeStoreError(
         'ASSIGNMENT_FENCED',
         'Bridge assignment lease acknowledgement is stale',
@@ -2026,6 +2092,7 @@ export class RedisBridgeStore {
       ),
     );
     if (acknowledged !== 1) {
+      logFenced('ack', workerId, assignmentId, 'claim');
       throw new BridgeStoreError(
         'ASSIGNMENT_FENCED',
         'Bridge assignment is not the active lease claim',
@@ -2214,6 +2281,7 @@ export class RedisBridgeStore {
       existingSettlement != null &&
       existingSettlement !== serializedSettlement
     ) {
+      logFenced('settle', workerId, assignmentId, 'different_result');
       throw new BridgeStoreError(
         'ASSIGNMENT_FENCED',
         'Bridge assignment was already settled with a different result',
@@ -2248,13 +2316,10 @@ export class RedisBridgeStore {
       signal,
       'Bridge settlement registration read',
     );
-    if (
-      settlement.incarnationId !== assignment.incarnationId ||
-      registration?.incarnationId !== settlement.incarnationId ||
-      settlement.generation !== assignment.generation ||
-      tokenHash(settlement.leaseToken) !== assignment.leaseTokenHash ||
-      assignment.workerIdentityId !== identityId
-    ) {
+    const stale = staleOwnership(assignment, settlement, identityId) ??
+      staleRegistration(registration, settlement.incarnationId);
+    if (stale != null || registration == null) {
+      logFenced('settle', workerId, assignmentId, stale ?? 'registration_missing');
       throw new BridgeStoreError(
         'ASSIGNMENT_FENCED',
         'Bridge assignment lease is stale',
@@ -2400,6 +2465,7 @@ export class RedisBridgeStore {
       }
     }
     if (accepted === -1) {
+      logFenced('settle', workerId, assignmentId, 'different_result');
       throw new BridgeStoreError(
         'ASSIGNMENT_FENCED',
         'Bridge assignment was already settled with a different result',
@@ -2418,6 +2484,7 @@ export class RedisBridgeStore {
       );
     }
     if (accepted === -4) {
+      logFenced('settle', workerId, assignmentId, 'owner_changed');
       throw new BridgeStoreError(
         'ASSIGNMENT_FENCED',
         'Bridge assignment owner changed before settlement was committed',
@@ -2488,20 +2555,20 @@ export class RedisBridgeStore {
       signal,
       'Bridge cancellation registration read',
     );
-    if (
-      assignment == null ||
-      assignment.workerId !== workerId ||
-      assignment.incarnationId !== incarnationId ||
-      registration?.incarnationId !== incarnationId
-    ) {
+    const replaced = replacedIncarnation(assignment, workerId, incarnationId, registration);
+    if (replaced != null) {
+      logFenced('cancellation', workerId, assignmentId, replaced);
       return true;
     }
+    // A registration that lapsed between heartbeats is no successor: none can register while this
+    // incarnation holds the worker lock, and a fenced or quarantined incarnation leaves its marker.
     return (
       (await this.leaseCommand(
-        this.redis.exists(cancellationKey(assignmentId)),
+        this.redis.exists(cancellationKey(assignmentId), incarnationFenceKey(workerId, incarnationId),
+          quarantineKey(workerId, incarnationId)),
         signal,
         'Bridge cancellation marker read',
-      )) === 1
+      )) > 0
     );
   }
 
@@ -2691,18 +2758,10 @@ export class RedisBridgeStore {
       raw.metadata == null
         ? undefined
         : (JSON.parse(raw.metadata) as AssignmentOwnership);
-    if (
-      receipt == null ||
-      receipt.workerId !== workerId ||
-      receipt.assignmentId !== assignmentId ||
-      receipt.workspaceFence == null ||
-      receipt.workspaceLeaseSlot === undefined ||
-      settlement.status !== 'rejected' ||
-      receipt.incarnationId !== settlement.incarnationId ||
-      receipt.generation !== settlement.generation ||
-      receipt.leaseTokenHash !== tokenHash(settlement.leaseToken) ||
-      receipt.workerIdentityId !== identityId
-    ) {
+    const operation = quarantine ? 'quarantine' : 'workspace-cleanup';
+    const stale = staleReceipt(receipt, workerId, assignmentId, settlement, identityId);
+    if (stale != null || receipt?.workspaceFence == null || receipt.workspaceLeaseSlot === undefined) {
+      logFenced(operation, workerId, assignmentId, stale ?? 'receipt_changed');
       throw new BridgeStoreError(
         'ASSIGNMENT_FENCED',
         'Workspace quarantine ownership is stale',
@@ -2758,11 +2817,13 @@ export class RedisBridgeStore {
       await this.leaseCommand(
         this.redis.eval(
           [
-            "if redis.call('HGET', KEYS[1], 'metadata') ~= ARGV[1] then return 0 end",
-            "if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[4] then return 0 end",
-            "if redis.call('GET', KEYS[2]) ~= ARGV[2] then return 0 end",
-            "if (redis.call('GET', KEYS[3]) or '') ~= ARGV[3] then return 0 end",
-            "if (redis.call('GET', KEYS[4]) or '0') ~= ARGV[4] then return 0 end",
+            "if redis.call('HGET', KEYS[1], 'metadata') ~= ARGV[1] then return -1 end",
+            "if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[4] then return -1 end",
+            "local registered = redis.call('GET', KEYS[2])",
+            'if not registered then return -2 end',
+            'if registered ~= ARGV[2] then return -3 end',
+            "if (redis.call('GET', KEYS[3]) or '') ~= ARGV[3] then return -4 end",
+            "if (redis.call('GET', KEYS[4]) or '0') ~= ARGV[4] then return -5 end",
             'if ARGV[8] == "1" then',
             // A completed cleanup receipt is terminal: a lost response must
             // not let a late quarantine overwrite a newer root owner.
@@ -2776,7 +2837,7 @@ export class RedisBridgeStore {
             "  redis.call('SET', KEYS[6], ARGV[6], 'EX', ARGV[7], 'NX')",
             'else',
             "  local fence = redis.call('GET', KEYS[5])",
-            "  if fence and string.sub(fence, 1, 12) == 'quarantined:' then return 0 end",
+            "  if fence and string.sub(fence, 1, 12) == 'quarantined:' then return -6 end",
             ...checkpoint,
             "  redis.call('HSET', KEYS[1], 'localCleanup', '1')",
             ...(paired == null ? [] : [
@@ -2802,6 +2863,7 @@ export class RedisBridgeStore {
       ),
     );
     if (accepted !== 1) {
+      logFenced(operation, workerId, assignmentId, RECEIPT_REFUSALS[accepted] ?? 'receipt_changed');
       throw new BridgeStoreError(
         'ASSIGNMENT_FENCED',
         'Workspace quarantine ownership changed or was reset',

@@ -30,6 +30,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
   CopyOnWriteCloneUnavailableError,
   NativeSrtWorkspaceCommandSandbox,
+  oomScoredSpawn,
 } from './native-sandbox.js';
 import { restoreScratchTraversal } from './native-scratch.js';
 import { browserSetupAttemptPath, browserSetupProtectedPaths } from './browser-setup.js';
@@ -75,6 +76,21 @@ test('Linux dispatch runs an oversized SRT launcher with its working directory a
   const result = await sandbox.execute({ ...request, maxOutputBytes: 1024 });
   assert.equal(result.exitCode, 0, result.stderr);
   assert.equal(result.stdout, `🚀\n${root}\n`);
+});
+
+test('a command spawns above its executor on the OOM score, and the executor keeps its own', {
+  skip: process.platform !== 'linux',
+}, async () => {
+  const own = Number(await readFile('/proc/self/oom_score_adj', 'utf8'));
+  const score = Math.min(1000, own + 100);
+  const child = oomScoredSpawn(score)('/bin/cat', ['/proc/self/oom_score_adj'], {});
+  child.stdin.end();
+  let output = '';
+  child.stdout.on('data', (chunk: Buffer) => { output += chunk; });
+  const closed = new Promise((resolve) => child.once('close', resolve));
+  assert.equal(Number(await readFile('/proc/self/oom_score_adj', 'utf8')), own);
+  await closed;
+  assert.equal(Number(output), score);
 });
 
 test('a command the kernel kills returns an ordinary signalled result, not an aborted execution', {
