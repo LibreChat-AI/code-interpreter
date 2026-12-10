@@ -592,6 +592,23 @@ describe('walkDir / regular file handling', () => {
     expect(names).toEqual(['keep.py']);
   });
 
+  it('keeps diagram and process model sources', async () => {
+    const names = [
+      'process.bpmn', 'rules.dmn', 'flow.drawio', 'graph.dot', 'graph.gv', 'chart.mmd', 'classes.puml',
+    ];
+    for (const name of names) {
+      await fsp.writeFile(path.join(tmpDir, name), 'model');
+    }
+
+    const job = makeJob();
+    const internals = asInternals(job);
+    internals.submissionDir = tmpDir;
+
+    await internals.walkDir(tmpDir, 0, new Map());
+
+    expect(internals.generatedFiles.map(f => f.name).sort()).toEqual([...names].sort());
+  });
+
   it('keeps supported extensionless output basenames', async () => {
     await fsp.writeFile(path.join(tmpDir, 'Dockerfile'), 'FROM scratch');
     await fsp.mkdir(path.join(tmpDir, 'ci'));
