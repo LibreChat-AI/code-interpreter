@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process';
-import { lstat, opendir, statfs } from 'node:fs/promises';
+import { lstat, opendir, readdir, readlink, realpath, statfs } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
+import { identityIsMountPoint, readLinuxMountInfo } from './identity-mount.js';
 import { LINKED_WORKTREE_DIRECTORY, verifyLinkedWorktree } from './linked-worktrees.js';
 import { isValidLinkedWorktreeName } from './protocol.js';
 
@@ -15,6 +16,8 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_WORKTREE_IDLE_DAYS = 7;
 const MAX_WORKTREE_IDLE_DAYS = 3650;
 export const WORKTREE_RETIREMENT_INTERVAL_MS = 6 * 60 * 60 * 1000;
+export const WORKTREE_BUILD_RECLAIM_INTERVAL_MS = 60 * 60 * 1000;
+export const WORKTREE_BUILD_RECLAIM_PERCENT = 85;
 const WORKTREE_RETIREMENT_START_DELAY_MS = 2 * 60 * 1000;
 /** A pass that hit a bound continues soon instead of waiting a full interval. */
 const WORKTREE_RETIREMENT_CONTINUATION_MS = 5 * 60 * 1000;
@@ -77,6 +80,8 @@ export interface WorktreeRetirementOptions {
   /** Lane use in this worker; without it, only on-disk activity counts. */
   activity?: LinkedWorktreeActivity;
   idleMs?: number;
+  /** Linux disk usage at which published worktrees idle for a day can shed build artifacts. */
+  reclaimAtPercent?: number;
   /** A quarantined checkout or lane awaits an operator and is never retired. */
   isQuarantined?: (workspaceId: string, worktree?: string) => Promise<boolean>;
   log?: (level: 'debug' | 'info', message: string) => void;
@@ -93,6 +98,8 @@ export interface WorktreeRetirementOptions {
 export interface WorktreeRetirementSummary {
   /** `<workspaceId>:<worktree>` for each retired worktree. */
   retired: string[];
+  /** Worktrees whose generated output was reclaimed while the checkout was preserved. */
+  reclaimed?: string[];
   kept: Partial<Record<WorktreeKeptReason, number>>;
   /** Free-space gain on the checkouts' filesystems across the pass; other writers make it approximate. */
   freedBytes: number;
@@ -118,6 +125,7 @@ interface Candidate {
   checkoutAt?: number;
   /** Newest of on-disk activity and this worker's own lane use. */
   activeAt: number;
+  reclaim: boolean;
 }
 
 type Kept = { kept: WorktreeKeptReason; detail?: string };
@@ -360,6 +368,65 @@ async function freeSpace(paths: readonly string[]): Promise<Map<string, number>>
   return space;
 }
 
+/** Match df's usage calculation, which excludes filesystem blocks reserved for root. */
+async function underPressure(path: string, percent: number | undefined): Promise<boolean> {
+  if (percent == null || process.platform !== 'linux') return false;
+  try {
+    const stat = await statfs(path, { bigint: true });
+    const used = stat.blocks - stat.bfree;
+    return Number(used) * 100 >= percent * Number(used + stat.bavail);
+  } catch {
+    return false;
+  }
+}
+
+/** Also protect shell sessions and build processes launched directly on the host. */
+async function hasHostProcessInWorktree(root: string): Promise<boolean> {
+  const proc = await opendir('/proc');
+  for await (const entry of proc) {
+    if (!/^\d+$/.test(entry.name)) continue;
+    // Processes can exit during the scan or belong to another user.
+    const cwd = await readlink(join('/proc', entry.name, 'cwd')).catch(() => undefined);
+    if (cwd === root || cwd?.startsWith(root + '/')) return true;
+  }
+  return false;
+}
+
+async function reclaimBuildArtifacts(
+  root: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  // The path list is deliberately narrow. In particular, never clean arbitrary
+  // ignored files, logs, verification artifacts, or workspace configuration.
+  if (identityIsMountPoint(await readLinuxMountInfo(), root, true)) return false;
+  const paths = ['node_modules', '.turbo', 'client/dist', 'client/node_modules', 'api/node_modules'];
+  if (await realpath(join(root, 'packages')).catch(() => undefined) === join(root, 'packages')) {
+    for (const entry of await readdir(join(root, 'packages'), { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        paths.push(join('packages', entry.name, 'dist'), join('packages', entry.name, 'node_modules'));
+      }
+    }
+  }
+  let reclaimed = false;
+  for (const path of paths) {
+    signal?.throwIfAborted();
+    const absolute = join(root, path);
+    const entry = await lstat(absolute).catch(() => undefined);
+    if (!entry?.isDirectory() || await realpath(absolute) !== absolute) continue;
+    try {
+      await git(root, ['check-ignore', '--', path + '/'], signal);
+    } catch {
+      signal?.throwIfAborted();
+      continue;
+    }
+    // Single force preserves nested repositories. The explicit ignored path
+    // and -X also let Git protect any tracked or unignored entries.
+    const removed = await git(root, ['--literal-pathspecs', 'clean', '-fdX', '--', path], undefined, GIT_REMOVE_NO_TIMEOUT);
+    reclaimed ||= removed.length > 0;
+  }
+  return reclaimed;
+}
+
 function describeChanges(status: string): string {
   const entries = status.split('\0').filter(Boolean);
   const untracked = entries.filter((entry) => entry.startsWith('?? ')).length;
@@ -388,6 +455,7 @@ export function describeWorktreeRetirement(summary: WorktreeRetirementSummary): 
   const keptTotal = Object.values(summary.kept).reduce((total, count) => total + (count ?? 0), 0);
   return [
     `worktree retirement: retired ${summary.retired.length}`,
+    ...(summary.reclaimed?.length ? [`reclaimed build output from ${summary.reclaimed.length}`] : []),
     `kept ${keptTotal}${kept.length ? ` (${kept.join(', ')})` : ''}`,
     ...(summary.freedBytes > 0 ? [`freed about ${formatBytes(summary.freedBytes)}`] : []),
     ...(summary.truncated ? ['more next pass'] : []),
@@ -407,7 +475,7 @@ async function inspect(
     return { kept: 'quarantined', detail: 'quarantine state is unreadable' };
   }
   if (await present(join(metadata, 'locked'))) return { kept: 'locked' };
-  for (const state of OPERATION_STATE) {
+  for (const state of ['index.lock', ...OPERATION_STATE]) {
     if (await present(join(metadata, state))) return { kept: 'operation', detail: state };
   }
   let head: string;
@@ -465,7 +533,7 @@ async function remove(
   head: string,
   options: WorktreeRetirementOptions,
   signal?: AbortSignal,
-): Promise<Kept | 'retired'> {
+): Promise<Kept | 'retired' | 'reclaimed'> {
   const { lane, metadata, name, source } = candidate;
   if (options.activity?.lastUsed(source.workspaceId, name) !== candidate.usedAt) {
     return { kept: 'changed', detail: 'used during inspection' };
@@ -507,6 +575,20 @@ async function remove(
   }
   signal?.throwIfAborted();
   try {
+    if (candidate.reclaim) {
+      if (!(await underPressure(lane.root, options.reclaimAtPercent))) return { kept: 'recent' };
+      for (const state of ['index.lock', ...OPERATION_STATE]) {
+        if (await present(join(metadata, state))) return { kept: 'operation', detail: state };
+      }
+      const status = await git(
+        lane.root,
+        ['status', '--porcelain', '-z', '--untracked-files=normal', '--ignore-submodules=none'],
+        signal,
+      );
+      if (status) return { kept: 'dirty', detail: describeChanges(status) };
+      if (await hasHostProcessInWorktree(lane.root)) return { kept: 'active' };
+      return (await reclaimBuildArtifacts(lane.root, signal)) ? 'reclaimed' : { kept: 'recent' };
+    }
     // Never --force: Git re-checks for changes and untracked files itself and refuses a dirty or locked worktree.
     await git(lane.checkoutRoot, ['worktree', 'remove', lane.root], undefined, GIT_REMOVE_NO_TIMEOUT);
   } catch (error) {
@@ -549,6 +631,7 @@ export async function retireStaleWorktrees(
       if (truncated) {
         options.log?.('debug', `worktree retirement read only the first ${SCAN_LIMIT} entries of ${source.workspaceId}`);
       }
+      const pressure = await underPressure(source.root, options.reclaimAtPercent);
       for (const name of names) {
         signal?.throwIfAborted();
         let lane: VerifiedLinkedWorktree;
@@ -562,11 +645,12 @@ export async function retireStaleWorktrees(
         const diskActiveAt = await lastActivity(lane.root, metadata);
         const usedAt = options.activity?.lastUsed(source.workspaceId, name);
         const activeAt = Math.max(diskActiveAt, usedAt ?? 0);
-        if (now - activeAt < idleMs) {
+        const reclaim = now - activeAt < idleMs;
+        if (reclaim && (!pressure || now - activeAt < DAY_MS)) {
           keep(source, name, 'recent');
           continue;
         }
-        candidates.push({ source, name, lane, metadata, diskActiveAt, usedAt, activeAt });
+        candidates.push({ source, name, lane, metadata, diskActiveAt, usedAt, activeAt, reclaim });
       }
     } catch (error) {
       signal?.throwIfAborted();
@@ -590,14 +674,14 @@ export async function retireStaleWorktrees(
   candidates.sort((a, b) => visited(a) - visited(b) || a.activeAt - b.activeAt);
   const checkouts = [...new Set(candidates.map((candidate) => candidate.lane.checkoutRoot))];
   const before = await freeSpace(checkouts);
-  const retiredCheckouts = new Set<string>();
+  const changedCheckouts = new Set<string>();
   let inspected = 0;
   for (const candidate of candidates) {
     signal?.throwIfAborted();
     const { source, name } = candidate;
     if (
       inspected >= (options.limits?.inspect ?? INSPECT_LIMIT) ||
-      summary.retired.length >= (options.limits?.retire ?? RETIRE_LIMIT)
+      summary.retired.length + (summary.reclaimed?.length ?? 0) >= (options.limits?.retire ?? RETIRE_LIMIT)
     ) {
       summary.truncated ||= visited(candidate) === 0;
       keep(source, name, 'deferred');
@@ -612,12 +696,17 @@ export async function retireStaleWorktrees(
         keep(source, name, verdict.kept, verdict.detail);
         continue;
       }
-      const retire = (): Promise<Kept | 'retired'> => remove(candidate, verdict.head, options, signal);
+      const clean = (): Promise<Kept | 'retired' | 'reclaimed'> => remove(candidate, verdict.head, options, signal);
       const reserved = options.activity
-        ? await options.activity.whileIdle(source.workspaceId, name, retire)
-        : { ran: true as const, value: await retire() };
+        ? await options.activity.whileIdle(source.workspaceId, name, clean)
+        : { ran: true as const, value: await clean() };
       if (!reserved.ran) {
         keep(source, name, 'active');
+        continue;
+      }
+      if (reserved.value === 'reclaimed') {
+        (summary.reclaimed ??= []).push(`${source.workspaceId}:${name}`);
+        changedCheckouts.add(candidate.lane.checkoutRoot);
         continue;
       }
       if (reserved.value !== 'retired') {
@@ -625,14 +714,14 @@ export async function retireStaleWorktrees(
         continue;
       }
       summary.retired.push(`${source.workspaceId}:${name}`);
-      retiredCheckouts.add(candidate.lane.checkoutRoot);
+      changedCheckouts.add(candidate.lane.checkoutRoot);
       options.log?.('debug', `worktree retirement retired ${source.workspaceId}:${name} (${verdict.basis}); its branch is kept`);
     } catch (error) {
       signal?.throwIfAborted();
       keep(source, name, 'failed', errorDetail(error));
     }
   }
-  if (retiredCheckouts.size > 0) {
+  if (changedCheckouts.size > 0) {
     const after = await freeSpace(checkouts);
     for (const [device, free] of after) {
       summary.freedBytes += Math.max(0, free - (before.get(device) ?? free));

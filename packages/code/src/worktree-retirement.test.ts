@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -169,6 +170,70 @@ test('retires a clean, pushed, idle worktree and keeps its branch for recovery',
   assert.equal(await readFile(join(path, 'done.txt'), 'utf8'), 'done\n');
   assert.equal(await git(root, 'status', '--porcelain'), '', 'the main checkout is untouched');
   assert.equal(await git(root, 'branch', '--show-current'), 'main');
+});
+
+test('under Linux disk pressure reclaims only generated artifacts from recently completed worktrees', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const root = await repository(t);
+  const done = await worktree(root, 'done');
+  await writeFile(join(done, '.env'), 'preserve\n');
+  const gitDir = join(root, '.git');
+  await writeFile(join(gitDir, 'info', 'exclude'), '.env\n.turbo/\n');
+  await mkdir(join(done, '.turbo'));
+  await writeFile(join(done, '.turbo', 'cache'), 'regenerable');
+  await mkdir(join(done, 'node_modules', 'nested'));
+  await git(join(done, 'node_modules', 'nested'), 'init', '-q');
+  await writeFile(join(done, 'node_modules', 'nested', 'local.txt'), 'keep nested repository');
+  await age(root, 'done', 2);
+  const dirty = await worktree(root, 'dirty');
+  await writeFile(join(dirty, 'untracked.txt'), 'keep');
+  await age(root, 'dirty', 2);
+  const unpublished = await worktree(root, 'unpublished', false);
+  await age(root, 'unpublished', 2);
+  const fresh = await worktree(root, 'fresh');
+  const active = await worktree(root, 'active');
+  await age(root, 'active', 2);
+  const shell = await worktree(root, 'shell');
+  await age(root, 'shell', 2);
+  const hostProcess = spawn('sleep', ['60'], { cwd: shell, stdio: 'ignore' });
+  const exited = once(hostProcess, 'exit');
+  t.after(async () => {
+    hostProcess.kill();
+    await exited;
+  });
+  await once(hostProcess, 'spawn');
+
+  const nominal = await retireStaleWorktrees({ sources: sources(root), reclaimAtPercent: 101 });
+  assert.equal(nominal.reclaimed, undefined);
+  assert.ok(await exists(join(done, '.turbo')));
+
+  const tools = await laneTools(root);
+  const summary = await retireStaleWorktrees({
+    sources: sources(root),
+    reclaimAtPercent: 0,
+    activity: {
+      lastUsed: tools.lastUsed.bind(tools),
+      checkoutActivity: tools.checkoutActivity.bind(tools),
+      whileIdle: (id, name, task) => name === 'active'
+        ? Promise.resolve({ ran: false })
+        : tools.whileIdle(id, name, task),
+    },
+  });
+  assert.deepEqual(summary.reclaimed, ['repo:done']);
+  assert.deepEqual(summary.retired, []);
+  assert.equal(summary.kept.active, 2);
+  assert.equal(summary.kept.dirty, 1);
+  assert.equal(summary.kept.unpushed, 1);
+  assert.equal(await exists(join(done, '.env')), true);
+  assert.equal(await exists(join(done, 'done.txt')), true);
+  assert.equal(await exists(join(done, '.git')), true);
+  assert.equal(await exists(join(done, '.turbo')), false);
+  assert.equal(await exists(join(done, 'node_modules', 'dependency')), false);
+  assert.equal(await exists(join(done, 'node_modules', 'nested', 'local.txt')), true);
+  for (const path of [dirty, unpublished, fresh, active, shell]) {
+    assert.ok(await exists(join(path, 'node_modules', 'dependency')));
+  }
 });
 
 test('keeps every worktree that could lose work or is not a linked worktree', async (t) => {
