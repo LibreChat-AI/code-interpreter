@@ -77,6 +77,12 @@ async function worktree(root: string, name: string, push = true): Promise<string
 async function age(root: string, name: string, days = 30): Promise<void> {
   const when = new Date(Date.now() - days * DAY_MS);
   const metadata = join(root, '.git', 'worktrees', name);
+  const reflog = join(metadata, 'logs', 'HEAD');
+  const contents = await readFile(reflog, 'utf8').catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return undefined;
+    throw error;
+  });
+  if (contents !== undefined) await writeFile(reflog, contents.replace(/ \d+ ([+-]\d{4}\t)/g, ` ${Math.floor(when.getTime() / 1000)} $1`));
   const paths = [
     join(root, '.worktrees', name),
     metadata,
@@ -186,6 +192,11 @@ test('under Linux disk pressure reclaims only generated artifacts from recently 
   await git(join(done, 'node_modules', 'nested'), 'init', '-q');
   await writeFile(join(done, 'node_modules', 'nested', 'local.txt'), 'keep nested repository');
   await age(root, 'done', 2);
+  const doneMetadata = join(root, '.git', 'worktrees', 'done');
+  const now = new Date();
+  // A maintenance rewrite keeps the old events but updates both mtimes.
+  await utimes(join(doneMetadata, 'logs', 'HEAD'), now, now);
+  await utimes(doneMetadata, now, now);
   const dirty = await worktree(root, 'dirty');
   await writeFile(join(dirty, 'untracked.txt'), 'keep');
   await age(root, 'dirty', 2);

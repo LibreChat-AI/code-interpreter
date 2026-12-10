@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { lstat, opendir, readdir, readlink, realpath, statfs } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, open, opendir, readdir, readlink, realpath, statfs } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -53,7 +54,8 @@ const OPERATION_STATE = [
   'sequencer',
 ];
 /** Per-worktree Git metadata that Git rewrites whenever the worktree is used. */
-const ACTIVITY_STATE = ['HEAD', 'index', join('logs', 'HEAD'), 'ORIG_HEAD', 'FETCH_HEAD'];
+const ACTIVITY_STATE = ['HEAD', 'index', 'ORIG_HEAD', 'FETCH_HEAD'];
+const HEAD_REFLOG = join('logs', 'HEAD');
 
 export type WorktreeKeptReason =
   | 'unverified'
@@ -118,7 +120,7 @@ interface Candidate {
   lane: VerifiedLinkedWorktree;
   metadata: string;
   /** Newest on-disk activity, re-read under the reservation to detect use during inspection. */
-  diskActiveAt: number;
+  diskActivityStamp: string;
   /** This worker's own last use of the lane, re-read under the reservation. */
   usedAt?: number;
   /** Checkout request activity when inspection began, re-read under the reservation. */
@@ -325,12 +327,45 @@ async function modifiedAt(path: string): Promise<number> {
   }
 }
 
-/** The newest on-disk sign of use: the worktree directory itself and its Git metadata. */
-async function lastActivity(root: string, metadata: string): Promise<number> {
-  const times = await Promise.all(
-    [root, metadata, ...ACTIVITY_STATE.map((path) => join(metadata, path))].map(modifiedAt),
-  );
-  return Math.max(...times);
+/** Read the last HEAD event without loading an unbounded reflog or running Git per lane. */
+async function lastHeadEvent(path: string): Promise<number> {
+  try {
+    const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    try {
+      const stat = await file.stat();
+      const { size, mtimeMs } = stat;
+      if (!stat.isFile()) return mtimeMs;
+      if (size === 0) return 0;
+      const tail = Buffer.alloc(Math.min(8192, size));
+      const { bytesRead } = await file.read(tail, 0, tail.length, size - tail.length);
+      const record = tail.subarray(0, bytesRead).toString('utf8').trimEnd().split('\n').at(-1) ?? '';
+      const timestamp = Number(/ (\d+) [+-]\d{4}\t/.exec(record)?.[1]) * 1000;
+      return Number.isSafeInteger(timestamp) ? timestamp : mtimeMs;
+    } finally {
+      await file.close();
+    }
+  } catch {
+    return await modifiedAt(path);
+  }
+}
+
+/** Git maintenance can rewrite HEAD's reflog and its parent without using the worktree. */
+async function lastActivity(
+  root: string,
+  metadata: string,
+  reclaim: boolean,
+): Promise<{ activeAt: number; stamp: string }> {
+  const paths = [root, ...ACTIVITY_STATE.map((path) => join(metadata, path))];
+  const reflog = join(metadata, HEAD_REFLOG);
+  const [event, ...times] = await Promise.all([
+    reclaim ? lastHeadEvent(reflog) : Promise.resolve(0),
+    ...[...paths, metadata, reflog].map(modifiedAt),
+  ]);
+  // Keep directory and reflog mtimes in the race check even when they don't count as use.
+  return {
+    activeAt: reclaim ? Math.max(event, ...times.slice(0, paths.length)) : Math.max(...times),
+    stamp: [event, ...times].join(':'),
+  };
 }
 
 async function worktreeNames(checkout: string): Promise<{ names: string[]; truncated: boolean }> {
@@ -414,14 +449,19 @@ async function reclaimBuildArtifacts(
     const entry = await lstat(absolute).catch(() => undefined);
     if (!entry?.isDirectory() || await realpath(absolute) !== absolute) continue;
     try {
-      await git(root, ['check-ignore', '--', path + '/'], signal);
+      await git(root, [`--work-tree=${root}`, 'check-ignore', '--', path + '/'], signal);
     } catch {
       signal?.throwIfAborted();
       continue;
     }
     // Single force preserves nested repositories. The explicit ignored path
     // and -X also let Git protect any tracked or unignored entries.
-    const removed = await git(root, ['--literal-pathspecs', 'clean', '-fdX', '--', path], undefined, GIT_REMOVE_NO_TIMEOUT);
+    const removed = await git(
+      root,
+      [`--work-tree=${root}`, '--literal-pathspecs', 'clean', '-fdX', '--', path],
+      undefined,
+      GIT_REMOVE_NO_TIMEOUT,
+    );
     reclaimed ||= removed.length > 0;
   }
   return reclaimed;
@@ -562,7 +602,7 @@ async function remove(
   if (current.identity.dev !== lane.identity.dev || current.identity.ino !== lane.identity.ino) {
     return { kept: 'changed', detail: 'worktree directory was replaced' };
   }
-  if ((await lastActivity(lane.root, metadata)) !== candidate.diskActiveAt) {
+  if ((await lastActivity(lane.root, metadata, candidate.reclaim)).stamp !== candidate.diskActivityStamp) {
     return { kept: 'changed', detail: 'used during inspection' };
   }
   if (await present(join(metadata, 'locked'))) return { kept: 'locked' };
@@ -582,7 +622,7 @@ async function remove(
       }
       const status = await git(
         lane.root,
-        ['status', '--porcelain', '-z', '--untracked-files=normal', '--ignore-submodules=none'],
+        [`--work-tree=${lane.root}`, 'status', '--porcelain', '-z', '--untracked-files=normal', '--ignore-submodules=none'],
         signal,
       );
       if (status) return { kept: 'dirty', detail: describeChanges(status) };
@@ -642,15 +682,15 @@ export async function retireStaleWorktrees(
           continue;
         }
         const metadata = join(lane.commonGitDir, 'worktrees', name);
-        const diskActiveAt = await lastActivity(lane.root, metadata);
+        const reclaim = pressure;
+        const diskActivity = await lastActivity(lane.root, metadata, reclaim);
         const usedAt = options.activity?.lastUsed(source.workspaceId, name);
-        const activeAt = Math.max(diskActiveAt, usedAt ?? 0);
-        const reclaim = now - activeAt < idleMs;
-        if (reclaim && (!pressure || now - activeAt < DAY_MS)) {
+        const activeAt = Math.max(diskActivity.activeAt, usedAt ?? 0);
+        if (now - activeAt < (reclaim ? DAY_MS : idleMs)) {
           keep(source, name, 'recent');
           continue;
         }
-        candidates.push({ source, name, lane, metadata, diskActiveAt, usedAt, activeAt, reclaim });
+        candidates.push({ source, name, lane, metadata, diskActivityStamp: diskActivity.stamp, usedAt, activeAt, reclaim });
       }
     } catch (error) {
       signal?.throwIfAborted();

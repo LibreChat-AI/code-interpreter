@@ -1083,8 +1083,11 @@ about 4.1 GiB`; set `LIBRECHAT_CODE_LOG_LEVEL=debug` to log every kept worktree
 and its reason.
 
 On Linux, a pass also reclaims ignored dependency and build directories while
-the checkout filesystem is at least 85% full. It considers worktrees idle for
-at least a day that otherwise satisfy the safety checks above. This stage keeps
+the checkout filesystem is at least 85% full. For that pass, it considers
+worktrees idle for at least a day that otherwise satisfy the safety checks
+above. It uses the latest recorded HEAD reflog event instead of the reflog or
+metadata directory mtime, which background Git maintenance can refresh. The
+pressure pass keeps
 the worktree, branch, Git metadata and files outside the generated directories.
 It skips symlinked directories and any directory containing a mount. Git keeps
 tracked files, unignored files and nested repositories. Reinstall dependencies
