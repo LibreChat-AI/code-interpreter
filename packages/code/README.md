@@ -983,6 +983,21 @@ Git checks the worktree in the sandbox. If Git removes the checkout but hits a
 read-only metadata mount, the worker finishes removing the verified leftover
 files while holding the lane reservation.
 
+Other forms cannot finish there. A chained `git worktree remove … && git
+worktree prune`, or a `git worktree add -b <branch> … origin/<base>` that
+records upstream tracking in `.git/config`, fails on the read-only mount. When
+a command exits non-zero with `Device or resource busy` on a `.git/worktrees`
+path, or cannot write or lock a `.git` config file, the worker appends a
+`Hint:` line to stderr. It names the supported way: `remove_worktree` or
+`create_worktree` where the workspace offers them, the standalone removal
+above where the worker finishes it, or `--no-track`. A lane command that fails
+to resolve Node modules, in a lane that has a `package.json` but no
+`node_modules`, gets a hint to install dependencies in the lane (with the
+command its lockfile implies) or to run from the checkout root. Nothing is
+installed automatically. Hints stay within the request's output budget. To make
+room, bytes are dropped from the head of stdout and then of stderr, and the
+result is marked truncated.
+
 Before admission the worker verifies, without running Git, that the directory
 is a real linked worktree of that checkout: no symlinks on the path, a `.git`
 file pointing at `<root>/.git/worktrees/<name>`, and metadata whose `commondir`
