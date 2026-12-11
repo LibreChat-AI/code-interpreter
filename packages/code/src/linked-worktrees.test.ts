@@ -508,3 +508,122 @@ test('Linux removal recovers only the verified metadata of a removed worktree', 
     });
   }
 });
+
+function failingPool(stderr: string) {
+  return {
+    async registerRoot() {},
+    async unregisterRoot() {},
+    async execute(request: WorkspaceToolRequest) {
+      return {
+        protocolVersion: 1,
+        operation: 'execute_command',
+        workspaceId: request.workspaceId,
+        exitCode: 1,
+        stdout: '',
+        stderr,
+        truncated: false,
+        timedOut: false,
+      };
+    },
+  } as unknown as NativeWorkspaceCommandPool;
+}
+
+test('a chained root worktree removal that hits read-only metadata is pointed at the supported form', async (t) => {
+  const { parent, root } = await checkout();
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  const stderr = `error: failed to delete '${join(root, '.git', 'worktrees', 'task-a')}': Device or resource busy\n`;
+  const local = await LocalWorkspaceTools.create({
+    repositoryInstructions: false,
+    workspaces: [{ id: 'repo', root, writable: true }],
+  });
+  const commands: string[] = [];
+  const tools = new LinkedWorktreeWorkspaceTools({
+    delegate: {
+      capabilities: local.capabilities,
+      async execute(request) {
+        assert.equal(request.operation, 'execute_command');
+        commands.push(request.command);
+        return {
+          operation: 'execute_command',
+          protocolVersion: 1,
+          workspaceId: 'repo',
+          exitCode: request.command === 'git status' ? 0 : 255,
+          stdout: '',
+          stderr,
+          truncated: false,
+          timedOut: false,
+        };
+      },
+    },
+    sources: new Map([['repo', {
+      root,
+      command: { workspaceRoot: root },
+      repositoryInstructions: false,
+      writable: true,
+    }]]),
+  });
+  const request = {
+    protocolVersion: 1 as const,
+    operation: 'execute_command' as const,
+    workspaceId: 'repo',
+  };
+
+  const result = await tools.execute({
+    ...request,
+    command: 'git worktree remove .worktrees/task-a && git worktree prune',
+  });
+  assert.deepEqual(commands, ['git worktree remove .worktrees/task-a && git worktree prune']);
+  assert.equal(result.operation, 'execute_command');
+  assert.equal(result.exitCode, 255);
+  assert.ok(result.stderr.startsWith(stderr));
+  assert.match(result.stderr, /\nHint: Git metadata under \.git is read-only inside this sandbox/);
+  assert.doesNotMatch(result.stderr, /remove_worktree/, 'this workspace offers no lifecycle operations');
+  if (process.platform === 'linux') {
+    assert.match(result.stderr, /run git worktree remove \.worktrees\/<name> as a command of its own/);
+  } else {
+    assert.match(result.stderr, /Linked worktrees cannot be removed from this workspace/);
+  }
+
+  // The same text from a command that succeeded is not a failure to explain.
+  const passed = await tools.execute({ ...request, command: 'git status' });
+  assert.equal(passed.operation === 'execute_command' && passed.stderr, stderr);
+
+  // A conversation worktree has no lanes to point at.
+  const instance = await tools.execute({
+    ...request,
+    workspaceInstanceId: 'conversation-1',
+    command: 'git worktree prune',
+  });
+  assert.equal(instance.operation === 'execute_command' && instance.stderr, stderr);
+});
+
+test('a lane command that cannot resolve modules is told the lane has no dependencies', async (t) => {
+  const { parent, root } = await checkout();
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  const laneRoot = join(root, '.worktrees', 'task-a');
+  await writeFile(join(laneRoot, 'package.json'), '{}');
+  await writeFile(join(laneRoot, 'package-lock.json'), '{}');
+  const stderr = "Error: Cannot find module 'jest'\n";
+  const tools = await laneTools(root, failingPool(stderr));
+  const request = {
+    protocolVersion: 1 as const,
+    operation: 'execute_command' as const,
+    workspaceId: 'repo',
+    worktree: 'task-a',
+    command: 'npm test',
+  };
+
+  const result = await tools.execute(request);
+  assert.equal(result.operation, 'execute_command');
+  assert.equal(result.workspaceId, 'repo');
+  assert.equal(
+    result.stderr,
+    `${stderr}Hint: this lane (.worktrees/task-a) has no node_modules. Linked worktrees do not share the ` +
+      'checkout\'s installed dependencies, so install them in the lane first (npm ci with cwd ' +
+      '.worktrees/task-a), or run the command from the checkout root.\n',
+  );
+
+  await mkdir(join(laneRoot, 'node_modules'));
+  const installed = await tools.execute(request);
+  assert.equal(installed.operation === 'execute_command' && installed.stderr, stderr);
+});

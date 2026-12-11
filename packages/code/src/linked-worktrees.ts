@@ -4,6 +4,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 
 import { lstat as rootedLstat, readdir, rmdir, unlink, withWorkspaceRoot } from './root-access.js';
 import { isValidLinkedWorktreeName, isWorkspaceToolRequest } from './protocol.js';
+import { hintCommandResult } from './command-hints.js';
 import {
   captureWorkspaceRootIdentity,
   matchesWorkspaceRoot,
@@ -11,6 +12,7 @@ import {
 import type { WorktreeLifecycle } from './worktree-lifecycle.js';
 import { LocalWorkspaceTools, WorkspaceToolError } from './workspace.js';
 
+import type { GitHintOptions, HintLane } from './command-hints.js';
 import type { NativeWorkspaceCommandPool } from './native-pool.js';
 import type { NativeProcessSandboxOptions } from './native-process.js';
 import type { WorkspaceRootIdentity } from './root-identity.js';
@@ -312,12 +314,7 @@ export class LinkedWorktreeWorkspaceTools implements WorkspaceToolExecutor, Link
     this.mutationFailuresAreAtomic = options.delegate.mutationFailuresAreAtomic;
     const base = options.delegate.capabilities;
     const lifecycle = ['create_worktree', 'remove_worktree'] as const;
-    const eligible = (id: string): boolean => {
-      const source = options.sources.get(id);
-      return options.lifecycle != null && options.commandPool != null &&
-        source?.writable === true && source.identity != null && source.command != null &&
-        source.lifecycleEligible !== false;
-    };
+    const eligible = (id: string): boolean => this.lifecycleEligible(id);
     const enabled = base.workspaces.some(({ id }) => eligible(id));
     this.capabilities = {
       ...base,
@@ -335,6 +332,29 @@ export class LinkedWorktreeWorkspaceTools implements WorkspaceToolExecutor, Link
           : {}),
       })),
     };
+  }
+
+  /** Whether this workspace offers `create_worktree` and `remove_worktree`. */
+  private lifecycleEligible(id: string): boolean {
+    const source = this.options.sources.get(id);
+    return this.options.lifecycle != null && this.options.commandPool != null &&
+      source?.writable === true && source.identity != null && source.command != null &&
+      source.lifecycleEligible !== false;
+  }
+
+  /** Point a failed command at the supported lane workflow, matched to what this workspace offers. */
+  private async hinted(
+    request: WorkspaceExecuteCommandRequest,
+    result: WorkspaceToolResult,
+    lane?: HintLane,
+  ): Promise<WorkspaceToolResult> {
+    if (result.operation !== 'execute_command') return result;
+    const source = this.options.sources.get(request.workspaceId);
+    const options: GitHintOptions = {
+      lifecycle: this.lifecycleEligible(request.workspaceId),
+      standaloneRemoval: process.platform === 'linux' && source?.writable === true && source.command != null,
+    };
+    return await hintCommandResult(request, result, options, lane);
   }
 
   private async resolveLane(
@@ -704,11 +724,15 @@ export class LinkedWorktreeWorkspaceTools implements WorkspaceToolExecutor, Link
       if (source?.writable && source.command && name) {
         return await this.remove(request, source, name, signal, context);
       }
-      return await this.inCheckout(
+      const result = await this.inCheckout(
         request.workspaceId,
         () => this.options.delegate.execute(request, signal, context),
         signal,
       );
+      // Conversation worktrees have no lanes, so lane advice does not apply there.
+      return source && request.operation === 'execute_command' && request.workspaceInstanceId == null
+        ? await this.hinted(request, result)
+        : result;
     }
     if (request.operation === 'execute_command' && request.environmentAction) {
       throw rejected('Environment action was not resolved by this worker');
@@ -723,10 +747,10 @@ export class LinkedWorktreeWorkspaceTools implements WorkspaceToolExecutor, Link
       const laneRequest = { ...baseRequest, workspaceId: internalId } as WorkspaceToolRequest;
       if (request.operation === 'execute_command') {
         const pool = await this.registerCommandRoot(internalId, lane, source);
-        return publicResult(
+        return await this.hinted(request, publicResult(
           await pool.execute(laneRequest as WorkspaceExecuteCommandRequest, signal, context),
           request.workspaceId,
-        );
+        ), { root: lane.root, worktree });
       }
       const executor = await this.fileExecutor(internalId, lane, source);
       return publicResult(await executor.execute(laneRequest, signal), request.workspaceId);
