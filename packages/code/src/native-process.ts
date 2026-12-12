@@ -355,6 +355,7 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
       programmaticFileUpstream,
       linkedWorktree,
       resources,
+      commandResources,
     } = this.options;
     await this.rpc(
       'prepare',
@@ -370,6 +371,7 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
           programmaticFileUpstream,
           linkedWorktree,
           resources,
+          commandResources,
           variables: this.options.maskedEnvironment?.variables,
         },
       },

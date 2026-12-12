@@ -35,7 +35,7 @@ import {
 import { restoreScratchTraversal } from './native-scratch.js';
 import { browserSetupAttemptPath, browserSetupProtectedPaths } from './browser-setup.js';
 import { WorkspaceToolError } from './workspace.js';
-import { isWorkspaceToolResult } from './protocol.js';
+import { isWorkspaceCommandResources, isWorkspaceToolResult } from './protocol.js';
 import {
   GITHUB_ALLOWED_DOMAINS,
   gitHubCommandCredentialEnvironment,
@@ -1489,24 +1489,23 @@ test('executes in the canonical workspace and bounds aggregate output', async t 
   });
 
   assert.equal(sandbox.mutationFailuresAreAtomic, true);
-  assert.deepEqual(
-    await sandbox.execute({
-      ...request,
-      command: "printf '1234567890'; printf 'abcdefghij' >&2",
-      cwd: 'src',
-      maxOutputBytes: 12,
-    }),
-    {
-      protocolVersion: 1,
-      operation: 'execute_command',
-      workspaceId: 'primary',
-      exitCode: 0,
-      stdout: '123890',
-      stderr: 'abchij',
-      truncated: true,
-      timedOut: false,
-    },
-  );
+  const { resources, ...result } = await sandbox.execute({
+    ...request,
+    command: "printf '1234567890'; printf 'abcdefghij' >&2",
+    cwd: 'src',
+    maxOutputBytes: 12,
+  });
+  assert.deepEqual(result, {
+    protocolVersion: 1,
+    operation: 'execute_command',
+    workspaceId: 'primary',
+    exitCode: 0,
+    stdout: '123890',
+    stderr: 'abchij',
+    truncated: true,
+    timedOut: false,
+  });
+  assert.equal(isWorkspaceCommandResources(resources), true);
 });
 
 test('retains real command summaries on both streams under the legacy combined budget', async t => {

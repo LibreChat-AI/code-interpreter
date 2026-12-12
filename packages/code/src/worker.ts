@@ -2298,6 +2298,14 @@ export class BridgeWorker {
           const { laneGit: _laneGit, ...compatiblePayload } = payload;
           payload = compatiblePayload;
         }
+        if (
+          workspaceRequest.operation === 'execute_command' &&
+          !advertised.commandResultFeatures?.includes('resources') &&
+          'resources' in payload
+        ) {
+          const { resources: _resources, ...compatiblePayload } = payload;
+          payload = compatiblePayload;
+        }
         workspaceMutationApplied = isMutation;
         if (isMutation && !isWorkspaceToolResult(workspaceRequest, payload)) {
           throw new BridgeProtocolError(
@@ -3079,6 +3087,18 @@ export class BridgeWorker {
           ) {
             /** A replica that predates the added code can still serve this settlement. */
             settlement = { ...settlement, errorCode: legacyErrorCode };
+            continue;
+          }
+          if (
+            settlement.status === 'fulfilled' &&
+            assignment.executionKind === 'workspace_tool' &&
+            'resources' in settlement.result &&
+            error instanceof BridgeProtocolError &&
+            error.status === 400
+          ) {
+            /** A replica that predates the field can still accept the result without it. */
+            const { resources: _resources, ...result } = settlement.result;
+            settlement = { ...settlement, result };
             continue;
           }
           if (

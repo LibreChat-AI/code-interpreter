@@ -237,7 +237,13 @@ export class LaneGitWorkspaceTools implements WorkspaceToolExecutor {
     this.mutationFailuresAreAtomic = options.delegate.mutationFailuresAreAtomic;
     const base = options.delegate.capabilities;
     this.capabilities = base.operations.includes('execute_command')
-      ? { ...base, commandResultFeatures: ['lane_git'] }
+      ? {
+          ...base,
+          commandResultFeatures: [
+            'lane_git',
+            ...(base.commandResultFeatures ?? []).filter((feature) => feature !== 'lane_git'),
+          ],
+        }
       : base;
   }
 

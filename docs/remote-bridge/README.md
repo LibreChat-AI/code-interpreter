@@ -373,6 +373,13 @@ execution.
   only above one slot (`CODEAPI_BRIDGE_DETACHED_COMMANDS=false` opts out) and
   refuses the field for a worker that does not advertise
   `commandFeatures: ['detached']`.
+- An `execute_command` result may carry `resources`: `durationMs`, `cpuMs`,
+  `peakMemoryBytes` and `oomKilled`, each optional and omitted when the worker
+  cannot measure it. Code API offers it as the `resources` command result
+  feature (`CODEAPI_BRIDGE_COMMAND_RESOURCES=false` opts out), drops it without
+  failing the result when the worker did not advertise it or it is malformed,
+  logs it on the completion line, and returns it only to a caller that sends
+  `X-LibreChat-Workspace-Result-Features: resources`.
 - Workspace tool admission waits for capacity up to 30 seconds without a
   `X-LibreChat-Workspace-Queue-Wait-Ms` header. A caller can advertise a longer
   per-request allowance, bounded by five minutes and any server queue ceiling.

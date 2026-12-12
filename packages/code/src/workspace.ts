@@ -171,6 +171,8 @@ export interface SandboxWorkspaceToolsOptions {
   programmaticLanguages?: BridgeWorkspaceToolCapabilities['programmaticLanguages'];
   /** Command request features the command sandbox itself can honor. */
   commandFeatures?: BridgeWorkspaceToolCapabilities['commandFeatures'];
+  /** Command result fields the command sandbox itself produces. */
+  commandResultFeatures?: BridgeWorkspaceToolCapabilities['commandResultFeatures'];
 }
 
 const MAX_SEARCH_CANDIDATE_BYTES = 1024 * 1024;
@@ -2658,6 +2660,9 @@ export class SandboxWorkspaceTools implements WorkspaceToolExecutor {
         : {}),
       ...(options.commandFeatures?.length
         ? { commandFeatures: [...options.commandFeatures] }
+        : {}),
+      ...(options.commandResultFeatures?.length
+        ? { commandResultFeatures: [...options.commandResultFeatures] }
         : {}),
       ...(options.programmaticLanguages?.length
         ? { programmaticLanguages: [...options.programmaticLanguages] }

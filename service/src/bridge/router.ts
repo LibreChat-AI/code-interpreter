@@ -630,8 +630,13 @@ router.post(
         supportedWorkspaceEditFileModes: ['single', 'batch'],
         supportedWorkspaceEditFileFeatures: [...WORKSPACE_EDIT_FILE_FEATURES],
         supportedWorkspaceListFileFeatures: ['after_path'],
-        ...(options.store.laneGitEnabled
-          ? { supportedWorkspaceCommandResultFeatures: ['lane_git'] }
+        ...(options.store.laneGitEnabled || options.store.commandResourcesEnabled
+          ? {
+            supportedWorkspaceCommandResultFeatures: [
+              ...(options.store.laneGitEnabled ? ['lane_git' as const] : []),
+              ...(options.store.commandResourcesEnabled ? ['resources' as const] : []),
+            ],
+          }
           : {}),
         ...(options.store.detachedCommandsOffered
           ? { supportedWorkspaceCommandFeatures: ['detached'] }

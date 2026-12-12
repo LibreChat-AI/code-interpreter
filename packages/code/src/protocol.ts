@@ -404,8 +404,23 @@ export function boundedHead(value: unknown): string | null {
 }
 
 export type WorkspaceListFileFeature = 'after_path';
-/** `lane_git`: `execute_command` results may carry `laneGit`. Sent only when Code API echoes it. */
-export type WorkspaceCommandResultFeature = 'lane_git';
+const WORKSPACE_COMMAND_RESULT_FEATURES = ['lane_git', 'resources'] as const;
+/**
+ * `lane_git`: `execute_command` results may carry `laneGit`. `resources`: they may carry
+ * `resources`. Each is sent only when Code API echoes it.
+ */
+export type WorkspaceCommandResultFeature = (typeof WORKSPACE_COMMAND_RESULT_FEATURES)[number];
+const commandResultFeatures = new Set<unknown>(WORKSPACE_COMMAND_RESULT_FEATURES);
+
+/** A non-empty list of known command result features, each at most once. */
+function areWorkspaceCommandResultFeatures(value: unknown): value is WorkspaceCommandResultFeature[] {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every((feature) => commandResultFeatures.has(feature)) &&
+    new Set(value).size === value.length
+  );
+}
 /** `detached`: `execute_command` requests may carry `detached`. Sent only when Code API offers it. */
 export type WorkspaceCommandFeature = 'detached';
 
@@ -427,6 +442,49 @@ export function isWorkspaceLaneGit(value: unknown): value is WorkspaceLaneGit {
     keys.includes('head') &&
     (state.branch === null || (state.branch !== undefined && boundedBranch(state.branch) === state.branch)) &&
     (state.head === null || (state.head !== undefined && boundedHead(state.head) === state.head))
+  );
+}
+
+/**
+ * What one command used on the worker. Every field is optional and is omitted when the host
+ * cannot measure it; nothing here is estimated. Numbers only: no paths, names or command text.
+ */
+export interface WorkspaceCommandResources {
+  /** Wall-clock milliseconds from spawn to exit. */
+  durationMs?: number;
+  /**
+   * User plus system CPU milliseconds of the command's process tree at its last sample: a lower
+   * bound. Linux only.
+   */
+  cpuMs?: number;
+  /**
+   * Highest sampled sum of resident memory across the command's process tree, in bytes. Shared
+   * pages count once per process, and a spike between samples is missed. Linux only.
+   */
+  peakMemoryBytes?: number;
+  /**
+   * True when the kernel's OOM killer ran while the command did and the command ended by a
+   * SIGKILL the worker did not send. False when the kernel killed nothing in that time. Omitted
+   * when the host has no OOM counter or the kill cannot be attributed to this command.
+   */
+  oomKilled?: boolean;
+}
+
+const WORKSPACE_COMMAND_RESOURCE_KEYS = new Set(['durationMs', 'cpuMs', 'peakMemoryBytes', 'oomKilled']);
+
+function isResourceCount(value: unknown): boolean {
+  return value === undefined || (Number.isSafeInteger(value) && Number(value) >= 0);
+}
+
+export function isWorkspaceCommandResources(value: unknown): value is WorkspaceCommandResources {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const resources = value as Record<string, unknown>;
+  return (
+    Object.keys(resources).every((key) => WORKSPACE_COMMAND_RESOURCE_KEYS.has(key) && resources[key] !== undefined) &&
+    isResourceCount(resources.durationMs) &&
+    isResourceCount(resources.cpuMs) &&
+    isResourceCount(resources.peakMemoryBytes) &&
+    (resources.oomKilled === undefined || typeof resources.oomKilled === 'boolean')
   );
 }
 export type WorkspaceProgrammaticLanguage = 'bash';
@@ -464,7 +522,7 @@ export interface BridgeWorkspaceToolCapabilities {
   editFileFeatures?: WorkspaceEditFileFeature[];
   /** Omitted by workers that cannot continue a bounded file listing. */
   listFileFeatures?: WorkspaceListFileFeature[];
-  /** Omitted by workers that do not report lane Git state on command results. */
+  /** Omitted by workers that add nothing to command results, such as lane Git state or resources. */
   commandResultFeatures?: WorkspaceCommandResultFeature[];
   /** Omitted by workers that cannot run a command without holding its worktree. */
   commandFeatures?: WorkspaceCommandFeature[];
@@ -724,6 +782,8 @@ export interface WorkspaceExecuteCommandResult {
   timedOut: boolean;
   /** Present only when `commandResultFeatures` negotiated `lane_git` and Git was readable. */
   laneGit?: WorkspaceLaneGit;
+  /** Present only when `commandResultFeatures` negotiated `resources`. */
+  resources?: WorkspaceCommandResources;
 }
 
 /** A stored object the caller owns, named exactly as Code API file storage names it. */
@@ -992,6 +1052,7 @@ const WORKSPACE_COMMAND_RESULT_KEYS = new Set([
   'truncated',
   'timedOut',
   'laneGit',
+  'resources',
 ]);
 const WORKSPACE_SEARCH_MATCH_KEYS = new Set(['path', 'line', 'column', 'text']);
 
@@ -2213,6 +2274,7 @@ export function isWorkspaceToolResult(
       typeof result.truncated === 'boolean' &&
       typeof result.timedOut === 'boolean' &&
       (result.laneGit === undefined || isWorkspaceLaneGit(result.laneGit)) &&
+      (result.resources === undefined || isWorkspaceCommandResources(result.resources)) &&
       (result.exitCode === null
         ? result.timedOut === true || result.signal !== undefined
         : result.timedOut === false && result.signal === undefined)
@@ -2339,10 +2401,8 @@ export function isValidBridgeWorkspaceToolCapabilities(
 
   if (
     capabilities.commandResultFeatures !== undefined &&
-    (!Array.isArray(capabilities.commandResultFeatures) ||
-      capabilities.commandResultFeatures.length !== 1 ||
-      !capabilities.operations.includes('execute_command') ||
-      capabilities.commandResultFeatures[0] !== 'lane_git')
+    (!areWorkspaceCommandResultFeatures(capabilities.commandResultFeatures) ||
+      !capabilities.operations.includes('execute_command'))
   ) {
     return false;
   }

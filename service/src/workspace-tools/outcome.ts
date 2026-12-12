@@ -1,15 +1,18 @@
 import type { RequestHandler, Response } from 'express';
-import type { BridgeCommandFailure, WorkspaceToolRequest } from '../../../packages/code/src/protocol';
+import type { BridgeCommandFailure, WorkspaceCommandResources, WorkspaceToolRequest } from '../../../packages/code/src/protocol';
 import type { StoredWorkspaceRequest } from './requests';
 import logger from '../logger';
 import { env } from '../config';
 import { hostedAppRequestHostname, hostedAppRuntimeIdFromHostname } from '../hosted-app/preview-access';
+import { commandResourceAttributes } from '../bridge/command-resources';
 
 interface WorkspaceToolOutcome {
   operation?: WorkspaceToolRequest['operation'];
   workerId?: string;
   errorCode?: string;
   commandFailure?: BridgeCommandFailure;
+  /** What a completed command used, as its worker measured it. */
+  resources?: WorkspaceCommandResources;
   deadlineBudgetMs?: number;
   dispatchDurationMs?: number;
   dispatchPending: boolean;
@@ -49,6 +52,7 @@ export function getWorkspaceToolOutcome(res: Response, route = '/workspace-tools
         outcome: finished ? 'completed' : 'disconnected',
         errorCode: outcome.errorCode ?? (finished ? earlyErrorCodes[res.statusCode] : undefined),
         commandFailure: outcome.commandFailure,
+        resources: outcome.resources,
         durationMs: Math.round(responseEndedAt - startedAt),
         dispatchDurationMs: outcome.dispatchDurationMs,
         deadlineBudgetMs: outcome.deadlineBudgetMs,
@@ -97,6 +101,7 @@ export function admissionTransitionAttributes(record: StoredWorkspaceRequest): R
     'codeapi.admission.wait_ms': Math.max(0, (record.admittedAtMs ?? Math.min(record.finishedAtMs ?? Date.now(), record.queueDeadlineAtMs)) - record.createdAtMs),
     'codeapi.admission.error_code': record.error?.code ?? '',
     ...commandFailureAttributes(record.error?.commandFailure),
+    ...commandResourceAttributes(record.result),
   };
 }
 
