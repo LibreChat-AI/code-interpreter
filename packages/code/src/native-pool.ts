@@ -1,4 +1,4 @@
-import { NativeProcessWorkspaceCommandSandbox } from './native-process.js';
+import { NativeExecutorStoppedError, NativeProcessWorkspaceCommandSandbox } from './native-process.js';
 import { WorkspaceToolError } from './workspace.js';
 import { commandFailureDiagnostic } from './command-diagnostics.js';
 import type { NativeProcessSandboxOptions } from './native-process.js';
@@ -298,7 +298,7 @@ export class NativeWorkspaceCommandPool {
       if (
         enteredExecutor &&
         error instanceof WorkspaceToolError &&
-        !error.mutationMayHaveCommitted
+        (!error.mutationMayHaveCommitted || error instanceof NativeExecutorStoppedError)
       ) {
         // Never retry the command here. Retire a failed executor only after
         // close succeeds, allowing a later assignment to create a fresh child.

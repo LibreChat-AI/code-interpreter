@@ -2,6 +2,7 @@ import { NativeSrtWorkspaceCommandSandbox, oomScoredSpawn, raiseOomScore } from 
 import { NativeWorkspaceProgrammaticExecutor } from './native-programmatic.js';
 import { WorkspaceToolError } from './workspace.js';
 import { commandFailureDiagnostic } from './command-diagnostics.js';
+import { adoptOrphans, reapAdoptedOrphans } from './process-tree.js';
 import type { NativeSrtWorkspaceCommandSandboxOptions } from './native-sandbox.js';
 import type {
   BridgeWorkspaceProgrammaticRequest,
@@ -30,6 +31,20 @@ if (!process.send) throw new Error('Native executor requires IPC');
 const EXECUTOR_OOM_SCORE_ADJ = 250;
 const COMMAND_OOM_SCORE_ADJ = 500;
 raiseOomScore(EXECUTOR_OOM_SCORE_ADJ);
+/** Lets the parent prove that a silent executor's command tree stopped (see `stopProcessTree`). */
+const commandTreeContained = adoptOrphans();
+/** Command leaders Node still owns and will reap itself. */
+const spawned = new Set<number>();
+const scoredSpawn = oomScoredSpawn(COMMAND_OOM_SCORE_ADJ);
+const spawnCommand: typeof scoredSpawn = (command, args, options) => {
+  const child = scoredSpawn(command, args, options);
+  const { pid } = child;
+  if (pid != null) {
+    spawned.add(pid);
+    child.once('exit', () => spawned.delete(pid));
+  }
+  return child;
+};
 function reply(message: object): void {
   if (!process.connected) return;
   try {
@@ -130,7 +145,7 @@ process.on('message', async (raw: unknown) => {
       programmaticFileUpstream = upstream;
       sandbox = new NativeSrtWorkspaceCommandSandbox({
         ...options,
-        spawnCommand: oomScoredSpawn(COMMAND_OOM_SCORE_ADJ),
+        spawnCommand,
         ...(variables
           ? {
               maskedEnvironment: {
@@ -146,6 +161,7 @@ process.on('message', async (raw: unknown) => {
           : {}),
       });
       await sandbox.prepare();
+      result = { commandTreeContained: await commandTreeContained };
     } else if (message.type === 'execute' && sandbox) {
       active = { id: message.id, controller: new AbortController() };
       credentials = message.credentials ?? {};
@@ -233,5 +249,6 @@ process.on('message', async (raw: unknown) => {
     credentials = {};
     wrappedCommand = undefined;
     busy = false;
+    if (await commandTreeContained) await reapAdoptedOrphans(spawned);
   }
 });
