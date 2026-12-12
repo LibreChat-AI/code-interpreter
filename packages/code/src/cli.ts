@@ -56,6 +56,8 @@ import { LINKED_WORKTREE_DIRECTORY, LinkedWorktreeWorkspaceTools, verifyLinkedWo
 import { WorktreeLifecycle } from './worktree-lifecycle.js';
 import { GitWorktreeManager } from './worktrees.js';
 import {
+  WORKTREE_BUILD_RECLAIM_INTERVAL_MS,
+  WORKTREE_BUILD_RECLAIM_PERCENT,
   WorktreeRetirementScheduler,
   worktreeRetirementSettings,
 } from './worktree-retirement.js';
@@ -1446,6 +1448,10 @@ async function run(
       ? new WorktreeRetirementScheduler({
           activity: linkedWorktreeTools,
           idleMs: worktreeRetirement.idleMs,
+          ...(process.platform === 'linux' && {
+            reclaimAtPercent: WORKTREE_BUILD_RECLAIM_PERCENT,
+            intervalMs: WORKTREE_BUILD_RECLAIM_INTERVAL_MS,
+          }),
           sources: retirementSources.map((root) => ({
             workspaceId: root.id,
             root: root.root,

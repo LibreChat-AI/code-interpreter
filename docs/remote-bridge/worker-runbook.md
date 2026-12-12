@@ -583,7 +583,7 @@ after an interrupted <operation> (…) without a restart`).
 Agents that create one linked worktree per task under `<checkout>/.worktrees/`
 leave each one behind with its own dependencies and build output. A worker with
 `--linked-worktree-lanes` retires stale ones automatically: two minutes after
-startup, every six hours, and before managed setup would be deferred for low
+startup, hourly on Linux (every six hours elsewhere), and before managed setup would be deferred for low
 space. Only verified linked worktrees in writable roots that are idle for seven
 days, clean, unlocked, outside any merge or rebase, unquarantined, and whose
 `HEAD` is on a remote-tracking ref or already in the default branch by content
@@ -594,6 +594,12 @@ fetches. Branches are kept; restore one with
 `git worktree add .worktrees/<name> <branch>`. The
 [worker package guide](../../packages/code/README.md#retiring-stale-linked-worktrees)
 lists every condition.
+
+At 85% filesystem usage on Linux, the worker can also reclaim ignored
+dependencies and build output from verified, clean, published worktrees idle
+for at least 24 hours. It reserves the lane during cleanup and keeps its
+checkout and Git history. This can free space before a worktree reaches the
+full retirement age.
 
 Each pass logs `worktree retirement: retired N, kept M (reason counts)`. To see
 why a particular worktree is kept, restart once with
