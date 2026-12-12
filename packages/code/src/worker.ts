@@ -10,6 +10,7 @@ import {
   bridgeWorkerPath,
   isBridgeWorkspaceProgrammaticRequest,
   isValidLinkedWorktreeName,
+  isWorkspaceCommandResources,
   isWorkspaceMutationOperation,
   isWorkspaceToolResult,
   readBridgeCommandFailure,
@@ -28,6 +29,7 @@ import { pendingMutationReason } from './workspace-guards.js';
 import type { CommandFailureEvent } from './command-diagnostics.js';
 
 import type {
+  WorkspaceCommandResources,
   WorkspaceCommandResultFeature,
   BridgeAssignment,
   BridgeCommandFailure,
@@ -2101,6 +2103,8 @@ export class BridgeWorker {
         executionController.abort();
       });
       let payload: object = {};
+      /** Sent beside the result, where a Code API replica that predates the field ignores it. */
+      let resources: WorkspaceCommandResources | undefined;
       if (assignment.executionKind === 'workspace_tool') {
         if (this.options.workspaceTools == null) {
           throw new BridgeProtocolError(
@@ -2298,13 +2302,15 @@ export class BridgeWorker {
           const { laneGit: _laneGit, ...compatiblePayload } = payload;
           payload = compatiblePayload;
         }
-        if (
-          workspaceRequest.operation === 'execute_command' &&
-          !advertised.commandResultFeatures?.includes('resources') &&
-          'resources' in payload
-        ) {
-          const { resources: _resources, ...compatiblePayload } = payload;
+        if (workspaceRequest.operation === 'execute_command' && 'resources' in payload) {
+          const { resources: measured, ...compatiblePayload } = payload;
           payload = compatiblePayload;
+          if (
+            advertised.commandResultFeatures?.includes('resources') &&
+            isWorkspaceCommandResources(measured)
+          ) {
+            resources = measured;
+          }
         }
         workspaceMutationApplied = isMutation;
         if (isMutation && !isWorkspaceToolResult(workspaceRequest, payload)) {
@@ -2496,6 +2502,7 @@ export class BridgeWorker {
         incarnationId: this.incarnationId,
         status: 'fulfilled',
         result: payload,
+        ...(resources === undefined ? {} : { resources }),
       };
     } catch (error) {
       let commandFailure: BridgeCommandFailure | undefined;
@@ -3087,18 +3094,6 @@ export class BridgeWorker {
           ) {
             /** A replica that predates the added code can still serve this settlement. */
             settlement = { ...settlement, errorCode: legacyErrorCode };
-            continue;
-          }
-          if (
-            settlement.status === 'fulfilled' &&
-            assignment.executionKind === 'workspace_tool' &&
-            'resources' in settlement.result &&
-            error instanceof BridgeProtocolError &&
-            error.status === 400
-          ) {
-            /** A replica that predates the field can still accept the result without it. */
-            const { resources: _resources, ...result } = settlement.result;
-            settlement = { ...settlement, result };
             continue;
           }
           if (

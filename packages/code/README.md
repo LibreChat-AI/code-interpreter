@@ -1298,10 +1298,10 @@ figures on its completion line either way. Set
 worker with `--no-command-resources` (`LIBRECHAT_CODE_COMMAND_RESOURCES=false`),
 to opt out; an opted-out worker does not measure at all. An older Code API never
 offers the feature, an older worker never advertises it and an older caller never
-asks for it, so any of the three can be upgraded first. While Code API replicas
-of both versions serve one worker, a replica that predates the field refuses a
-result that carries it, and the worker delivers that result again without
-`resources`.
+asks for it, so any of the three can be upgraded first. The worker sends the
+figures beside the result on its settlement, not inside it, so while Code API
+replicas of both versions serve one worker, a replica that predates the field
+still accepts the result and simply leaves the figures out.
 
 ## Reusing a prepared checkout
 

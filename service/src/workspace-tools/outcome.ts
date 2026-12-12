@@ -101,7 +101,7 @@ export function admissionTransitionAttributes(record: StoredWorkspaceRequest): R
     'codeapi.admission.wait_ms': Math.max(0, (record.admittedAtMs ?? Math.min(record.finishedAtMs ?? Date.now(), record.queueDeadlineAtMs)) - record.createdAtMs),
     'codeapi.admission.error_code': record.error?.code ?? '',
     ...commandFailureAttributes(record.error?.commandFailure),
-    ...commandResourceAttributes(record.result),
+    ...(record.state === 'completed' ? commandResourceAttributes(record.settlement) : {}),
   };
 }
 

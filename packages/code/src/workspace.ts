@@ -21,6 +21,7 @@ import {
   isWorkspaceImportFilePath,
   isValidBridgeWorkspaceToolCapabilities,
   isWorkspaceToolRequest,
+  isMeasuredWorkspaceToolResult,
   isWorkspaceToolResult,
   WORKSPACE_EDIT_FILE_FEATURES,
   workspaceEditRequestReportsMatches,
@@ -2736,7 +2737,7 @@ export class SandboxWorkspaceTools implements WorkspaceToolExecutor {
         true,
       );
     }
-    if (!isWorkspaceToolResult(request, result)) {
+    if (!isMeasuredWorkspaceToolResult(request, result)) {
       throw new WorkspaceToolError(
         'Sandboxed command returned an invalid result',
         'COMMAND_UNAVAILABLE',

@@ -782,7 +782,10 @@ export interface WorkspaceExecuteCommandResult {
   timedOut: boolean;
   /** Present only when `commandResultFeatures` negotiated `lane_git` and Git was readable. */
   laneGit?: WorkspaceLaneGit;
-  /** Present only when `commandResultFeatures` negotiated `resources`. */
+  /**
+   * What the command sandbox measured. The worker moves it onto the settlement before it
+   * settles, so a result sent to Code API never carries it and `isWorkspaceToolResult` refuses it.
+   */
   resources?: WorkspaceCommandResources;
 }
 
@@ -1052,7 +1055,6 @@ const WORKSPACE_COMMAND_RESULT_KEYS = new Set([
   'truncated',
   'timedOut',
   'laneGit',
-  'resources',
 ]);
 const WORKSPACE_SEARCH_MATCH_KEYS = new Set(['path', 'line', 'column', 'text']);
 
@@ -1243,6 +1245,12 @@ export interface BridgeFulfilledSettlement<TResult = object> {
   incarnationId: string;
   status: 'fulfilled';
   result: TResult;
+  /**
+   * What an `execute_command` used, when `commandResultFeatures` negotiated `resources`. It
+   * travels beside the result, not inside it: a Code API replica that predates the field keeps
+   * validating the result against its closed key set and ignores this.
+   */
+  resources?: WorkspaceCommandResources;
 }
 
 export interface BridgeRejectedSettlement {
@@ -2054,6 +2062,26 @@ export function isWorkspaceToolRequest(
   return false;
 }
 
+/**
+ * Whether a command sandbox handed the worker a valid result: a wire result that may also carry
+ * the `resources` the sandbox measured, which the worker moves onto the settlement.
+ */
+export function isMeasuredWorkspaceToolResult(
+  request: WorkspaceToolRequest,
+  value: unknown,
+): value is WorkspaceToolResult {
+  if (
+    request.operation !== 'execute_command' ||
+    typeof value !== 'object' ||
+    value === null ||
+    !('resources' in value)
+  ) {
+    return isWorkspaceToolResult(request, value);
+  }
+  const { resources, ...result } = value;
+  return isWorkspaceCommandResources(resources) && isWorkspaceToolResult(request, result);
+}
+
 export function isWorkspaceToolResult(
   request: WorkspaceToolRequest,
   value: unknown,
@@ -2274,7 +2302,6 @@ export function isWorkspaceToolResult(
       typeof result.truncated === 'boolean' &&
       typeof result.timedOut === 'boolean' &&
       (result.laneGit === undefined || isWorkspaceLaneGit(result.laneGit)) &&
-      (result.resources === undefined || isWorkspaceCommandResources(result.resources)) &&
       (result.exitCode === null
         ? result.timedOut === true || result.signal !== undefined
         : result.timedOut === false && result.signal === undefined)

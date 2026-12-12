@@ -32,9 +32,15 @@ import {
   WORKSPACE_RESULT_FEATURES_HEADER,
   callerAcceptsCommandResources,
   readCommandResources,
-  withoutCommandResources,
+  resultForCaller,
 } from '../bridge/command-resources';
-import type { RedisWorkspaceRequests } from './requests';
+import type { RedisWorkspaceRequests, WorkspaceRequestStatus } from './requests';
+
+/** A durable request's status as its caller receives it: resources move into the result, or are left out. */
+function statusForCaller(status: WorkspaceRequestStatus, acceptsResources: boolean): WorkspaceRequestStatus {
+  const { resources, ...rest } = status;
+  return rest.result === undefined ? rest : { ...rest, result: resultForCaller(rest.result, resources, acceptsResources) };
+}
 
 const MAX_WORKSPACE_QUEUE_WAIT_MS = 5 * 60_000;
 const DEFAULT_WORKSPACE_QUEUE_WAIT_MS = 30_000;
@@ -234,7 +240,7 @@ export function createWorkspaceToolsRouter(options: WorkspaceToolsRouterOptions)
             },
           }),
         });
-        res.status(202).json(acceptsResources ? status : { ...status, result: withoutCommandResources(status.result) });
+        res.status(202).json(statusForCaller(status, acceptsResources));
       } catch (error) {
         if (sendImportError(error)) return;
         if (error instanceof WorkspaceRequestConflict) {
@@ -316,8 +322,8 @@ export function createWorkspaceToolsRouter(options: WorkspaceToolsRouterOptions)
         });
         return;
       }
-      outcome.resources = readCommandResources(settlement.result);
-      res.status(200).json(acceptsResources ? settlement.result : withoutCommandResources(settlement.result));
+      outcome.resources = readCommandResources(settlement);
+      res.status(200).json(resultForCaller(settlement.result, outcome.resources, acceptsResources));
     } catch (error) {
       if (error instanceof BridgeStoreError) {
         outcome.errorCode = error.code;
@@ -358,9 +364,7 @@ export function createWorkspaceToolsRouter(options: WorkspaceToolsRouterOptions)
       ? await options.requests?.cancel(principal, req.params.requestId)
       : await options.requests?.get(principal, req.params.requestId);
     if (status == null) { res.status(404).json({ error: 'Workspace request not found' }); return; }
-    res.json(callerAcceptsCommandResources(req.header(WORKSPACE_RESULT_FEATURES_HEADER))
-      ? status
-      : { ...status, result: withoutCommandResources(status.result) });
+    res.json(statusForCaller(status, callerAcceptsCommandResources(req.header(WORKSPACE_RESULT_FEATURES_HEADER))));
   });
   router.get('/workspace-tools/requests/:requestId', requestStatus(false));
   router.delete('/workspace-tools/requests/:requestId', requestStatus(true));

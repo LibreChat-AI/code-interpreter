@@ -10,6 +10,7 @@ import { commandResourcesEnabled, meterCommand, readOomKills } from './command-r
 import { LaneGitWorkspaceTools } from './lane-git.js';
 import { NativeSrtWorkspaceCommandSandbox } from './native-sandbox.js';
 import {
+  isMeasuredWorkspaceToolResult,
   isValidBridgeWorkspaceToolCapabilities,
   isWorkspaceCommandResources,
   isWorkspaceToolResult,
@@ -195,9 +196,20 @@ test('only whole non-negative figures and a boolean are valid resources', () => 
   ]) {
     assert.equal(isWorkspaceCommandResources(invalid), false, JSON.stringify(invalid));
   }
+});
+
+test('resources are valid on what a sandbox hands the worker, never inside a result on the wire', () => {
   const result = { protocolVersion: 1, operation: 'execute_command', workspaceId: 'primary', exitCode: 0, stdout: '', stderr: '', truncated: false, timedOut: false };
-  assert.equal(isWorkspaceToolResult(commandRequest, { ...result, resources: { durationMs: 4 } }), true);
-  assert.equal(isWorkspaceToolResult(commandRequest, { ...result, resources: { durationMs: 4, path: '/home' } }), false);
+  assert.equal(isMeasuredWorkspaceToolResult(commandRequest, result), true);
+  assert.equal(isMeasuredWorkspaceToolResult(commandRequest, { ...result, resources: { durationMs: 4 } }), true);
+  assert.equal(isMeasuredWorkspaceToolResult(commandRequest, { ...result, resources: { durationMs: 4, note: 'x' } }), false);
+  assert.equal(isMeasuredWorkspaceToolResult(commandRequest, { ...result, resources: { durationMs: 4 }, other: 1 }), false);
+  assert.equal(isWorkspaceToolResult(commandRequest, result), true);
+  assert.equal(isWorkspaceToolResult(commandRequest, { ...result, resources: { durationMs: 4 } }), false);
+  const read = { protocolVersion: 1, operation: 'read_file', workspaceId: 'primary', path: 'a.txt' } as const;
+  const content = { ...read, content: '', startLine: 1, endLine: 1, truncated: false };
+  assert.equal(isMeasuredWorkspaceToolResult(read, content), true);
+  assert.equal(isMeasuredWorkspaceToolResult(read, { ...content, resources: { durationMs: 4 } }), false);
 });
 
 test('command result features are a non-empty set of known names on a worker that runs commands', () => {
@@ -299,7 +311,7 @@ async function sandbox(t: TestContext, options: { commandResources?: boolean; ca
 test('a sandboxed command reports its resources unless the worker opted out', { skip: process.platform === 'win32' }, async (t) => {
   const measured = await (await sandbox(t)).execute(commandRequest);
   assert.equal(measured.stdout, 'ok');
-  assert.equal(isWorkspaceToolResult(commandRequest, measured), true);
+  assert.equal(isMeasuredWorkspaceToolResult(commandRequest, measured), true);
   assert.ok(measured.resources?.durationMs != null && measured.resources.durationMs < 20_000);
   assert.equal('oomKilled' in (measured.resources ?? {}), linux && readOomKills() !== undefined);
   assert.notEqual(measured.resources?.oomKilled, true);
@@ -330,7 +342,7 @@ test('a command the kernel kills for memory is reported as an out-of-memory kill
   assert.equal(result.resources?.oomKilled, true);
   assert.ok(result.resources.peakMemoryBytes != null && result.resources.peakMemoryBytes > 4 * 1024 * 1024, JSON.stringify(result.resources));
   assert.ok(result.resources.peakMemoryBytes < 512 * 1024 * 1024, JSON.stringify(result.resources));
-  assert.equal(isWorkspaceToolResult(commandRequest, result), true);
+  assert.equal(isMeasuredWorkspaceToolResult(commandRequest, result), true);
 
   // The same cap leaves a command that stays within it alone.
   const within = await (await sandbox(t, { cap })).execute(commandRequest);
@@ -342,15 +354,18 @@ function quarantine() {
   return { async assertAvailable() {}, async arm() {}, async clear() {}, async quarantine() {} };
 }
 
+const plainResult = {
+  protocolVersion: 1, operation: 'execute_command', workspaceId: 'primary',
+  exitCode: 0, stdout: 'ok', stderr: '', truncated: false, timedOut: false,
+};
+
 /** Runs one command through a worker whose executor always measures, against a Code API offering `offered`. */
 async function settle(
   advertised: WorkspaceCommandResultFeature[] | undefined,
   offered: string[] | undefined,
-  options: { staleSettleReplica?: boolean } = {},
 ): Promise<{
   registrations: Array<{ commandResultFeatures?: string[] }>;
-  result: Record<string, unknown>;
-  attempts: Array<Record<string, unknown>>;
+  settlement: { status?: string; result?: Record<string, unknown>; resources?: unknown };
 }> {
   const executor: WorkspaceToolExecutor = {
     capabilities: {
@@ -373,8 +388,7 @@ async function settle(
     },
   };
   const registrations: Array<{ commandResultFeatures?: string[] }> = [];
-  const settlements: Array<{ status?: string; result?: Record<string, unknown> }> = [];
-  const attempts: Array<Record<string, unknown>> = [];
+  const settlements: Array<{ status?: string; result?: Record<string, unknown>; resources?: unknown }> = [];
   const worker = new BridgeWorker({
     codeApiUrl: 'https://code.example/v1',
     token: 'worker-secret',
@@ -399,13 +413,7 @@ async function settle(
           ...(offered ? { supportedWorkspaceCommandResultFeatures: offered } : {}),
         });
       }
-      if (url.endsWith('/settle')) {
-        attempts.push(body.result ?? {});
-        if (options.staleSettleReplica && 'resources' in (body.result ?? {})) {
-          return Response.json({ error: 'Invalid bridge settlement' }, { status: 400 });
-        }
-        settlements.push(body);
-      }
+      if (url.endsWith('/settle')) settlements.push(body);
       return Response.json({ protocolVersion: 1, accepted: true });
     },
   });
@@ -425,47 +433,37 @@ async function settle(
   });
   assert.equal(settlements.length, 1);
   assert.equal(settlements[0].status, 'fulfilled');
-  return { registrations, result: settlements[0].result ?? {}, attempts };
+  return { registrations, settlement: settlements[0] };
 }
 
 test('a new worker against a Code API that predates resources registers and settles without them', async () => {
   for (const offered of [undefined, ['lane_git']]) {
-    const { registrations, result } = await settle(['resources'], offered);
+    const { registrations, settlement } = await settle(['resources'], offered);
     assert.ok(registrations.length > 0);
     for (const registration of registrations) assert.equal('commandResultFeatures' in registration, false, JSON.stringify(offered));
-    assert.deepEqual(result, {
-      protocolVersion: 1, operation: 'execute_command', workspaceId: 'primary',
-      exitCode: 0, stdout: 'ok', stderr: '', truncated: false, timedOut: false,
-    });
+    assert.deepEqual(settlement.result, plainResult);
+    assert.equal('resources' in settlement, false);
   }
 });
 
 test('a worker that does not offer resources against a Code API that does settles without them', async () => {
   for (const advertised of [undefined, ['lane_git'] as WorkspaceCommandResultFeature[]]) {
-    const { registrations, result } = await settle(advertised, ['lane_git', 'resources']);
+    const { registrations, settlement } = await settle(advertised, ['lane_git', 'resources']);
     assert.deepEqual(registrations.at(-1)?.commandResultFeatures, advertised);
-    assert.equal(result.exitCode, 0);
-    assert.equal('resources' in result, false);
+    assert.deepEqual(settlement.result, plainResult);
+    assert.equal('resources' in settlement, false);
   }
 });
 
-test('a worker and a Code API that both know resources negotiate them and the result carries them', async () => {
-  const { registrations, result } = await settle(['resources'], ['lane_git', 'resources']);
+test('a worker and a Code API that both know resources negotiate them, and they travel beside a result any replica accepts', async () => {
+  const { registrations, settlement } = await settle(['resources'], ['lane_git', 'resources']);
   assert.deepEqual(registrations.at(-1)?.commandResultFeatures, ['resources']);
-  assert.equal(result.stdout, 'ok');
-  assert.equal(isWorkspaceCommandResources(result.resources), true);
-  assert.equal(typeof (result.resources as { durationMs?: number }).durationMs, 'number');
-  assert.equal(isWorkspaceToolResult(commandRequest, result), true);
-});
-
-test('a settlement refused by a Code API replica that predates resources is delivered without them', async () => {
-  const { result, attempts } = await settle(['resources'], ['resources'], { staleSettleReplica: true });
-  assert.equal(attempts.length, 2);
-  assert.equal(isWorkspaceCommandResources(attempts[0].resources), true);
-  assert.deepEqual(result, {
-    protocolVersion: 1, operation: 'execute_command', workspaceId: 'primary',
-    exitCode: 0, stdout: 'ok', stderr: '', truncated: false, timedOut: false,
-  });
+  assert.equal(isWorkspaceCommandResources(settlement.resources), true);
+  assert.equal(typeof (settlement.resources as { durationMs?: number }).durationMs, 'number');
+  // A replica that predates the field validates the result against its closed key set and ignores
+  // what is beside it, so the result itself must be exactly what it always was.
+  assert.deepEqual(settlement.result, plainResult);
+  assert.equal(isWorkspaceToolResult(commandRequest, settlement.result), true);
 });
 
 test('lane Git keeps the features of the tools it wraps and puts its own first', () => {

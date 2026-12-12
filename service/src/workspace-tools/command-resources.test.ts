@@ -75,7 +75,7 @@ test.each([
       async dispatchWorkspaceTool() {
         return {
           protocolVersion: 1, generation: 1, leaseToken: 'lease-token', incarnationId,
-          status: 'fulfilled', result: { ...commandResult, resources },
+          status: 'fulfilled', result: commandResult, resources,
         };
       },
     },
@@ -101,6 +101,29 @@ test('a command without resources is returned and logged as before', async () =>
         return {
           protocolVersion: 1, generation: 1, leaseToken: 'lease-token', incarnationId,
           status: 'fulfilled', result: commandResult,
+        };
+      },
+    },
+  });
+  const response = await fetch(`${url}/workspace-tools/execute`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', [WORKSPACE_RESULT_FEATURES_HEADER]: 'resources' },
+    body: JSON.stringify(command),
+  });
+  expect(await response.json()).toEqual(commandResult);
+  await logged.promise;
+  const attributes = logSpy.mock.calls[0].at(-1) as Record<string, unknown>;
+  expect(attributes.resources).toBeUndefined();
+});
+
+test('resources a replica stored without checking them are neither returned nor logged when malformed', async () => {
+  const url = await listen({
+    backend: 'remote-bridge', configuredWorkerId: workerId, dynamicWorkers: false,
+    store: {
+      async dispatchWorkspaceTool() {
+        return {
+          protocolVersion: 1, generation: 1, leaseToken: 'lease-token', incarnationId,
+          status: 'fulfilled', result: commandResult, resources: { durationMs: 'long', note: 'private' } as never,
         };
       },
     },
@@ -144,7 +167,7 @@ test('a durable command returns its resources only to a caller that names them, 
   await bridge.acknowledgeLease(workerId, incarnationId, assignment.assignmentId, assignment.generation, assignment.leaseToken);
   await bridge.settle(workerId, assignment.assignmentId, {
     protocolVersion: 1, incarnationId, generation: assignment.generation, leaseToken: assignment.leaseToken,
-    status: 'fulfilled', result: { ...commandResult, resources },
+    status: 'fulfilled', result: commandResult, resources,
   });
   await tick();
 
@@ -155,7 +178,12 @@ test('a durable command returns its resources only to a caller that names them, 
   const older = await status();
   expect(older.state).toBe('completed');
   expect(older.result).toEqual(commandResult);
-  expect((await status('resources')).result).toEqual({ ...commandResult, resources });
+  expect('resources' in older).toBe(false);
+  const newer = await status('resources');
+  expect(newer.result).toEqual({ ...commandResult, resources });
+  expect('resources' in newer).toBe(false);
+  // The stored result is the one a replica that predates the field serves, so it never holds them.
+  expect((await requests.get({ tenantId: 'tenant', userId: 'user' }, requestId))?.result).toEqual(commandResult);
 
   // Resubmitting the finished request answers with its status, under the same rule.
   const repeat = (accepts?: string): Promise<{ result?: Record<string, unknown> }> =>

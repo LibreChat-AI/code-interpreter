@@ -31,7 +31,7 @@ import type { BridgeWorkerBinding, RedisBridgePairingStore } from './pairing';
 import { credentialDigestKey, workerIdentityKey } from './pairing';
 import logger from '../logger';
 import { hasLaneGit, laneGitPolicy } from './lane-git';
-import { commandResourcesPolicy, hasCommandResources, withoutCommandResources } from './command-resources';
+import { commandResourcesDropReason, hasCommandResources, withoutCommandResources } from './command-resources';
 import { BridgeAdmissionQueue, durableAdmissionFence, durableQueuedClaimFence } from './admission';
 import type { DurableWorkspaceGuard } from './admission';
 import { BridgeWorkspaceSlots } from './slots';
@@ -499,20 +499,14 @@ function withoutLaneGit(settlement: AnyCodeBridgeSettlement): AnyCodeBridgeSettl
   return { ...settlement, result } as AnyCodeBridgeSettlement;
 }
 
-function withoutResources(settlement: AnyCodeBridgeSettlement): AnyCodeBridgeSettlement {
-  if (settlement.status !== 'fulfilled') return settlement;
-  return { ...settlement, result: withoutCommandResources(settlement.result) } as AnyCodeBridgeSettlement;
-}
-
-/** Every form a replica that dropped an optional command result field may have stored this settlement in. */
+/** Every form a replica that dropped an optional command field may have stored this settlement in. */
 function strippedVariants(settlement: AnyCodeBridgeSettlement): AnyCodeBridgeSettlement[] {
-  if (settlement.status !== 'fulfilled') return [];
-  const laneGit = hasLaneGit(settlement.result);
-  const resources = hasCommandResources(settlement.result);
+  const laneGit = settlement.status === 'fulfilled' && hasLaneGit(settlement.result);
+  const resources = hasCommandResources(settlement);
   return [
     ...(laneGit ? [withoutLaneGit(settlement)] : []),
-    ...(resources ? [withoutResources(settlement)] : []),
-    ...(laneGit && resources ? [withoutResources(withoutLaneGit(settlement))] : []),
+    ...(resources ? [withoutCommandResources(settlement)] : []),
+    ...(laneGit && resources ? [withoutCommandResources(withoutLaneGit(settlement))] : []),
   ];
 }
 
@@ -2562,30 +2556,30 @@ export class RedisBridgeStore {
     return withoutLaneGit(settlement);
   }
 
-  /** The optional `resources` gets the same treatment as `laneGit`: kept whole or dropped, never an error. */
+  /**
+   * The optional `resources` beside a result gets the same treatment as `laneGit` inside it: kept
+   * whole or dropped, never an error.
+   */
   private sanitizeCommandResources(
     assignmentId: string,
     settlement: AnyCodeBridgeSettlement,
     assignment: StoredAssignment,
     registration: RegisteredBridgeWorker | undefined,
   ): AnyCodeBridgeSettlement {
-    if (
-      settlement.status !== 'fulfilled' ||
-      !hasCommandResources(settlement.result) ||
-      assignment.executionKind !== 'workspace_tool' ||
-      (assignment.request as WorkspaceToolRequest).operation !== 'execute_command'
-    ) {
-      return settlement;
-    }
-    const { dropped } = commandResourcesPolicy({
-      result: settlement.result as unknown as Record<string, unknown>,
+    if (!hasCommandResources(settlement)) return settlement;
+    const dropped = commandResourcesDropReason({
+      resources: settlement.status === 'fulfilled' ? settlement.resources : undefined,
+      command:
+        settlement.status === 'fulfilled' &&
+        assignment.executionKind === 'workspace_tool' &&
+        (assignment.request as WorkspaceToolRequest).operation === 'execute_command',
       enabled: this.commandResourcesEnabled,
       advertised:
         registration?.capabilities.workspaceTools?.commandResultFeatures?.includes('resources') === true,
     });
     if (dropped === undefined) return settlement;
     logger.debug('Dropped resources from a command settlement', { reason: dropped, assignmentId });
-    return withoutResources(settlement);
+    return withoutCommandResources(settlement);
   }
 
   async cancelled(

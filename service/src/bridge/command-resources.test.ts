@@ -7,8 +7,10 @@ import { BRIDGE_PROTOCOL_VERSION } from '../../../packages/code/src/protocol';
 import {
   callerAcceptsCommandResources,
   commandResourceAttributes,
-  commandResourcesPolicy,
+  commandResourcesDropReason,
+  hasCommandResources,
   readCommandResources,
+  resultForCaller,
   withoutCommandResources,
 } from './command-resources';
 import { RedisBridgeStore } from './store';
@@ -70,8 +72,11 @@ function store(options: { resources?: boolean; laneGit?: boolean } = {}): RedisB
   );
 }
 
-/** Registers a worker, runs one command through the store, and returns what the caller receives. */
-async function run(opts: { enabled?: boolean; advertise: Feature[]; workerResult: Record<string, unknown> }) {
+/**
+ * Registers a worker, settles one command with `sent` beside its result, and returns what the
+ * dispatching replica receives.
+ */
+async function run(opts: { enabled?: boolean; advertise: Feature[]; sent?: unknown; workerResult?: Record<string, unknown> }) {
   const bridge = store({ resources: opts.enabled });
   await bridge.register({
     protocolVersion: BRIDGE_PROTOCOL_VERSION,
@@ -93,7 +98,8 @@ async function run(opts: { enabled?: boolean; advertise: Feature[]; workerResult
     leaseToken: assignment?.leaseToken ?? '',
     incarnationId,
     status: 'fulfilled',
-    result: opts.workerResult as never,
+    result: (opts.workerResult ?? commandResult()) as never,
+    ...('sent' in opts ? { resources: opts.sent as never } : {}),
   });
   // Read the durable copy before the dispatcher cleans it up; it must exist, or the
   // "not stored" assertions below would pass vacuously.
@@ -110,10 +116,11 @@ describe('resources on command settlements', () => {
   });
 
   for (const value of [resources, { durationMs: 12 }, { durationMs: 0, oomKilled: false }, {}]) {
-    test(`valid resources ${JSON.stringify(value)} from an advertising worker reach the caller unchanged`, async () => {
-      const { settlement } = await run({ advertise: ['resources'], workerResult: commandResult({ resources: value }) });
+    test(`valid resources ${JSON.stringify(value)} from an advertising worker are kept beside an unchanged result`, async () => {
+      const { settlement } = await run({ advertise: ['resources'], sent: value });
       expect(settlement.status).toBe('fulfilled');
-      expect(resultOf(settlement).resources).toEqual(value);
+      expect(readCommandResources(settlement)).toEqual(value);
+      expect(resultOf(settlement)).toEqual(commandResult());
     });
   }
 
@@ -128,50 +135,104 @@ describe('resources on command settlements', () => {
   ];
   for (const [name, value] of invalid) {
     test(`resources with ${name} are dropped and the command still completes`, async () => {
-      const { settlement, stored } = await run({ advertise: ['resources'], workerResult: commandResult({ resources: value }) });
+      const { settlement, stored } = await run({ advertise: ['resources'], sent: value });
       expect(settlement.status).toBe('fulfilled');
-      const result = resultOf(settlement);
-      expect('resources' in result).toBe(false);
-      expect(result.exitCode).toBe(137);
+      expect(hasCommandResources(settlement)).toBe(false);
+      expect(resultOf(settlement)).toEqual(commandResult());
       expect(stored).not.toContain('resources');
     });
   }
 
   test('resources from a worker that did not advertise them are stripped', async () => {
-    const { settlement, stored } = await run({ advertise: [], workerResult: commandResult({ resources }) });
+    const { settlement, stored } = await run({ advertise: [], sent: resources });
     expect(settlement.status).toBe('fulfilled');
-    expect('resources' in resultOf(settlement)).toBe(false);
+    expect(hasCommandResources(settlement)).toBe(false);
     expect(stored).not.toContain('resources');
   });
 
   test('resources are stripped when the deployment opted out, even from an advertising worker', async () => {
-    const { settlement, stored } = await run({ enabled: false, advertise: ['resources'], workerResult: commandResult({ resources }) });
+    const { settlement, stored } = await run({ enabled: false, advertise: ['resources'], sent: resources });
     expect(settlement.status).toBe('fulfilled');
-    expect('resources' in resultOf(settlement)).toBe(false);
+    expect(hasCommandResources(settlement)).toBe(false);
     expect(stored).not.toContain('resources');
+  });
+
+  test('resources inside the result are refused as an invalid result, as a replica that predates them refuses them', async () => {
+    const bridge = store();
+    await bridge.register({
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      workerId: 'measured-worker',
+      incarnationId,
+      capabilities: capabilities(['resources']),
+    });
+    const completion = bridge.dispatchWorkspaceTool({
+      workerId: 'measured-worker',
+      tenantId: 'tenant-1',
+      request,
+      deadlineAtMs: Date.now() + 5_000,
+      signal: new AbortController().signal,
+    });
+    const refused = completion.then(() => undefined, (error: unknown) => error);
+    const assignment = await bridge.lease('measured-worker', incarnationId, 1_000);
+    await bridge.settle('measured-worker', assignment?.assignmentId ?? '', {
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      generation: assignment?.generation ?? 0,
+      leaseToken: assignment?.leaseToken ?? '',
+      incarnationId,
+      status: 'fulfilled',
+      result: commandResult({ resources }) as never,
+    });
+    expect(await refused).toMatchObject({ code: 'RESULT_INVALID' });
   });
 
   test('an old worker without the field still registers and runs commands, with the setting on or off', async () => {
     for (const enabled of [true, false]) {
       for (const advertise of [[], ['lane_git']] as Feature[][]) {
-        const { settlement } = await run({ enabled, advertise, workerResult: commandResult() });
+        const { settlement } = await run({ enabled, advertise });
         expect(settlement.status).toBe('fulfilled');
         expect(resultOf(settlement)).toEqual(commandResult());
+        expect(hasCommandResources(settlement)).toBe(false);
         await redis.flushall();
       }
     }
   });
 
-  test('the policy never reports the value, only a fixed reason', () => {
-    const result = commandResult({ resources: { durationMs: 5, path: '/srv/private' } });
-    const outcome = commandResourcesPolicy({ result, enabled: true, advertised: true });
-    expect(outcome.dropped).toBe('invalid');
-    expect('resources' in outcome.result).toBe(false);
-    expect(commandResourcesPolicy({ result, enabled: false, advertised: true }).dropped).toBe('disabled');
-    expect(commandResourcesPolicy({ result, enabled: true, advertised: false }).dropped).toBe('not_advertised');
-    const kept = commandResourcesPolicy({ result: commandResult({ resources }), enabled: true, advertised: true });
-    expect(kept.dropped).toBeUndefined();
-    expect(kept.result.resources).toEqual(resources);
+  test('the reason a value is dropped is a fixed label, in a fixed order', () => {
+    const all = { resources, command: true, enabled: true, advertised: true };
+    expect(commandResourcesDropReason(all)).toBeUndefined();
+    expect(commandResourcesDropReason({ ...all, resources: { durationMs: 5, note: 'private' } })).toBe('invalid');
+    expect(commandResourcesDropReason({ ...all, advertised: false })).toBe('not_advertised');
+    expect(commandResourcesDropReason({ ...all, enabled: false, advertised: false })).toBe('disabled');
+    expect(commandResourcesDropReason({ ...all, command: false, enabled: false })).toBe('not_a_command');
+  });
+
+  test('resources on anything but a fulfilled command are dropped', async () => {
+    const bridge = store();
+    await bridge.register({
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      workerId: 'measured-worker',
+      incarnationId,
+      capabilities: capabilities(['resources']),
+    });
+    const read = { protocolVersion: BRIDGE_PROTOCOL_VERSION, operation: 'read_file' as const, workspaceId: 'primary', path: 'a.txt' };
+    const completion = bridge.dispatchWorkspaceTool({
+      workerId: 'measured-worker',
+      tenantId: 'tenant-1',
+      request: read,
+      deadlineAtMs: Date.now() + 5_000,
+      signal: new AbortController().signal,
+    });
+    const assignment = await bridge.lease('measured-worker', incarnationId, 1_000);
+    await bridge.settle('measured-worker', assignment?.assignmentId ?? '', {
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      generation: assignment?.generation ?? 0,
+      leaseToken: assignment?.leaseToken ?? '',
+      incarnationId,
+      status: 'fulfilled',
+      result: { ...read, content: '', startLine: 1, endLine: 1, truncated: false } as never,
+      resources: resources as never,
+    });
+    expect(hasCommandResources(await completion)).toBe(false);
   });
 });
 
@@ -211,13 +272,14 @@ describe('retried settlements across replicas that disagree on a setting', () =>
           leaseToken: assignment?.leaseToken ?? '',
           incarnationId,
           status: 'fulfilled' as const,
-          result: commandResult({ laneGit: { branch: 'main', head }, resources }) as never,
+          result: commandResult({ laneGit: { branch: 'main', head } }) as never,
+          resources,
         };
         await a.settle('measured-worker', assignment?.assignmentId ?? '', settlement);
         await expect(b.settle('measured-worker', assignment?.assignmentId ?? '', settlement)).resolves.toBeUndefined();
-        const delivered = resultOf(await completion);
-        expect('resources' in delivered).toBe(first.resources);
-        expect('laneGit' in delivered).toBe(first.laneGit);
+        const delivered = await completion;
+        expect(hasCommandResources(delivered)).toBe(first.resources);
+        expect('laneGit' in resultOf(delivered)).toBe(first.laneGit);
       });
     }
   }
@@ -239,17 +301,21 @@ describe('retried settlements across replicas that disagree on a setting', () =>
     });
     completion.catch(() => undefined);
     const assignment = await bridge.lease('measured-worker', incarnationId, 1_000);
-    const settlement = (result: Record<string, unknown>) => ({
+    const settlement = (result: Record<string, unknown>, sent: Record<string, unknown>) => ({
       protocolVersion: BRIDGE_PROTOCOL_VERSION,
       generation: assignment?.generation ?? 0,
       leaseToken: assignment?.leaseToken ?? '',
       incarnationId,
       status: 'fulfilled' as const,
       result: result as never,
+      resources: sent,
     });
-    await bridge.settle('measured-worker', assignment?.assignmentId ?? '', settlement(commandResult({ resources })));
+    await bridge.settle('measured-worker', assignment?.assignmentId ?? '', settlement(commandResult(), resources));
     await expect(
-      bridge.settle('measured-worker', assignment?.assignmentId ?? '', settlement(commandResult({ resources, stdout: 'changed' }))),
+      bridge.settle('measured-worker', assignment?.assignmentId ?? '', settlement(commandResult({ stdout: 'changed' }), resources)),
+    ).rejects.toMatchObject({ code: 'ASSIGNMENT_FENCED' });
+    await expect(
+      bridge.settle('measured-worker', assignment?.assignmentId ?? '', settlement(commandResult(), { ...resources, durationMs: 1 })),
     ).rejects.toMatchObject({ code: 'ASSIGNMENT_FENCED' });
     await completion;
   });
@@ -265,27 +331,38 @@ describe('what a caller receives', () => {
     }
   });
 
-  test('removing resources leaves every other field and a result without them alone', () => {
-    const plain = commandResult();
+  const settled = (sent?: unknown) => ({ status: 'fulfilled', result: commandResult(), ...(sent === undefined ? {} : { resources: sent }) });
+
+  test('removing resources leaves every other field and a settlement without them alone', () => {
+    const plain = settled();
     expect(withoutCommandResources(plain)).toBe(plain);
-    expect(withoutCommandResources(commandResult({ resources }))).toEqual(plain);
+    expect(withoutCommandResources(settled(resources))).toEqual(plain);
     expect(withoutCommandResources(undefined)).toBeUndefined();
   });
 
-  test('only valid resources are read for logs, as flat attributes', () => {
-    expect(readCommandResources(commandResult({ resources }))).toEqual(resources);
-    expect(readCommandResources(commandResult({ resources: { durationMs: 'long' } }))).toBeUndefined();
+  test('the result carries resources only for a caller that accepts them', () => {
+    const result = commandResult();
+    expect(resultForCaller(result, resources, true)).toEqual({ ...result, resources } as typeof result);
+    expect(resultForCaller(result, resources, false)).toBe(result);
+    expect(resultForCaller(result, undefined, true)).toBe(result);
+  });
+
+  test('only valid resources are read, whichever replica stored the settlement, and logged as flat attributes', () => {
+    expect(readCommandResources(settled(resources))).toEqual(resources);
+    expect(readCommandResources(settled({ durationMs: 'long' }))).toBeUndefined();
+    expect(readCommandResources(settled({ durationMs: 5, note: 'private' }))).toBeUndefined();
+    expect(readCommandResources(settled())).toBeUndefined();
     expect(readCommandResources(undefined)).toBeUndefined();
-    expect(commandResourceAttributes(commandResult({ resources }))).toEqual({
+    expect(commandResourceAttributes(settled(resources))).toEqual({
       'codeapi.command.duration_ms': 1840,
       'codeapi.command.cpu_ms': 1210,
       'codeapi.command.peak_memory_bytes': 3_328_599_654,
       'codeapi.command.oom_killed': true,
     });
-    expect(commandResourceAttributes(commandResult({ resources: { durationMs: 9, oomKilled: false } }))).toEqual({
+    expect(commandResourceAttributes(settled({ durationMs: 9, oomKilled: false }))).toEqual({
       'codeapi.command.duration_ms': 9,
       'codeapi.command.oom_killed': false,
     });
-    expect(commandResourceAttributes(commandResult())).toEqual({});
+    expect(commandResourceAttributes(settled())).toEqual({});
   });
 });
