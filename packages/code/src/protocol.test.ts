@@ -1054,6 +1054,11 @@ test('bridge artifact policy and media types match the hardened gateway contract
   assert.equal(bridgeArtifactMediaType('preview.png'), 'image/png');
   assert.equal(bridgeArtifactMediaType('reports/result.json'), 'application/json');
   assert.equal(bridgeArtifactMediaType('Dockerfile'), 'application/octet-stream');
+  assert.equal(isSupportedBridgeArtifactName('models/process.bpmn'), true);
+  assert.equal(isSupportedBridgeArtifactName('rules.DMN'), true);
+  assert.equal(bridgeArtifactMediaType('models/process.bpmn'), 'application/xml');
+  assert.equal(bridgeArtifactMediaType('graph.gv'), 'text/vnd.graphviz');
+  assert.equal(bridgeArtifactMediaType('classes.puml'), 'text/plain');
 });
 
 test('linked-worktree lanes nest beneath their checkout key and conflict only with it', () => {
