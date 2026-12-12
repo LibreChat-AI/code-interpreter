@@ -434,6 +434,14 @@ stalls past the 60 s registration while it reclaims memory no longer quarantines
 the lanes that were running: the worker registers again and re-sends the
 results Code API refused because the registration had expired.
 
+A native executor that stops answering at its command deadline no longer
+quarantines its lane by itself on Linux. The executor is a child subreaper, so
+every process its commands start stays beneath it, even after `setsid` or a
+double fork. The worker stops the executor, kills every live process beneath
+it, and settles the command as an ordinary failure once all of them have exited.
+When it cannot confirm that within 5 s, for example because a process is stuck
+in uninterruptible I/O, and on macOS, the lane is quarantined as before.
+
 An existing unit keeps `TimeoutStopSec=35s`, `KillMode=control-group` and the
 default `OOMPolicy=stop` until it is changed. Install
 [`librechat-code-drain.conf`](librechat-code-drain.conf) as a drop-in; it takes

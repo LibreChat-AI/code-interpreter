@@ -12,6 +12,7 @@ import {
 } from './command-diagnostics.js';
 import type { CommandFailureReason, CommandSetupStage } from './command-diagnostics.js';
 import { NATIVE_PROGRAMMATIC_COMMAND } from './native-programmatic.js';
+import { stopProcessTree } from './process-tree.js';
 import {
     BRIDGE_WORKSPACE_COMMAND_MAX_TIMEOUT_MS,
     BRIDGE_WORKSPACE_PROGRAMMATIC_MAX_FILES,
@@ -189,6 +190,27 @@ class NativeExecutorUnavailableError extends WorkspaceToolError {
   }
 }
 
+/**
+ * The executor stopped answering at the command deadline, and the worker then proved that
+ * the command and every process it started had exited (see `stopProcessTree`). This is an
+ * ordinary failed command: what it wrote before stopping stays, and the lane needs no quarantine.
+ */
+export class NativeExecutorStoppedError extends WorkspaceToolError {
+  constructor() {
+    super(
+      'The command stopped responding at its deadline; the worker killed it and confirmed that every process it started has exited. Changes it made before then remain.',
+      'COMMAND_UNAVAILABLE',
+      true,
+      false,
+      commandFailureDiagnostic('executor_transport', 'rpc_timeout'),
+    );
+    this.name = 'NativeExecutorStoppedError';
+  }
+}
+
+/** Time to stop a silent executor's process tree before falling back to quarantine. */
+const TREE_STOP_BUDGET_MS = 5_000;
+
 /** One persistent, process-isolated SRT manager per workspace. No automatic
  * restart/replay: losing IPC after execution starts is an ambiguous mutation. */
 export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSandbox {
@@ -198,6 +220,8 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
   private active?: Promise<unknown>;
   private closing?: Promise<void>;
   private failed = false;
+  /** The executor reported that every process its commands start stays beneath it. */
+  private commandTreeContained = false;
   private terminationTimer?: ReturnType<typeof setTimeout>;
   private programmaticExecutables?: Promise<{
     shellPath: string;
@@ -209,6 +233,8 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
     reject(error: Error): void;
     mutation: boolean;
     commit?(): void;
+    /** Its watchdog fired: a late reply no longer decides the outcome. */
+    expired?: boolean;
   };
 
   constructor(
@@ -226,6 +252,13 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
     timeoutMs: number,
   ): ReturnType<typeof setTimeout> {
     return setTimeout(callback, timeoutMs);
+  }
+
+  /** Overridable only for deterministic tests. Resolves true only on proof that the tree stopped. */
+  protected async stopCommandTree(): Promise<boolean> {
+    const child = this.child;
+    if (child?.pid == null || child.exitCode !== null || child.signalCode !== null) return false;
+    return await stopProcessTree(child.pid, Date.now() + TREE_STOP_BUDGET_MS);
   }
 
   async prepare(): Promise<void> {
@@ -288,7 +321,7 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
       )
         return;
       const pending = this.pending;
-      if (!pending) return;
+      if (!pending || pending.expired) return;
       if (message.phase === 'commit') {
         pending.mutation = true;
         const commit = pending.commit;
@@ -339,6 +372,7 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
     });
     const lost = () => {
       this.failed = true;
+      if (this.pending?.expired) return;
       this.pending?.reject(this.unavailable(this.pending.mutation, 'executor_lost'));
     };
     child.on('error', lost);
@@ -356,7 +390,7 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
       linkedWorktree,
       resources,
     } = this.options;
-    await this.rpc(
+    const prepared = await this.rpc(
       'prepare',
       {
         options: {
@@ -380,6 +414,9 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
       this.terminate();
       throw error;
     });
+    this.commandTreeContained =
+      typeof prepared === 'object' && prepared !== null &&
+      'commandTreeContained' in prepared && prepared.commandTreeContained === true;
   }
 
   async execute(
@@ -637,8 +674,19 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
           if (timer) clearTimeout(timer);
           timer = this.scheduleRpcTimeout(() => {
             this.failed = true;
-            reject(this.unavailable(this.pending?.mutation ?? mutation, 'rpc_timeout'));
-            this.terminate();
+            const pending = this.pending;
+            const expire = (): void => {
+              reject(this.unavailable(pending?.mutation ?? mutation, 'rpc_timeout'));
+              this.terminate();
+            };
+            if (type !== 'execute' || !this.commandTreeContained || !pending) return expire();
+            // A silent executor leaves the command's outcome unknown unless its whole tree is proven stopped.
+            pending.expired = true;
+            void this.stopCommandTree().then((stopped) => {
+              if (!stopped) return expire();
+              reject(new NativeExecutorStoppedError());
+              this.terminate();
+            }, expire);
           }, timeoutMs);
         };
         this.pending = {
