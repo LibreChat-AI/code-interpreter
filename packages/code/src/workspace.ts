@@ -21,6 +21,7 @@ import {
   isWorkspaceImportFilePath,
   isValidBridgeWorkspaceToolCapabilities,
   isWorkspaceToolRequest,
+  isMeasuredWorkspaceToolResult,
   isWorkspaceToolResult,
   WORKSPACE_EDIT_FILE_FEATURES,
   workspaceEditRequestReportsMatches,
@@ -171,6 +172,8 @@ export interface SandboxWorkspaceToolsOptions {
   programmaticLanguages?: BridgeWorkspaceToolCapabilities['programmaticLanguages'];
   /** Command request features the command sandbox itself can honor. */
   commandFeatures?: BridgeWorkspaceToolCapabilities['commandFeatures'];
+  /** Command result fields the command sandbox itself produces. */
+  commandResultFeatures?: BridgeWorkspaceToolCapabilities['commandResultFeatures'];
 }
 
 const MAX_SEARCH_CANDIDATE_BYTES = 1024 * 1024;
@@ -2659,6 +2662,9 @@ export class SandboxWorkspaceTools implements WorkspaceToolExecutor {
       ...(options.commandFeatures?.length
         ? { commandFeatures: [...options.commandFeatures] }
         : {}),
+      ...(options.commandResultFeatures?.length
+        ? { commandResultFeatures: [...options.commandResultFeatures] }
+        : {}),
       ...(options.programmaticLanguages?.length
         ? { programmaticLanguages: [...options.programmaticLanguages] }
         : {}),
@@ -2731,7 +2737,7 @@ export class SandboxWorkspaceTools implements WorkspaceToolExecutor {
         true,
       );
     }
-    if (!isWorkspaceToolResult(request, result)) {
+    if (!isMeasuredWorkspaceToolResult(request, result)) {
       throw new WorkspaceToolError(
         'Sandboxed command returned an invalid result',
         'COMMAND_UNAVAILABLE',

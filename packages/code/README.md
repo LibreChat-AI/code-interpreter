@@ -1269,6 +1269,52 @@ deployment and identity configuration. Only use the separate
 `--reset-workspace-quarantine <environment-name>` run option afterward if a server
 fence also needs clearing. Only successful setup automatically clears its marker.
 
+### Command resources
+
+Each `execute_command` result can say what the command used, so a caller can tell
+a memory kill from any other `SIGKILL` and see how long a timed out command ran:
+
+```json
+{ "resources": { "durationMs": 4210, "cpuMs": 3890, "peakMemoryBytes": 3328599654, "oomKilled": true } }
+```
+
+Every field is optional, and a field the worker cannot measure is left out, never
+estimated.
+
+- `durationMs` is the wall time from spawn to exit, on every platform.
+- `peakMemoryBytes` and `cpuMs` are Linux only. The worker reads the command's
+  process tree from procfs after 100, 200, 400 and 800 ms and then once a
+  second, never sooner than fifty times what the previous reading cost, and
+  stops when the command exits. Both are the highest reading, so they are lower
+  bounds: a spike between readings is missed, memory shared between processes is
+  counted once for each, and CPU time of a process that was gone before a reading
+  is counted only if its parent had already reaped it. A command that ends before
+  the first reading reports neither.
+- `oomKilled` is Linux only. It is `true` when the kernel's out-of-memory kill
+  counter (`oom_kill` in `/proc/vmstat`) rose while the command ran and the
+  command ended by a `SIGKILL` the worker did not send, either as its signal or
+  as exit code 137; `false` when the counter did not move; and absent when the
+  counter cannot be read, or moved while the command ended some other way. The
+  counter is host-wide, so a kill elsewhere on the machine that coincides with an
+  unrelated `SIGKILL` of the command is attributed to it, and a kill of one
+  process inside a command that then carried on and exited by itself is not
+  reported. No memory limit or cgroup is added to the command.
+- macOS and Windows report `durationMs` alone.
+
+The feature is on by default. Code API offers it as the `resources` command
+result feature, a worker running native-srt commands advertises it only when
+offered, and a result reaches a caller with `resources` only when that caller
+sends `X-LibreChat-Workspace-Result-Features: resources`; Code API logs the
+figures on its completion line either way. Set
+`CODEAPI_BRIDGE_COMMAND_RESOURCES=false` on every Code API replica, or start the
+worker with `--no-command-resources` (`LIBRECHAT_CODE_COMMAND_RESOURCES=false`),
+to opt out; an opted-out worker does not measure at all. An older Code API never
+offers the feature, an older worker never advertises it and an older caller never
+asks for it, so any of the three can be upgraded first. The worker sends the
+figures beside the result on its settlement, not inside it, so while Code API
+replicas of both versions serve one worker, a replica that predates the field
+still accepts the result and simply leaves the figures out.
+
 ## Reusing a prepared checkout
 
 Opt in to checkout-local preparation reuse when setup is an installation rather

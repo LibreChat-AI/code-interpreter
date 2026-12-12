@@ -167,14 +167,18 @@ describe('paired bridge HTTP API', () => {
     });
   });
 
-  for (const laneGit of [false, true]) {
-    test(`registration ${laneGit ? 'offers' : 'omits'} lane_git when the setting is ${laneGit ? 'on' : 'off'}`, async () => {
+  for (const [laneGit, resources] of [[false, true], [true, true], [false, false], [true, false]] as const) {
+    const offered = [...(laneGit ? ['lane_git'] : []), ...(resources ? ['resources'] : [])];
+    test(`registration offers ${offered.join(' and ') || 'no command result features'} with lane Git ${laneGit ? 'on' : 'off'} and resources ${resources ? 'on' : 'off'}`, async () => {
       const app = express();
       app.use(json());
       app.use(
         '/v1/bridge',
         createBridgeRouter({
-          store: new RedisBridgeStore(redis, undefined, undefined, 1, laneGit),
+          store: new RedisBridgeStore(
+            redis, undefined, undefined, 1, laneGit,
+            undefined, undefined, undefined, undefined, undefined, resources,
+          ),
           pairings: new RedisBridgePairingStore(redis),
           authMode: 'static',
           adminToken: 'strong-administrator-bootstrap-token',
@@ -203,7 +207,7 @@ describe('paired bridge HTTP API', () => {
               protocolVersion: BRIDGE_PROTOCOL_VERSION,
               operations: ['read_file', 'execute_command'],
               workspaces: [{ id: 'primary' }],
-              ...(laneGit ? { commandResultFeatures: ['lane_git'] } : {}),
+              ...(offered.length > 0 ? { commandResultFeatures: offered } : {}),
             },
           },
         }),
@@ -211,7 +215,7 @@ describe('paired bridge HTTP API', () => {
       expect(response.status).toBe(200);
       const body = (await response.json()) as Record<string, unknown>;
       expect(body.supportedWorkspaceListFileFeatures).toEqual(['after_path']);
-      if (laneGit) expect(body.supportedWorkspaceCommandResultFeatures).toEqual(['lane_git']);
+      if (offered.length > 0) expect(body.supportedWorkspaceCommandResultFeatures).toEqual(offered);
       else expect('supportedWorkspaceCommandResultFeatures' in body).toBe(false);
     });
   }

@@ -17,7 +17,7 @@ import {
     BRIDGE_WORKSPACE_COMMAND_MAX_TIMEOUT_MS,
     BRIDGE_WORKSPACE_PROGRAMMATIC_MAX_FILES,
     isWorkspaceToolRequest,
-    isWorkspaceToolResult,
+    isMeasuredWorkspaceToolResult,
 } from './protocol.js';
 import type { ChildProcess, ForkOptions } from 'node:child_process';
 import type { NativeSrtWorkspaceCommandSandboxOptions } from './native-sandbox.js';
@@ -389,6 +389,7 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
       programmaticFileUpstream,
       linkedWorktree,
       resources,
+      commandResources,
     } = this.options;
     const prepared = await this.rpc(
       'prepare',
@@ -404,6 +405,7 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
           programmaticFileUpstream,
           linkedWorktree,
           resources,
+          commandResources,
           variables: this.options.maskedEnvironment?.variables,
         },
       },
@@ -639,7 +641,7 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
         true,
       );
     }
-    if (!isWorkspaceToolResult(request, result)) {
+    if (!isMeasuredWorkspaceToolResult(request, result)) {
       this.failed = true;
       this.terminate();
       throw this.unavailable(true);

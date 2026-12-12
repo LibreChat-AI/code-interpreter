@@ -28,7 +28,19 @@ import {
 } from '../bridge/selection';
 import { principalWorkspaceInstanceId } from '../bridge/workspace-instance';
 import { WorkspaceRequestConflict } from './requests';
-import type { RedisWorkspaceRequests } from './requests';
+import {
+  WORKSPACE_RESULT_FEATURES_HEADER,
+  callerAcceptsCommandResources,
+  readCommandResources,
+  resultForCaller,
+} from '../bridge/command-resources';
+import type { RedisWorkspaceRequests, WorkspaceRequestStatus } from './requests';
+
+/** A durable request's status as its caller receives it: resources move into the result, or are left out. */
+function statusForCaller(status: WorkspaceRequestStatus, acceptsResources: boolean): WorkspaceRequestStatus {
+  const { resources, ...rest } = status;
+  return rest.result === undefined ? rest : { ...rest, result: resultForCaller(rest.result, resources, acceptsResources) };
+}
 
 const MAX_WORKSPACE_QUEUE_WAIT_MS = 5 * 60_000;
 const DEFAULT_WORKSPACE_QUEUE_WAIT_MS = 30_000;
@@ -130,6 +142,7 @@ export function createWorkspaceToolsRouter(options: WorkspaceToolsRouterOptions)
       return;
     }
     const queueBudgetMs = Math.min(requestedQueueWaitMs, queueCeilingMs);
+    const acceptsResources = callerAcceptsCommandResources(req.header(WORKSPACE_RESULT_FEATURES_HEADER));
     outcome.operation = req.body.operation;
     const principalRequest: WorkspaceToolRequest = req.body.workspaceInstanceId == null
       ? req.body
@@ -227,7 +240,7 @@ export function createWorkspaceToolsRouter(options: WorkspaceToolsRouterOptions)
             },
           }),
         });
-        res.status(202).json(status);
+        res.status(202).json(statusForCaller(status, acceptsResources));
       } catch (error) {
         if (sendImportError(error)) return;
         if (error instanceof WorkspaceRequestConflict) {
@@ -309,7 +322,8 @@ export function createWorkspaceToolsRouter(options: WorkspaceToolsRouterOptions)
         });
         return;
       }
-      res.status(200).json(settlement.result);
+      outcome.resources = readCommandResources(settlement);
+      res.status(200).json(resultForCaller(settlement.result, outcome.resources, acceptsResources));
     } catch (error) {
       if (error instanceof BridgeStoreError) {
         outcome.errorCode = error.code;
@@ -350,7 +364,7 @@ export function createWorkspaceToolsRouter(options: WorkspaceToolsRouterOptions)
       ? await options.requests?.cancel(principal, req.params.requestId)
       : await options.requests?.get(principal, req.params.requestId);
     if (status == null) { res.status(404).json({ error: 'Workspace request not found' }); return; }
-    res.json(status);
+    res.json(statusForCaller(status, callerAcceptsCommandResources(req.header(WORKSPACE_RESULT_FEATURES_HEADER))));
   });
   router.get('/workspace-tools/requests/:requestId', requestStatus(false));
   router.delete('/workspace-tools/requests/:requestId', requestStatus(true));

@@ -10,6 +10,7 @@ import {
   bridgeWorkerPath,
   isBridgeWorkspaceProgrammaticRequest,
   isValidLinkedWorktreeName,
+  isWorkspaceCommandResources,
   isWorkspaceMutationOperation,
   isWorkspaceToolResult,
   readBridgeCommandFailure,
@@ -28,6 +29,7 @@ import { pendingMutationReason } from './workspace-guards.js';
 import type { CommandFailureEvent } from './command-diagnostics.js';
 
 import type {
+  WorkspaceCommandResources,
   WorkspaceCommandResultFeature,
   BridgeAssignment,
   BridgeCommandFailure,
@@ -2101,6 +2103,8 @@ export class BridgeWorker {
         executionController.abort();
       });
       let payload: object = {};
+      /** Sent beside the result, where a Code API replica that predates the field ignores it. */
+      let resources: WorkspaceCommandResources | undefined;
       if (assignment.executionKind === 'workspace_tool') {
         if (this.options.workspaceTools == null) {
           throw new BridgeProtocolError(
@@ -2298,6 +2302,16 @@ export class BridgeWorker {
           const { laneGit: _laneGit, ...compatiblePayload } = payload;
           payload = compatiblePayload;
         }
+        if (workspaceRequest.operation === 'execute_command' && 'resources' in payload) {
+          const { resources: measured, ...compatiblePayload } = payload;
+          payload = compatiblePayload;
+          if (
+            advertised.commandResultFeatures?.includes('resources') &&
+            isWorkspaceCommandResources(measured)
+          ) {
+            resources = measured;
+          }
+        }
         workspaceMutationApplied = isMutation;
         if (isMutation && !isWorkspaceToolResult(workspaceRequest, payload)) {
           throw new BridgeProtocolError(
@@ -2488,6 +2502,7 @@ export class BridgeWorker {
         incarnationId: this.incarnationId,
         status: 'fulfilled',
         result: payload,
+        ...(resources === undefined ? {} : { resources }),
       };
     } catch (error) {
       let commandFailure: BridgeCommandFailure | undefined;
