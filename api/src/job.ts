@@ -539,6 +539,7 @@ const SUPPORTED_EXTENSIONS = new Set([
   '.adoc', '.asciidoc', '.md', '.rst', '.tex', '.txt', '.wiki',
   '.csv', '.json', '.bson', '.json5', '.jsonl', '.parquet', '.tsv',
   '.xml', '.yaml', '.yml',
+  '.bpmn', '.dmn', '.drawio', '.dot', '.gv', '.mmd', '.puml',
   '.ics', '.ical', '.ifb', '.icalendar',
   '.conf', '.env', '.gitignore', '.ini', '.properties', '.toml',
   '.doc', '.docx', '.pdf', '.ppt', '.pptx', '.xls', '.xlsx',
