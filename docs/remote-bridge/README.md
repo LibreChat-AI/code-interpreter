@@ -262,7 +262,10 @@ workspace, denies reads of the worker home and control files, strips worker
 credentials, and denies network egress by default. Startup fails closed when
 the platform dependencies are unavailable; there is no unsandboxed fallback.
 Use `LIBRECHAT_CODE_COMMAND_ALLOWED_DOMAINS` for an explicit comma-separated
-egress allowlist.
+egress allowlist. The operator can choose another
+[command policy preset](../../packages/code/README.md#command-policy-presets) per
+worker: `restricted-local` adds local servers and workspace-scoped Unix sockets on
+macOS, and `trusted-vm` hands the network boundary to the machine.
 Linux hosts must provide `bubblewrap`, `socat`, and `ripgrep`; macOS uses
 system facilities. Bash Programmatic Tool Calling additionally requires Bash
 5.2 or newer and `jq` on `PATH` on macOS, Linux, and WSL2. The worker resolves

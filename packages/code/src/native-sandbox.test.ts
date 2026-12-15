@@ -32,6 +32,10 @@ import {
   NativeSrtWorkspaceCommandSandbox,
   oomScoredSpawn,
 } from './native-sandbox.js';
+import {
+  NATIVE_SRT_COMMAND_POLICY_PRESETS,
+  resolveNativeSrtCommandPolicy,
+} from './native-policy.js';
 import { restoreScratchTraversal } from './native-scratch.js';
 import { browserSetupAttemptPath, browserSetupProtectedPaths } from './browser-setup.js';
 import { WorkspaceToolError } from './workspace.js';
@@ -140,7 +144,7 @@ function fakeManager(
     let customConfigSeenDuringWrap: Partial<SandboxRuntimeConfig> | undefined;
   const manager = {
     isSupportedPlatform: () => true,
-    async checkDependenciesAsync() {
+    async checkDependenciesAsync(): Promise<{ warnings: string[]; errors: string[] }> {
       return { warnings: [], errors: options.dependencyErrors ?? [] };
     },
     async initialize(
@@ -232,7 +236,7 @@ function fakeManager(
   };
 }
 
-for (const trustedVm of [false, true]) test(`programmatic probe denies real-workspace writes and external effects (trusted=${trustedVm})`, async t => {
+for (const preset of NATIVE_SRT_COMMAND_POLICY_PRESETS) test(`programmatic probe denies real-workspace writes and external effects (${preset})`, async t => {
     const root = await mkdtemp(join(tmpdir(), 'librechat-code-native-'));
     t.after(() => rm(root, { recursive: true, force: true }));
     const fake = fakeManager();
@@ -240,9 +244,7 @@ for (const trustedVm of [false, true]) test(`programmatic probe denies real-work
         workspaceRoot: root,
         manager: fake.manager,
         allowedDomains: ['api.example.com'],
-        ...(trustedVm ? { commandPolicy: { version: 1 as const, preset: 'trusted-vm' as const,
-          network: { outbound: 'unrestricted' as const, allowLocalBinding: true, allowAllUnixSockets: true },
-        } } : {}),
+        commandPolicy: resolveNativeSrtCommandPolicy(preset),
     });
     const dataDirectory = await sandbox.createExecutionDirectory();
     await sandbox.executeProgrammatic(request, dataDirectory, undefined, {
@@ -257,7 +259,7 @@ for (const trustedVm of [false, true]) test(`programmatic probe denies real-work
         allowLocalBinding: false,
     });
     assert.deepEqual(fake.networkSeenDuringWrap, fake.customConfigSeenDuringWrap?.network);
-    assert.equal(fake.config?.network.strictAllowlist, !trustedVm);
+    assert.equal(fake.config?.network.strictAllowlist, preset !== 'trusted-vm');
     assert.equal(fake.reset, true, 'probe proxy session must be revoked before restoring policy');
     assert.deepEqual(fake.customConfigSeenDuringWrap?.filesystem?.allowWrite, [
         await realpath(dataDirectory),
@@ -604,6 +606,7 @@ test('initializes SRT with a default-deny network and scrubbed worker credential
   assert.equal(fake.config?.network.strictAllowlist, true);
   assert.equal(fake.config?.network.allowAllUnixSockets, false);
   assert.equal(fake.config?.network.allowLocalBinding, false);
+  assert.equal(fake.config?.network.allowUnixSockets, undefined);
   assert.equal(fake.askCallback, undefined);
   assert.deepEqual(fake.config?.filesystem.allowRead, [
     canonicalRoot,
@@ -662,9 +665,57 @@ test('trusted-vm permits unmatched egress and local development sockets', async 
     await fake.askCallback?.({ host: 'packages.example', port: 443 }),
     true,
   );
+  assert.equal(fake.config?.network.allowUnixSockets, undefined);
   assert.deepEqual(fake.config?.filesystem.allowWrite.slice(0, 1), [
     await realpath(root),
   ]);
+});
+
+test('restricted-local scopes sockets to owned paths and keeps the outbound allowlist', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'librechat-code-native-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const fake = fakeManager();
+  const sandbox = new NativeSrtWorkspaceCommandSandbox({
+    workspaceRoot: root,
+    allowedDomains: ['registry.example.com'],
+    commandPolicy: resolveNativeSrtCommandPolicy('restricted-local'),
+    manager: fake.manager,
+  });
+  t.after(() => sandbox.close());
+
+  await sandbox.prepare();
+
+  const scratch = fake.config?.filesystem.allowWrite[1];
+  assert.match(scratch ?? '', /librechat-code-srt-/);
+  assert.deepEqual(fake.config?.network, {
+    allowedDomains: ['registry.example.com'],
+    deniedDomains: [],
+    strictAllowlist: true,
+    allowAllUnixSockets: false,
+    allowLocalBinding: true,
+    allowUnixSockets: [await realpath(root), scratch],
+  });
+  assert.equal(fake.askCallback, undefined);
+});
+
+test('restricted-local refuses a Linux host where SRT cannot block Unix sockets', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'librechat-code-native-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const fake = fakeManager();
+  fake.manager.checkDependenciesAsync = async () => ({
+    warnings: ['seccomp not available - unix socket access not restricted'],
+    errors: [],
+  });
+  const sandbox = new NativeSrtWorkspaceCommandSandbox({
+    workspaceRoot: root,
+    platform: 'linux',
+    commandPolicy: resolveNativeSrtCommandPolicy('restricted-local'),
+    manager: fake.manager,
+  });
+  t.after(() => sandbox.close());
+
+  await assert.rejects(sandbox.prepare(), /restricted-local command policy requires seccomp/);
+  assert.equal(fake.config, undefined);
 });
 
 test('recreated executors never grant reads through a replaced Git object directory', async t => {

@@ -288,6 +288,13 @@ Do not combine `--environment` with `--worker-dir`, `--default-workspace`,
 For a personal machine, use the default `restricted` policy and explicitly
 allow only required network destinations.
 
+On a personal Mac where commands must run a preview server or a headless browser,
+use `--command-policy-preset restricted-local`. Outbound traffic stays on the
+allowlist, but commands can reach every loopback service on the machine and other
+machines may reach their servers. Read
+[what it exposes](../SECURITY-MAINTENANCE.md#byom-worker-command-policies) first.
+On Linux it adds nothing to `restricted`.
+
 For a separately secured VM whose outer boundary is managed by the operator,
 the worker may use:
 
