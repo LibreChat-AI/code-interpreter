@@ -1051,8 +1051,10 @@ test('bridge artifact policy and media types match the hardened gateway contract
   assert.equal(isSupportedBridgeArtifactName('reports/result.json'), true);
   assert.equal(isSupportedBridgeArtifactName('preview.png'), true);
   assert.equal(isSupportedBridgeArtifactName('model.bin'), false);
+  assert.equal(isSupportedBridgeArtifactName('figures/plot.typ'), true);
   assert.equal(bridgeArtifactMediaType('preview.png'), 'image/png');
   assert.equal(bridgeArtifactMediaType('reports/result.json'), 'application/json');
+  assert.equal(bridgeArtifactMediaType('figures/plot.typ'), 'text/plain');
   assert.equal(bridgeArtifactMediaType('Dockerfile'), 'application/octet-stream');
 });
 
