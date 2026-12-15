@@ -396,6 +396,27 @@ describe('walkDir / regular file handling', () => {
     expect(internals.inheritedRefs[0]).not.toHaveProperty('entity_id');
   });
 
+  it.each([false, true])('reports oversized downloaded bytes only when modified (%s)', async modified => {
+    const name = 'download.csv';
+    const full = path.join(tmpDir, name);
+    const baseline = 'a'.repeat(15_000_000);
+    const downloaded: TFile = { id: 'file-id', storage_session_id: 'source', name };
+    await fsp.writeFile(full, modified ? 'b' + baseline.slice(1) : baseline);
+
+    const internals = asInternals(makeJob({ files: [downloaded] }));
+    internals.submissionDir = tmpDir;
+    internals.inputFileHashes.set(name, {
+      hash: sha256(baseline),
+      path: full,
+      originalId: downloaded.id,
+      originalSessionId: downloaded.storage_session_id,
+    });
+    await internals.walkDir(tmpDir, 0, buildInputByName([downloaded]));
+
+    expect(internals.generatedFiles).toHaveLength(0);
+    expect(internals.artifactTruncation?.reasons.size).toBe(modified ? 1 : undefined);
+  });
+
   it('treats a by-ref-shaped file without a hash baseline as generated', async () => {
     const name = 'inherited.py';
     const full = path.join(tmpDir, name);

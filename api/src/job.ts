@@ -801,7 +801,7 @@ export class Job {
     return true;
   }
 
-  async computeFileHash(filePath: string, noFollow = false): Promise<string> {
+  async computeFileHash(filePath: string, noFollow = false, size?: number): Promise<string> {
     const hash = crypto.createHash('sha256');
     /* Numeric open flags are only typed on fsp.open; `createReadStream`'s
      * options want a string mode with no O_NOFOLLOW spelling, so open the
@@ -810,7 +810,8 @@ export class Job {
       ? await fsp.open(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
       : undefined;
     try {
-      const stream = handle ? handle.createReadStream() : fs.createReadStream(filePath);
+      const options = size == null ? undefined : { end: size - 1 };
+      const stream = handle ? handle.createReadStream(options) : fs.createReadStream(filePath, options);
       for await (const chunk of stream) hash.update(chunk as Buffer);
       return hash.digest('hex');
     } finally {
@@ -2060,6 +2061,25 @@ export class Job {
     return null;
   }
 
+  private async matchesOversizedInput(
+    relativePath: string,
+    fullPath: string,
+    size: number,
+    existingFile: TFile | undefined,
+    budget: TruncationProbeState,
+  ): Promise<boolean> {
+    const baseline = this.inputFileHashes.get(relativePath);
+    if (!baseline || (!existingFile?.id && relativePath !== this.entryPointName)) return false;
+    if (size > budget.remainingHashBytes) return false;
+    budget.remainingHashBytes -= size;
+    try {
+      return await this.computeFileHash(fullPath, true, size) === baseline.hash;
+    } catch (err) {
+      this.log.debug({ path: relativePath, err }, 'walkDir: failed to hash oversized input');
+      return false;
+    }
+  }
+
   /**
    * Processes a regular (non-directory) dirent: size/extension filtering,
    * hash-based modification detection, and one of three outcomes — echo via
@@ -2105,20 +2125,10 @@ export class Job {
     const inputFileInfo = this.inputFileHashes.get(relativePath);
     const existingFile = inputByName.get(relativePath);
     if (size > this.runtime.max_file_size) {
-      /* Only an inline entrypoint needs hashing to decide whether this is
-       * intentional request-input suppression. Every other oversized file
-       * is rejected immediately, preserving the scan's bounded I/O cost. */
-      if (!inputFileInfo || existingFile?.id != null || relativePath !== this.entryPointName) {
-        this.recordArtifactTruncation('size', relativePath);
-        return { collected: false, truncated: false, stopLoop: false };
-      }
-      try {
-        const currentHash = await this.computeFileHash(fullPath, true);
-        if (currentHash === inputFileInfo.hash) {
-          return { collected: true, truncated: false, stopLoop: false };
-        }
-      } catch (err) {
-        this.log.debug({ path: relativePath, err }, 'walkDir: failed to hash oversized entrypoint');
+      if (await this.matchesOversizedInput(
+        relativePath, fullPath, size, existingFile, this.truncationProbeState,
+      )) {
+        return { collected: true, truncated: false, stopLoop: false };
       }
       this.recordArtifactTruncation('size', relativePath);
       return { collected: false, truncated: false, stopLoop: false };
@@ -2171,10 +2181,7 @@ export class Job {
       if (wasModified) this.log.info({ file: relativePath }, 'Input file was modified');
     }
 
-    /* The unchanged inline entrypoint is executable request input, not an
-     * output artifact. Suppress it before applying output-size reporting;
-     * downloaded inputs still flow through the size limit below, preserving
-     * the existing response-cap behavior for inherited refs. */
+    /* Unchanged entrypoint source is executable request input. */
     if (!wasModified && inputFileInfo && existingFile?.id == null
       && relativePath === this.entryPointName) {
       return { collected: true, truncated: false, stopLoop: false };
@@ -2306,19 +2313,9 @@ export class Job {
               continue;
             }
             if (capProbeStat.size > this.runtime.max_file_size) {
-              /* Match handleRegularFile's one exception: an unchanged inline
-               * entrypoint is request input rather than an oversized output. */
-              if (!inputFileInfo || existingFile?.id != null || relativePath !== this.entryPointName) {
-                this.recordArtifactTruncation('size', relativePath);
-                continue;
-              }
-              if (capProbeStat.size > state.remainingHashBytes) return rootPath;
-              state.remainingHashBytes -= capProbeStat.size;
-              try {
-                if (await this.computeFileHash(fullPath, true) === inputFileInfo.hash) continue;
-              } catch (err) {
-                this.log.debug({ path: relativePath, err }, 'walkDir: failed during oversized entrypoint cap probe');
-              }
+              if (await this.matchesOversizedInput(
+                relativePath, fullPath, capProbeStat.size, existingFile, state,
+              )) continue;
               this.recordArtifactTruncation('size', relativePath);
               continue;
             }
