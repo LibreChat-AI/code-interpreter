@@ -367,6 +367,10 @@ jobs:
         env:
           LIBRECHAT_CODE_LIVE_SRT_TESTS: '1'
         run: node --test dist/environment-live.test.js
+      - name: Native command policy containment tests
+        env:
+          LIBRECHAT_CODE_LIVE_SRT_TESTS: '1'
+        run: node --test dist/restricted-local-live.test.js
 
   linux-native-sandbox-tests:
     name: Linux Native Sandbox Tests
@@ -387,7 +391,7 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: npm ci
       - run: npm run build
-      - name: Linked worktree lane and root Git metadata containment and checkpoint isolation
+      - name: Linked worktree lane, root Git metadata, checkpoint and command policy containment
         env:
           LIBRECHAT_CODE_LIVE_SRT_TESTS: '1'
         run: >-
@@ -395,6 +399,7 @@ jobs:
           dist/linked-worktrees-live.test.js
           dist/root-git-denies-live.test.js
           dist/checkpoint-isolation-live.test.js
+          dist/restricted-local-live.test.js
 
   lambda-microvm-provisioning:
     name: Lambda MicroVM Provisioning

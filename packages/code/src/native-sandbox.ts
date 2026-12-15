@@ -629,10 +629,24 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         'REGISTRATION_INVALID',
       );
     }
+    const commandPolicy = normalizeNativeSrtCommandPolicy(
+      this.options.commandPolicy,
+    );
     const dependencies = await this.manager.checkDependenciesAsync();
     if (dependencies.errors.length > 0) {
       throw new WorkspaceToolError(
         `Native sandbox dependencies are unavailable: ${dependencies.errors.join('; ')}`,
+        'COMMAND_UNAVAILABLE',
+      );
+    }
+    // Without seccomp, SRT on Linux only warns and leaves every Unix socket open.
+    if (
+      commandPolicy.network.allowOwnedUnixSockets &&
+      this.platform === 'linux' &&
+      dependencies.warnings.some(warning => warning.includes('seccomp'))
+    ) {
+      throw new WorkspaceToolError(
+        `The ${commandPolicy.preset} command policy requires seccomp to block Unix sockets`,
         'COMMAND_UNAVAILABLE',
       );
     }
@@ -721,9 +735,6 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     const rootGitMetadataDenies = lane
       ? []
       : await collectGitMetadataDenies(root);
-    const commandPolicy = normalizeNativeSrtCommandPolicy(
-      this.options.commandPolicy,
-    );
     const unrestrictedNetwork =
       commandPolicy.network.outbound === 'unrestricted';
     const network: SandboxRuntimeConfig['network'] = {
@@ -732,6 +743,16 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         strictAllowlist: !unrestrictedNetwork,
         allowAllUnixSockets: commandPolicy.network.allowAllUnixSockets,
         allowLocalBinding: commandPolicy.network.allowLocalBinding,
+        ...(commandPolicy.network.allowOwnedUnixSockets
+            ? {
+                  allowUnixSockets: [
+                      root,
+                      ...(canonicalScratchDirectory
+                          ? [canonicalScratchDirectory]
+                          : []),
+                  ],
+              }
+            : {}),
         ...(this.options.maskedEnvironment ? { tlsTerminate: {} } : {}),
     };
     const config: SandboxRuntimeConfig = {

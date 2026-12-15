@@ -250,7 +250,8 @@ SRT with:
   next time Git runs in the checkout;
 - `LIBRECHAT_CODE_*` and nonessential inherited environment variables removed;
 - network egress denied by default, local binding denied, and Unix sockets
-  denied; and
+  denied, unless the operator selects another
+  [command policy preset](#command-policy-presets); and
 - bounded time and aggregate output, with best-effort process-group termination
   on cancellation, timeout, and completion.
 
@@ -320,7 +321,7 @@ SRT scratch root, exposed to code as `LIBRECHAT_CODE_DATA_DIR`. That directory
 is removed after every iteration and is never placed in the repository.
 
 Replay probes run against a disposable copy-on-write snapshot with network and
-socket access denied, including under `trusted-vm`. External effects must not
+socket access denied, whatever the command policy preset. External effects must not
 repeat while discovering pending tools. Use registered tools for network-dependent
 replay control flow; the final commit pass runs once under the configured policy.
 Each probe's SRT proxy session is revoked before restoring the commit policy;
@@ -446,6 +447,69 @@ LIBRECHAT_CODE_COMMAND_SANDBOX=native-srt librechat-code run \
   --worker-dir /path/to/project --allow-workspace-commands
 ```
 
+### Command policy presets
+
+The operator picks one preset per worker with `--command-policy-preset` or
+`LIBRECHAT_CODE_COMMAND_POLICY_PRESET`. Keep the default, `restricted`, unless
+commands must run a local server or a tool that talks to itself over a socket.
+Choose `restricted-local` for that on a personal or shared Mac: outbound traffic
+stays on the allowlist. Choose `trusted-vm` only when the machine itself is the
+security boundary.
+
+| | `restricted` | `restricted-local` | `trusted-vm` |
+|---|---|---|---|
+| Outbound | allowlist | allowlist | any destination |
+| Listen on a TCP or UDP port (macOS) | no | yes, on any interface | yes |
+| Connect to loopback services of the host (macOS) | no | yes | yes |
+| Unix sockets (macOS) | none | workspace and scratch directory | all |
+| Unix sockets (Linux) | none | none | all |
+
+A worker that does not know a preset name refuses to start. The preset is part of
+the worker policy digest, and the worker advertises
+`anthropic-srt:restricted-local` or `anthropic-srt:trusted-vm` unless an operator
+supplied a custom sandbox profile label.
+
+### Local development on a personal Mac
+
+```bash
+librechat-code run \
+  --worker-dir /path/to/project \
+  --allow-workspace-writes \
+  --allow-workspace-commands \
+  --command-policy-preset restricted-local
+```
+
+`restricted-local` lets a command start a preview server, connect to it, and use
+Unix sockets below the workspace or `$TMPDIR`. Container engine, SSH agent and
+other host sockets outside those two directories stay unreachable, also through a
+symlink. Both grants are Seatbelt rules, so on Linux and Windows the preset adds
+nothing to `restricted`, and the worker prints a notice. Linux commands already
+have a private loopback interface under every preset, and seccomp cannot filter a
+Unix socket by path, so all of them stay blocked there.
+
+Local ports are not scoped the way sockets are. Read
+[what a local listener exposes](../../docs/SECURITY-MAINTENANCE.md#byom-worker-command-policies)
+before choosing this preset on a machine that runs other services.
+
+Many programs refuse a socket path over 103 bytes on macOS, and `$TMPDIR` already
+uses about 80, so give sockets short names.
+
+SRT denies the Mach service Chromium uses to start its helper processes, under
+every preset. On macOS run Playwright's bundled headless shell in one process and
+without its own sandbox, which cannot nest:
+
+```js
+chromium.launchPersistentContext(`${process.env.TMPDIR}/profile`, {
+  chromiumSandbox: false,
+  args: ['--single-process', '--no-zygote'],
+});
+```
+
+Full Chrome or Chromium (`channel: 'chromium'`, `channel: 'chrome'`) does not
+start. On Linux the headless shell also runs without `args`. Chromium does not
+support single-process mode for general browsing; use it for screenshots and
+checks of a local page. Tested with Playwright 1.62.
+
 ### Trusted VM command policy
 
 The native SRT backend can be made intentionally permissive when the selected
@@ -463,13 +527,8 @@ librechat-code run \
   --command-policy-preset trusted-vm
 ```
 
-`LIBRECHAT_CODE_COMMAND_POLICY_PRESET=trusted-vm` is the environment equivalent.
-The default is `restricted`, which preserves the default-deny network policy.
 The preset configures `native-srt`; it is not an unsandboxed host-shell
-backend. It is rejected unless native workspace commands are enabled. Its
-normalized effective controls are included in the worker policy digest, and
-the worker advertises `anthropic-srt:trusted-vm` unless an operator supplied a
-custom sandbox profile label.
+backend. It is rejected unless native workspace commands are enabled.
 
 Treat this preset as delegation to the machine's outer security controls. Any
 outbound destination can receive workspace data, local listeners can accept

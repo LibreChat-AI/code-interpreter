@@ -591,6 +591,14 @@ async function run(
       'A permissive command policy preset requires native-srt workspace commands',
     );
   }
+  if (
+    commandPolicy.network.allowOwnedUnixSockets &&
+    process.platform !== 'darwin'
+  ) {
+    process.stderr.write(
+      `librechat-code: ${commandPolicy.preset} adds nothing to restricted on this platform; its loopback and Unix socket grants apply on macOS only\n`,
+    );
+  }
   const github =
     runtimeSessionId == null
       ? githubCredentials(args)
