@@ -96,6 +96,21 @@ test('stylesheets, data and pictures of the artifact are part of the page', asyn
     expect(files['assets/img/dot.png']).toBe(picture.content);
 });
 
+test('a stylesheet can point into a file', async () => {
+    const files = await build(
+        "import './a.css';\nexport default () => <p className=\"mark\">x</p>;",
+        file('a.css', ".mark { background: url('./img/sprite.svg#check'); } @font-face { font-family: a; src: url(img/a.woff2?v=1); }"),
+        file('img/sprite.svg', '<svg xmlns="http://www.w3.org/2000/svg"/>'),
+        { path: 'img/a.woff2', content: 'AAEC', encoding: 'base64' }
+    );
+    expect(files['index.css']).toContain('url("./assets/img/sprite.svg#check")');
+    expect(files['index.css']).toContain('url("./assets/img/a.woff2?v=1")');
+    expect(files['assets/img/a.woff2']).toBe('AAEC');
+    expect(files).toHaveProperty(['assets/img/sprite.svg']);
+    const [error] = await fail("import './a.css';\nexport default () => <p>x</p>;", file('a.css', ".mark { background: url('./gone.svg#check'); }"));
+    expect(error).toMatchObject({ code: 'missing_file', path: 'a.css' });
+});
+
 test('the stylesheet of an approved package can be imported', async () => {
     const styles = (await build("import 'react-day-picker/style.css'; export default () => null;"))['index.css'];
     expect(styles).toContain('.rdp-root');
@@ -169,6 +184,16 @@ describe('files of the machine', () => {
         ['the source of JSX', `/** @jsxImportSource ${outside} */\nexport default () => <p>a</p>;`],
     ])('%s: refused when the file would be read', async (_name, app) => {
         expect(await fail(app)).toEqual([{ code: 'syntax', message: 'An import leads to a file outside of this artifact.' }]);
+    });
+
+    test.each([
+        ['data', `data:text/javascript,${encodeURIComponent(`import { read } from "data:text/javascript,${encodeURIComponent(`export const read = async () => (await Bun.file('${outside}.txt').text()).trim();`)}" with { type: 'macro' };\nexport default read();`)}`],
+        ['https', 'https://example.invalid/code.js'],
+        ['file', `file://${outside}.js`],
+        ['node', 'node:fs'],
+    ])('a joined import from %s: is refused', async (scheme, specifier) => {
+        const errors = await fail(shows(`const x = require(${JSON.stringify(specifier)} + '');`));
+        expect(errors).toEqual([{ code: 'syntax', path: 'App.tsx', message: `Imports from "${scheme}:" are not available.` }]);
     });
 
     test('encoded code can import what other code can', async () => {

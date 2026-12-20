@@ -268,12 +268,15 @@ async function buildStyles(sources: Sources): Promise<string> {
                 if (/^([a-z]+:|\/\/|#)/i.test(target)) {
                     return whole;
                 }
-                const found = sources.resolve(isPath(target) ? target : `./${target}`, name);
+                /** What follows the path picks a part of the file, like one picture of a sprite. */
+                const suffix = /[?#].*$/.exec(target)?.[0] ?? '';
+                const file = target.slice(0, target.length - suffix.length);
+                const found = sources.resolve(isPath(file) ? file : `./${file}`, name);
                 if (!found) {
                     return whole;
                 }
                 sources.assets.add(found);
-                return `url("./assets/${found}")`;
+                return `url("./assets/${found}${suffix}")`;
             });
     const root = [
         '@layer theme, base, components, utilities;',
@@ -347,7 +350,8 @@ function describe(log: BundlerLog, root: string, entry: string): BuildError {
     }
     return {
         code: missing ? 'failed' : 'syntax',
-        ...(isOwn && { path: name, line: position!.line, column: position!.column }),
+        /** An error from a hook has the file, and 0 for its line. */
+        ...(isOwn && { path: name, ...(position!.line > 0 && { line: position!.line, column: position!.column }) }),
         message,
     };
 }
@@ -417,6 +421,13 @@ async function bundle(sources: Sources, entry: string, workspace: string): Promi
                         const found = sources.find(path.posix.normalize(specifier.replace(/^(@\/|\/)/, '')));
                         return found ? { path: path.join(root, found) } : undefined;
                     });
+                    /**
+                     * No `data:`, `https:` or `file:`. Code in a data URL is not below a
+                     * `node_modules`, so Bun would run its macros.
+                     */
+                    build.onResolve({ filter: /^\s*[a-z][a-z0-9+.-]*:/i }, ({ path: specifier }) => {
+                        throw new Error(`Imports from "${specifier.trim().split(':')[0]}:" are not available.`);
+                    });
                     /** Whatever led there: the walk looks at names, this at the file that would be read. */
                     build.onLoad({ filter: new RegExp(`^(?!(${readable})/)`) }, () => {
                         throw new Error('An import leads to a file outside of this artifact.');
@@ -435,13 +446,13 @@ async function bundle(sources: Sources, entry: string, workspace: string): Promi
         return result.outputs[0]!.text();
     }
     /**
-     * What the walk has noted already comes back as unresolved, in other words. Bun also enters the
-     * refused packages, and reports mistakes from inside them.
+     * What the walk has noted already comes back as unresolved or from a hook, in other words and
+     * without a line. Bun also enters the refused packages, and reports mistakes from inside them.
      */
     const hasNoted = sources.errors.length > 0;
     for (const log of result.logs as BundlerLog[]) {
         const error = describe(log, root, entry);
-        if (!hasNoted || (log.name !== 'ResolveMessage' && error.path)) {
+        if (!hasNoted || (log.name !== 'ResolveMessage' && error.line !== undefined)) {
             sources.errors.push(error);
         }
     }
