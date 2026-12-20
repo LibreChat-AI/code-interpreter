@@ -1,4 +1,4 @@
-import { afterAll, expect, test } from 'bun:test';
+import { afterAll, describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -135,6 +135,46 @@ test('nothing of the machine is available', async () => {
     expect(outside).toMatchObject({ code: 'missing_file' });
     const [absolute] = await fail("import x from '/etc/hostname'; export default () => <p>{x}</p>;");
     expect(absolute).toMatchObject({ code: 'missing_file' });
+});
+
+describe('files of the machine', () => {
+    const SECRET = 'text-of-the-machine';
+    const outside = path.join(fs.realpathSync(scratch), 'private');
+    const climb = `react/${'../'.repeat(20)}${outside.slice(1)}`;
+    const shows = (value: string): string => `${value}\nexport default () => <p className="secret">{String(x)}</p>;`;
+    const encoded = (text: string): SourceFile => ({ path: 'b.js', content: Buffer.from(text).toString('base64'), encoding: 'base64' });
+    fs.writeFileSync(`${outside}.txt`, SECRET);
+    fs.writeFileSync(`${outside}.js`, `export default '${SECRET}'; export const jsx = '${SECRET}';`);
+    fs.writeFileSync(`${outside}.css`, `.secret { --text: "${SECRET}"; }`);
+    fs.mkdirSync(outside);
+    fs.copyFileSync(`${outside}.js`, path.join(outside, 'jsx-runtime.js'));
+
+    test.each<[name: string, app: string, ...more: SourceFile[]]>([
+        ['a path that climbs out of a package', shows(`import x from '${climb}.txt' with { type: 'text' };`)],
+        ['code that way', shows(`import x from '${climb}.js';`)],
+        ['a stylesheet that way', shows(`import '${climb}.css'; const x = 1;`)],
+        ['imports of encoded code', shows("import x from './b';"), encoded(`export { default } from '${outside}.js';`)],
+        ['our prefix in a stylesheet', shows("import './a.css'; const x = 1;"), file('a.css', `@import "artifact:${outside}.css";`)],
+    ])('%s: refused, with the place', async (_name, app, ...more) => {
+        const [error, ...others] = await fail(app, ...more);
+        expect(others).toEqual([]);
+        expect(error).toMatchObject({ code: 'missing_file', path: more[0]?.path ?? 'App.tsx' });
+        expect(JSON.stringify(error)).not.toContain(SECRET);
+    });
+
+    /** The bundler works these out itself, so no list of imports has them. */
+    test.each([
+        ['a joined name', shows(`const x = require('${outside}' + '.js').default;`)],
+        ['a chosen name', shows(`const x = require(true ? '${outside}.js' : 'react').default;`)],
+        ['the source of JSX', `/** @jsxImportSource ${outside} */\nexport default () => <p>a</p>;`],
+    ])('%s: refused when the file would be read', async (_name, app) => {
+        expect(await fail(app)).toEqual([{ code: 'syntax', message: 'An import leads to a file outside of this artifact.' }]);
+    });
+
+    test('encoded code can import what other code can', async () => {
+        const files = await build("import x from './b';\nexport default () => <p>{x}</p>;", encoded("import { capitalize } from 'lodash';\nexport default capitalize('welcome');"));
+        expect(files['index.js']).toContain('welcome');
+    });
 });
 
 test('a missing file is named, and a missing component with those there are', async () => {

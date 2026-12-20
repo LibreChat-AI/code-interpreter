@@ -58,6 +58,8 @@ const MAX_MESSAGE = 500;
 const MAX_OUTPUT_BYTES = 10_000_000;
 
 const CODE = ['.tsx', '.ts', '.jsx', '.js', '.mjs'];
+/** Read as text however they were sent, so that their imports are always looked at. */
+const TEXT = [...CODE, '.json', '.css'];
 const ENDINGS = ['', ...CODE, '.json', '.css', ...CODE.map(ending => `/index${ending}`)];
 /** They would change how the sources are read. The build has settings of its own. */
 const IGNORED = new Set(['package.json', 'tsconfig.json', 'jsconfig.json', 'bunfig.toml']);
@@ -149,10 +151,12 @@ class Sources {
             if (IGNORED.has(path.posix.basename(name))) {
                 continue;
             }
-            if (encoding === 'base64') {
-                this.binary.set(name, Buffer.from(content, 'base64'));
-            } else {
+            if (encoding !== 'base64') {
                 this.texts.set(name, content);
+            } else if (TEXT.includes(path.posix.extname(name))) {
+                this.texts.set(name, Buffer.from(content, 'base64').toString('utf8'));
+            } else {
+                this.binary.set(name, Buffer.from(content, 'base64'));
             }
         }
     }
@@ -197,6 +201,13 @@ class Sources {
             if (!isPath(specifier)) {
                 if (!APPROVED.has(packageOf(specifier))) {
                     this.refuse(specifier, name);
+                } else if (/(^|[\\/])\.\.?([\\/]|$)/.test(specifier)) {
+                    this.errors.push({
+                        code: 'missing_file',
+                        path: name,
+                        ...locate(this.texts.get(name) ?? '', specifier),
+                        message: `"${specifier}" is not a file of the package.`,
+                    });
                 } else if (specifier.endsWith('.css')) {
                     this.styles.add(specifier);
                 }
@@ -225,15 +236,23 @@ class Sources {
     }
 }
 
+/** The installed packages. Nothing else on this machine is for an artifact to read. */
+const INSTALLED = fs.realpathSync(path.join(HERE, 'node_modules'));
+
 function readPackaged(specifier: string): string {
-    let file: string;
+    let file = '';
     try {
-        file = Bun.resolveSync(specifier, HERE);
+        file = fs.realpathSync(Bun.resolveSync(specifier, HERE));
     } catch {
+        // Answered below, like a file that is somewhere else.
+    }
+    if (!file.startsWith(INSTALLED + path.sep)) {
         throw new Error(`"${specifier}" is not a file of this package.`);
     }
     return fs.readFileSync(file, 'utf8');
 }
+
+const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** Tailwind for the classes the page uses, and the stylesheets it imports. */
 async function buildStyles(sources: Sources): Promise<string> {
@@ -270,8 +289,9 @@ async function buildStyles(sources: Sources): Promise<string> {
                 if (own[id]) {
                     return { path: id, base: '', content: fs.readFileSync(own[id], 'utf8') };
                 }
-                const isImported = id.startsWith('artifact:');
-                const target = isImported ? id.slice('artifact:'.length) : id;
+                const target = id.replace(/^artifact:/, '');
+                /** The prefix is ours. In a stylesheet of the sources it has no meaning. */
+                const isImported = base === '' && target !== id && sources.styles.has(target);
                 if (isImported && !sources.texts.has(target)) {
                     return { path: id, base: '', content: readPackaged(target) };
                 }
@@ -375,6 +395,7 @@ async function bundle(sources: Sources, entry: string, workspace: string): Promi
         fs.writeFileSync(target, content);
     }
     fs.writeFileSync(path.join(root, MAIN), main(entry));
+    const readable = [fs.realpathSync(root), INSTALLED].map(escapeRegExp).join('|');
 
     const result = await Bun.build({
         entrypoints: [path.join(root, MAIN)],
@@ -395,6 +416,10 @@ async function bundle(sources: Sources, entry: string, workspace: string): Promi
                     build.onResolve({ filter: /^(@\/|\/(?!.*\/artifact-sources\/))/ }, ({ path: specifier }) => {
                         const found = sources.find(path.posix.normalize(specifier.replace(/^(@\/|\/)/, '')));
                         return found ? { path: path.join(root, found) } : undefined;
+                    });
+                    /** Whatever led there: the walk looks at names, this at the file that would be read. */
+                    build.onLoad({ filter: new RegExp(`^(?!(${readable})/)`) }, () => {
+                        throw new Error('An import leads to a file outside of this artifact.');
                     });
                     build.onLoad({ filter: /\.css$/ }, () => ({ contents: '', loader: 'js' }));
                     build.onLoad({ filter: new RegExp(`/${APP}/.*(?<!\\.(tsx?|jsx|m?js|json|css))$`) }, ({ path: file }) => {
