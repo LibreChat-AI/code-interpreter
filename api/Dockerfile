@@ -57,7 +57,8 @@ COPY --from=oven/bun:1.4.4-debian /usr/local/bin/bun /usr/local/bin/bun
 #
 # Mirrors docker/Dockerfile.package-init but runs at image-build time so the
 # rendered /pkgs tree can be baked into the runner rootfs. Cache key is the
-# package-init script + javascript-packages.txt; unchanged inputs reuse this
+# package-init script, docker/artifact-runtime and javascript-packages.txt;
+# unchanged inputs reuse this
 # layer across runner rebuilds.
 # ============================================================================
 FROM buildpack-deps:bookworm AS package-builder
@@ -80,6 +81,7 @@ RUN apt-install \
 RUN mkdir -p /pkgs
 
 COPY docker/python-runtime /python-runtime
+COPY docker/artifact-runtime /artifact-runtime
 COPY docker/package-init.sh /package-init.sh
 COPY javascript-packages.txt /javascript-packages.txt
 RUN chmod +x /package-init.sh && FORCE_REBUILD=true /package-init.sh
