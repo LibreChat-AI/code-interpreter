@@ -124,6 +124,47 @@ test('routes each conversation to its own writable Git worktree', async (t) => {
   assert.equal(instructionResult.content, 'local repository rules\n');
 });
 
+test('conversation instance file registration enforces the source root policy', async (t) => {
+  const { parent, root } = await repository();
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  const delegate = await LocalWorkspaceTools.create({
+    workspaces: [{ id: 'primary', root, writable: true }],
+  });
+  const manager = new GitWorktreeManager({
+    maxCount: 1,
+    root: join(parent, 'instances'),
+    sources: new Map([['primary', await source(root)]]),
+  });
+  const workspaceInstanceId = 'a'.repeat(64);
+  const instance = await manager.resolve('primary', workspaceInstanceId);
+  const seen: string[] = [];
+  const tools = new GitWorktreeWorkspaceTools({
+    delegate,
+    manager,
+    sources: new Map([['primary', {
+      repositoryInstructions: false,
+      writable: true,
+      async admitFileRoot(identity) {
+        seen.push(identity.path);
+        throw new Error(instance.root);
+      },
+    }]]),
+  });
+  const request = {
+    protocolVersion: 1, operation: 'write_file', workspaceId: 'primary',
+    path: 'denied.txt', content: 'denied',
+  } as const;
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(tools.execute({ ...request, workspaceInstanceId }), {
+      code: 'REGISTRATION_INVALID', message: 'Invalid workspace registration',
+    });
+  }
+  assert.deepEqual(seen, [instance.root]);
+  await assert.rejects(readFile(join(instance.root, request.path)), { code: 'ENOENT' });
+  await tools.execute(request);
+  assert.equal(await readFile(join(root, request.path), 'utf8'), 'denied');
+});
+
 test('reports provisioning rejection as an atomic workspace error', async (t) => {
   const fixture = await repository();
   t.after(() => rm(fixture.parent, { recursive: true, force: true }));

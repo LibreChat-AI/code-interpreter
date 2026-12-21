@@ -54,6 +54,18 @@ for (const Authorization of [undefined, `Bearer ${'0'.repeat(64)}`]) {
 }
 const fixtures = '/tests/fixtures';
 const pages = readFileSync(`${fixtures}/pages.pdf`);
+const count = await send('pdf', pages, '/v1/pdf-page-count');
+assert.equal(count.status, 200);
+assert.deepEqual(count.value, {
+    version: 1,
+    operation: 'document.pdf-page-count',
+    inputSha256: createHash('sha256').update(pages).digest('hex'),
+    pages: 2,
+});
+const longPdf = readFileSync(`${fixtures}/too-many-pages.pdf`);
+const longCount = await send('pdf', longPdf, '/v1/pdf-page-count');
+assert.equal(longCount.status, 200);
+assert.equal(longCount.value.pages, 601);
 const result = await send('pdf', pages);
 assert.equal(result.status, 200);
 assert.deepEqual(

@@ -1,5 +1,19 @@
 import type Redis from 'ioredis';
 
+export interface DurableWorkspaceGuard {
+  key: string;
+  claimKey: string;
+  token: string;
+}
+
+/** A reservation may be released only by the coordinator that still owns queued work. */
+export function durableQueuedClaimFence(requestKey: string, claimKey: string, token: string, rejected: number): string[] {
+  return [
+    `if redis.call('GET', ${claimKey}) ~= ${token} then return ${rejected} end`,
+    `if redis.call('HGET', ${requestKey}, 'state') ~= 'queued' then return ${rejected} end`,
+  ];
+}
+
 /** Redis time and claim ownership gate every durable admission mutation. */
 export function durableAdmissionFence(
   requestKey: string,
@@ -8,8 +22,7 @@ export function durableAdmissionFence(
   rejected: number,
 ): string[] {
   return [
-    `if redis.call('GET', ${claimKey}) ~= ${token} then return ${rejected} end`,
-    `if redis.call('HGET', ${requestKey}, 'state') ~= 'queued' then return ${rejected} end`,
+    ...durableQueuedClaimFence(requestKey, claimKey, token, rejected),
     `if redis.call('HGET', ${requestKey}, 'cancelRequested') == '1' then return ${rejected} end`,
     'local admissionTime = redis.call(\'TIME\')',
     'local admissionNowMs = tonumber(admissionTime[1]) * 1000.0 + math.floor(tonumber(admissionTime[2]) / 1000)',

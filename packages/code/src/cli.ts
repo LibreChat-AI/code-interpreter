@@ -39,9 +39,10 @@ import {
   saveWorkspaceMutationQuarantine,
   prepareEnvironmentPreparationDirectory,
 } from './storage.js';
-import { BridgeWorker } from './worker.js';
+import { BridgeWorker, WORKER_DRAIN_GRACE_MS } from './worker.js';
 import { LocalWorkspaceTools, SandboxWorkspaceTools } from './workspace.js';
 import { createWorkspaceFileImporter } from './workspace-import.js';
+import { repositoryInstructionsEnabled } from './instructions.js';
 import {
   DockerRuntimeSupervisor,
   EndpointRuntimeSupervisor,
@@ -49,11 +50,15 @@ import {
 import { RuntimeWorkspaceCommandSandbox } from './workspace-runtime.js';
 import { NativeProcessWorkspaceCommandSandbox } from './native-process.js';
 import { NativeWorkspaceCommandPool, detachedCommandsEnabled } from './native-pool.js';
+import { commandResourcesEnabled } from './command-resources.js';
 import { GitWorktreeWorkspaceTools, internalWorkspaceId } from './workspace-instances.js';
 import { LaneGitWorkspaceTools, ownsGitMetadata, ownsLinkedWorktreeMetadata } from './lane-git.js';
 import { LINKED_WORKTREE_DIRECTORY, LinkedWorktreeWorkspaceTools, verifyLinkedWorktree } from './linked-worktrees.js';
+import { WorktreeLifecycle } from './worktree-lifecycle.js';
 import { GitWorktreeManager } from './worktrees.js';
 import {
+  WORKTREE_BUILD_RECLAIM_INTERVAL_MS,
+  WORKTREE_BUILD_RECLAIM_PERCENT,
   WorktreeRetirementScheduler,
   worktreeRetirementSettings,
 } from './worktree-retirement.js';
@@ -586,6 +591,14 @@ async function run(
       'A permissive command policy preset requires native-srt workspace commands',
     );
   }
+  if (
+    commandPolicy.network.allowOwnedUnixSockets &&
+    process.platform !== 'darwin'
+  ) {
+    process.stderr.write(
+      `librechat-code: ${commandPolicy.preset} adds nothing to restricted on this platform; its loopback and Unix socket grants apply on macOS only\n`,
+    );
+  }
   const github =
     runtimeSessionId == null
       ? githubCredentials(args)
@@ -924,6 +937,10 @@ async function run(
     : undefined;
   // A chat upload reaches the workspace only through the same relay upstream
   // programmatic inputs use; without one the worker never advertises import_file.
+  const repositoryInstructions = repositoryInstructionsEnabled({
+    optOut: args.includes('--no-repository-instructions'),
+    enabled: process.env.LIBRECHAT_CODE_REPOSITORY_INSTRUCTIONS,
+  });
   const workspaceImporter = createWorkspaceFileImporter({
     optOut: args.includes('--no-workspace-imports'),
     enabled: process.env.LIBRECHAT_CODE_ALLOW_WORKSPACE_IMPORTS,
@@ -939,7 +956,7 @@ async function run(
   const localWorkspaceTools = workerDirectory
     ? await LocalWorkspaceTools.create({
         workspaces: roots,
-        repositoryInstructions: args.includes('--repository-instructions'),
+        repositoryInstructions,
         importer: workspaceImporter,
       })
     : undefined;
@@ -957,8 +974,35 @@ async function run(
     );
   }
   const controller = new AbortController();
-  process.once('SIGINT', () => controller.abort());
-  process.once('SIGTERM', () => controller.abort());
+  const drain = new AbortController();
+  let serving = false;
+  let drainRemainingMs = (): number => 0;
+  // While serving, the first signal drains: no new leases, leased work runs and settles.
+  // A second signal, or the grace once every leased deadline has passed, aborts as before;
+  // a third gets the default action.
+  const stop = (): void => {
+    if (serving && !drain.signal.aborted) {
+      drain.abort();
+      process.stderr.write(
+        'librechat-code: draining leased work; signal again to stop now\n',
+      );
+      const expire = (): void => {
+        const remaining = drainRemainingMs();
+        if (remaining > 0) {
+          setTimeout(expire, remaining).unref();
+          return;
+        }
+        controller.abort();
+      };
+      setTimeout(expire, WORKER_DRAIN_GRACE_MS).unref();
+      return;
+    }
+    process.off('SIGINT', stop);
+    process.off('SIGTERM', stop);
+    controller.abort();
+  };
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
   const incarnationId = randomBytes(18).toString('base64url');
   const runtimeImage =
     runtimeMode !== 'endpoint'
@@ -1191,8 +1235,13 @@ async function run(
         }
       : {}),
   };
+  const commandResources = commandResourcesEnabled({
+    optOut: args.includes('--no-command-resources'),
+    enabled: process.env.LIBRECHAT_CODE_COMMAND_RESOURCES,
+  });
   const nativeOptionsForWorkspace = (workspaceId: string): NativeProcessSandboxOptions => ({
     ...nativeOptions,
+    commandResources,
     resources: environments.find(environment => environment.definition.name === workspaceId)?.resources,
   });
   const nativeCommandSandbox =
@@ -1223,6 +1272,7 @@ async function run(
         ? { programmaticLanguages: ['bash'] }
         : {}),
       ...(detachedCommands ? { commandFeatures: ['detached'] } : {}),
+      ...(commandResources && nativeCommandSandbox ? { commandResultFeatures: ['resources'] } : {}),
       commandSandbox:
         nativeCommandSandbox ??
         new RuntimeWorkspaceCommandSandbox({
@@ -1326,7 +1376,7 @@ async function run(
               workspaceIdentity: root.identity,
               workspaceRoot: root.root,
             },
-            repositoryInstructions: args.includes('--repository-instructions'),
+            repositoryInstructions,
             writable: root.writable ?? false,
             importer: workspaceImporter,
           },
@@ -1340,9 +1390,14 @@ async function run(
     if (!(nativeCommandSandbox instanceof NativeWorkspaceCommandPool)) {
       throw new Error('Linked worktree lanes require a native command pool');
     }
+    const lifecycle = process.platform === 'linux' &&
+      process.env.LIBRECHAT_CODE_WORKTREE_LIFECYCLE === 'true'
+      ? new WorktreeLifecycle()
+      : undefined;
     linkedWorktreeTools = new LinkedWorktreeWorkspaceTools({
       commandPool: nativeCommandSandbox,
       delegate: workspaceTools,
+      lifecycle,
       programmaticDelegate: conversationWorkspaceTools ?? nativeCommandSandbox,
       onResolve(workspaceId, root) {
         if (admittedGitHubRepositories) {
@@ -1355,19 +1410,23 @@ async function run(
       onRelease(root) {
         admittedGitHubRepositories?.delete(root);
       },
-      sources: new Map(
-        roots.map((root) => [
-          root.id,
-          {
-            root: root.root,
-            identity: root.identity,
-            command: nativeOptionsForWorkspace(root.id),
-            repositoryInstructions: args.includes('--repository-instructions'),
-            writable: root.writable ?? false,
-            importer: workspaceImporter,
-          },
-        ]),
-      ),
+      sources: new Map(await Promise.all(roots.map(async (root) => {
+        const gitDirectory = lifecycle && root.writable
+          ? await lstat(join(root.root, '.git')).catch(() => undefined)
+          : undefined;
+        const lifecycleEligible = gitDirectory?.isDirectory() === true;
+        return [root.id, {
+          root: root.root,
+          identity: root.identity ?? (lifecycleEligible
+            ? await captureWorkspaceRootIdentity(root.root)
+            : undefined),
+          command: nativeOptionsForWorkspace(root.id),
+          repositoryInstructions,
+          writable: root.writable ?? false,
+          importer: workspaceImporter,
+          lifecycleEligible,
+        }] as const;
+      }))),
     });
     workspaceTools = linkedWorktreeTools;
   }
@@ -1404,6 +1463,10 @@ async function run(
       ? new WorktreeRetirementScheduler({
           activity: linkedWorktreeTools,
           idleMs: worktreeRetirement.idleMs,
+          ...(process.platform === 'linux' && {
+            reclaimAtPercent: WORKTREE_BUILD_RECLAIM_PERCENT,
+            intervalMs: WORKTREE_BUILD_RECLAIM_INTERVAL_MS,
+          }),
           sources: retirementSources.map((root) => ({
             workspaceId: root.id,
             root: root.root,
@@ -1490,6 +1553,12 @@ async function run(
                 id,
                 incarnationId,
             );
+            // Never run setup over a half-applied change; the worker resumes the root, the next start sets up.
+            const interrupted = await guard.findInterrupted?.();
+            if (interrupted) {
+                process.stdout.write(`librechat-code: environment ${id} setup deferred after an interrupted ${interrupted.operation}\n`);
+                continue;
+            }
             await guard.assertAvailable();
             let armed = false;
             const preparation = await prepareCodeEnvironment({
@@ -1545,6 +1614,29 @@ async function run(
     const worker = new BridgeWorker({
       onCommandFailure: event => {
         process.stderr.write(commandFailureLogLine(event));
+      },
+      onQuarantine: ({ workspaceId, worktree, assignmentId, error }) => {
+        const cause = error.cause instanceof Error
+          ? `: ${error.cause instanceof BridgeProtocolError && error.cause.code ? `${error.cause.code} ` : ''}${error.cause.message}`
+          : '';
+        process.stderr.write(
+          `librechat-code: ${workspaceId ?? 'workspace'}${worktree ? `/${worktree}` : ''} quarantined (${assignmentId}): ${error.message}${cause}`.slice(0, 600) + '\n',
+        );
+      },
+      onLapse: ({ gapMs }) => {
+        process.stderr.write(`librechat-code: re-registered ${Math.round(gapMs / 1000)} s after the last registration; Code API may have expired it\n`);
+      },
+      onResume: ({ workspaceId, worktree, operation, ageMs, reset, live }) => {
+        const lane = `${workspaceId}${worktree ? `/${worktree}` : ''}`;
+        const age = `${Math.round(ageMs / 1000)} s old`;
+        if (reset) return void process.stdout.write(`librechat-code: resumed ${lane} after an interrupted ${operation} (${age})${live ? ' without a restart' : ''}\n`);
+        const root = roots.find((candidate) => candidate.id === workspaceId)?.root ?? '<root>';
+        const directory = worktree ? join(root, LINKED_WORKTREE_DIRECTORY, worktree) : root;
+        process.stderr.write(
+          `librechat-code: ${lane} stays quarantined after an interrupted ${operation} (${age}): Code API did not reset its fence. ` +
+            `Restart the worker to retry, or with it stopped run \`librechat-code clear-workspace-quarantine --worker-dir ${directory} --workspace-id ${workspaceId}\` ` +
+            `and start it once with \`--reset-workspace-quarantine ${workspaceId}${worktree ? ` --reset-workspace-worktree ${worktree}` : ''}\`\n`,
+        );
       },
       onReady: () => {
         if (readinessReported) return;
@@ -1755,7 +1847,11 @@ async function run(
       );
       return;
     }
-    await worker.run(controller.signal);
+    serving = true;
+    drainRemainingMs = () => worker.drainRemainingMs();
+    await worker.run(controller.signal, drain.signal);
+    // A finished drain releases everything else bound to this run, as a stop does.
+    controller.abort();
   } finally {
     try {
       await worktreeRetirementScheduler?.stop();
@@ -1845,7 +1941,8 @@ async function main(): Promise<void> {
 Run lc-code setup --help for setup options.
 librechat-code remains available as a compatibility alias.
 Legacy LIBRECHAT_CODE_* configuration takes precedence over the default profile.
-Explicit profiles cannot be mixed with legacy settings or run options.
+Saved profiles accept repository instruction settings. Mixing a profile with
+other legacy settings or run options is unsupported.
 `);
     return;
   }

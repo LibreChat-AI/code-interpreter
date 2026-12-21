@@ -4,6 +4,7 @@ import type Redis from 'ioredis';
 import type * as t from '../types';
 import type {
   BridgeAssignment,
+  BridgeCommandFailure,
   BridgeSettlement,
   BridgeWorkerRegistration,
   WorkspaceToolRequest,
@@ -13,24 +14,39 @@ import type {
 import {
   BRIDGE_CANCELLED_WORKSPACE_SETTLEMENT_GRACE_MS,
   BRIDGE_PROTOCOL_VERSION,
+  BRIDGE_WORKSPACE_COMMAND_SETTLEMENT_RESERVE_MS,
   isValidBridgeWorkerCapabilities,
   isValidBridgeWorkerId,
     isWorkspaceDetachedCommandKey,
     isWorkspaceMutationOperation,
+    isWorkspaceLifecycleOperation,
     isWorkspaceToolRequest,
     isWorkspaceToolResult,
+    readBridgeCommandFailure,
     workspaceDetachedCommandKey,
     workspaceIsolationKey,
     workspaceIsolationParent,
 } from '../../../packages/code/src/protocol';
-import type { BridgeWorkerBinding } from './pairing';
+import type { BridgeWorkerBinding, RedisBridgePairingStore } from './pairing';
+import { credentialDigestKey, workerIdentityKey } from './pairing';
 import logger from '../logger';
 import { hasLaneGit, laneGitPolicy } from './lane-git';
-import { BridgeAdmissionQueue, durableAdmissionFence } from './admission';
+import { commandResourcesDropReason, hasCommandResources, withoutCommandResources } from './command-resources';
+import { BridgeAdmissionQueue, durableAdmissionFence, durableQueuedClaimFence } from './admission';
+import type { DurableWorkspaceGuard } from './admission';
 import { BridgeWorkspaceSlots } from './slots';
+import type { CheckpointAdmission, CheckpointCandidate, CheckpointContext } from './checkpoint';
+import type { CheckpointProof, CheckpointProofDurability, CheckpointProofRequest } from './checkpoint-proof';
+import { readCheckpointProof } from './checkpoint-proof';
+import { checkpointTransition, isCheckpointDigest, readCheckpointAdmission } from './checkpoint';
+import { restoreDispatchWriter } from './restore-reservation';
+import type { RestoreDispatchEnrollment } from './restore-reservation';
 import type { StoredWorkspaceRequest } from '../workspace-tools/requests';
 
 const PREFIX = 'codeapi:bridge:v1';
+type PairedAuthorization = Awaited<ReturnType<RedisBridgePairingStore['authorize']>>;
+
+export const BRIDGE_DRAIN_KEY = `${PREFIX}:maintenance:drain`;
 const POLL_INTERVAL_MS = 100;
 const DEFAULT_WORKER_TTL_SECONDS = 60;
 const DEFAULT_REDIS_COMMAND_TIMEOUT_MS = 1_000;
@@ -44,6 +60,7 @@ export type CodeBridgeSettlement = BridgeSettlement<
   }
 >;
 export type CodeBridgeWorkspaceSettlement = BridgeSettlement<WorkspaceToolResult>;
+
 type AnyCodeBridgeSettlement =
   | CodeBridgeSettlement
   | CodeBridgeWorkspaceSettlement;
@@ -72,6 +89,14 @@ export class BridgeStoreError extends Error {
   }
 }
 
+/** The admission fence rejected this dispatch before any work was assigned. */
+class BridgeDrainError extends BridgeStoreError {
+  constructor() {
+    // Existing clients already retry this exact pre-admission 503.
+    super('WORKSPACE_QUEUE_TIMEOUT', 'Code environment admission is paused for maintenance. The operation was not started.');
+  }
+}
+
 function classifyPreEnqueueExpiry(
   error: unknown,
   args: { workspaceRequest?: WorkspaceToolRequest; workspaceId?: string; signal: AbortSignal },
@@ -92,26 +117,49 @@ function classifyPreEnqueueExpiry(
   return error;
 }
 
+interface BridgeDispatchArgs {
+  workerId: string;
+  tenantId?: string;
+  requireTenantBinding?: boolean;
+  body: t.PayloadBody;
+  headers: Record<string, string>;
+  workspaceRequest?: WorkspaceToolRequest;
+  workspaceId?: string;
+  runtimeSessionId?: string;
+  deadlineAtMs: number;
+  executionTimeoutMs?: number;
+  signal: AbortSignal;
+  finalize?: (
+    settlement: CodeBridgeSettlement,
+    registration: RegisteredBridgeWorker,
+  ) => Promise<CodeBridgeSettlement>;
+}
+
 interface StoredAssignment extends CodeBridgeAssignment {
   leaseTokenHash: string;
   workerIdentityId?: string;
   workspaceFence?: string;
   durableRequestKey?: string;
+  workspaceValidationOnly?: true;
 }
 
 export type DurableWorkspaceAssignment = StoredAssignment;
 
-export interface DurableWorkspaceGuard {
-  key: string;
-  claimKey: string;
-  token: string;
+export type { DurableWorkspaceGuard } from './admission';
+
+export interface DurableWorkspaceError {
+  code: string;
+  message: string;
+  /** Why a worker could not run the command, when it reported a valid cause. */
+  commandFailure?: BridgeCommandFailure;
 }
 
 export interface DurableWorkspaceOutcome {
   state: 'completed' | 'failed' | 'cancelled';
   result?: WorkspaceToolResult;
-  error?: { code: string; message: string };
+  error?: DurableWorkspaceError;
   settlement?: CodeBridgeWorkspaceSettlement;
+  checkpointSettlementDigest?: string;
 }
 
 type AssignmentOwnership = Pick<
@@ -129,6 +177,12 @@ type AssignmentOwnership = Pick<
   | 'durableRequestKey'
 >;
 
+function ownership(assignment: AssignmentOwnership): AssignmentOwnership {
+  const { assignmentId, workerId, incarnationId, workspaceFence, workspaceLeaseSlot,
+    generation, leaseTokenHash, workerIdentityId, expiresAt, durableRequestKey } = assignment;
+  return { assignmentId, workerId, incarnationId, workspaceFence, workspaceLeaseSlot,
+    generation, leaseTokenHash, workerIdentityId, expiresAt, durableRequestKey };
+}
 const NATIVE_WORKSPACE_FENCE_PREFIX = 'native-workspace:';
 
 /** Fence keys of the linked-worktree lanes enqueued beneath a checkout fence. */
@@ -182,6 +236,7 @@ export interface RegisteredBridgeWorker extends BridgeWorkerRegistration {
   binding?: BridgeWorkerBinding;
   credentialId?: string;
   identityId?: string;
+  checkpointTicketPairingGeneration?: string;
 }
 
 export interface BridgeWorkerStatus {
@@ -228,6 +283,13 @@ function supportsWorkspaceTool(
     workspace.workspaceScopes?.includes('git_linked_worktree') !== true
   ) {
     return false;
+  }
+  if (isWorkspaceLifecycleOperation(request.operation)) {
+    // A worker-level operation must never implicitly grant lifecycle access to
+    // every checkout. Require explicit opt-in from the selected workspace.
+    return request.worktree !== undefined &&
+      request.workspaceInstanceId === undefined &&
+      workspace.operations?.includes(request.operation) === true;
   }
   if (request.operation === 'list_files' && request.afterPath !== undefined) {
     return capabilities?.listFileFeatures?.includes('after_path') === true;
@@ -437,6 +499,46 @@ function withoutLaneGit(settlement: AnyCodeBridgeSettlement): AnyCodeBridgeSettl
   return { ...settlement, result } as AnyCodeBridgeSettlement;
 }
 
+/** Every form a replica that dropped an optional command field may have stored this settlement in. */
+function strippedVariants(settlement: AnyCodeBridgeSettlement): AnyCodeBridgeSettlement[] {
+  const laneGit = settlement.status === 'fulfilled' && hasLaneGit(settlement.result);
+  const resources = hasCommandResources(settlement);
+  return [
+    ...(laneGit ? [withoutLaneGit(settlement)] : []),
+    ...(resources ? [withoutCommandResources(settlement)] : []),
+    ...(laneGit && resources ? [withoutCommandResources(withoutLaneGit(settlement))] : []),
+  ];
+}
+
+type SettlementWithCommandFailure = AnyCodeBridgeSettlement & { commandFailure?: unknown };
+
+function withoutCommandFailure(settlement: AnyCodeBridgeSettlement): AnyCodeBridgeSettlement {
+  const { commandFailure: _commandFailure, ...rest }: SettlementWithCommandFailure = settlement;
+  return rest as AnyCodeBridgeSettlement;
+}
+
+/**
+ * Keep a rejected settlement's `commandFailure` only as `readBridgeCommandFailure` rebuilds it.
+ * An invalid or unknown value is dropped, never an error: it must not refuse the rejection it
+ * explains. A valid value stays exactly as sent, so a retry still matches byte for byte.
+ */
+function withValidCommandFailure(settlement: AnyCodeBridgeSettlement): AnyCodeBridgeSettlement {
+  const { commandFailure }: SettlementWithCommandFailure = settlement;
+  if (commandFailure === undefined) return settlement;
+  const valid = settlement.status === 'rejected' ? readBridgeCommandFailure(commandFailure) : undefined;
+  if (valid === undefined) return withoutCommandFailure(settlement);
+  if (JSON.stringify(valid) === JSON.stringify(commandFailure)) return settlement;
+  return { ...withoutCommandFailure(settlement), commandFailure: valid } as AnyCodeBridgeSettlement;
+}
+
+/** Whether a stored rejection and its retry differ only in a cause one replica kept and another dropped. */
+function sameRejectionApartFromCommandFailure(existing: string, settlement: AnyCodeBridgeSettlement): boolean {
+  if (settlement.status !== 'rejected') return false;
+  const stored = JSON.parse(existing) as AnyCodeBridgeSettlement;
+  return stored.status === 'rejected' &&
+    JSON.stringify(withoutCommandFailure(stored)) === JSON.stringify(withoutCommandFailure(settlement));
+}
+
 function settlementKey(assignmentId: string): string {
   return `${PREFIX}:assignment:${assignmentId}:settlement`;
 }
@@ -451,6 +553,67 @@ function cancellationKey(assignmentId: string): string {
 
 function tokenHash(token: string): string {
   return createHash('sha256').update(token).digest('hex');
+}
+
+/** The first lease field a worker's request does not match: its name only, never a value. */
+function staleOwnership(
+  owner: Pick<AssignmentOwnership, 'incarnationId' | 'generation' | 'leaseTokenHash' | 'workerIdentityId'>,
+  claim: { incarnationId: string; generation: number; leaseToken: string },
+  identityId: string | undefined,
+): string | undefined {
+  if (claim.incarnationId !== owner.incarnationId) return 'incarnation';
+  if (claim.generation !== owner.generation) return 'generation';
+  if (tokenHash(claim.leaseToken) !== owner.leaseTokenHash) return 'lease_token';
+  if (owner.workerIdentityId !== identityId) return 'worker_identity';
+  return undefined;
+}
+
+/** A registration that expired between heartbeats reads `registration_missing`, a successor `registration_incarnation`. */
+function staleRegistration(registration: RegisteredBridgeWorker | undefined, incarnationId: string): string | undefined {
+  if (registration == null) return 'registration_missing';
+  return registration.incarnationId === incarnationId ? undefined : 'registration_incarnation';
+}
+
+/** Why a poll's assignment belongs to another incarnation; a lapsed registration is not one. */
+function replacedIncarnation(
+  assignment: StoredAssignment | undefined,
+  workerId: string,
+  incarnationId: string,
+  registration: RegisteredBridgeWorker | undefined,
+): string | undefined {
+  if (assignment == null) return 'assignment_missing';
+  if (assignment.workerId !== workerId || assignment.incarnationId !== incarnationId) return 'incarnation';
+  if (registration != null && registration.incarnationId !== incarnationId) return 'registration_incarnation';
+  return undefined;
+}
+
+function staleReceipt(
+  receipt: AssignmentOwnership | undefined,
+  workerId: string,
+  assignmentId: string,
+  settlement: AnyCodeBridgeSettlement,
+  identityId: string | undefined,
+): string | undefined {
+  if (receipt == null) return 'receipt_missing';
+  if (receipt.workerId !== workerId || receipt.assignmentId !== assignmentId ||
+    receipt.workspaceFence == null || receipt.workspaceLeaseSlot === undefined) return 'receipt_changed';
+  if (settlement.status !== 'rejected') return 'status';
+  return staleOwnership(receipt, settlement, identityId);
+}
+
+/** Why a quarantine or cleanup receipt's commit refused, by the script's return code. */
+const RECEIPT_REFUSALS: Record<number, string> = {
+  [-1]: 'receipt_changed', [-2]: 'registration_missing', [-3]: 'registration_incarnation',
+  [-4]: 'worker_identity', [-5]: 'fence_epoch', [-6]: 'fence_quarantined',
+};
+
+function logFenced(operation: string, workerId: string, assignmentId: string, reason: string): void {
+  logger.warn('Bridge assignment fenced', {
+    'codeapi.worker.id': workerId,
+    'codeapi.request.id': assignmentId,
+    'codeapi.bridge.operation': operation,
+    'codeapi.bridge.fence_reason': reason,
+  });
 }
 
 function assignmentTtlSeconds(deadlineAtMs: number): number {
@@ -521,6 +684,8 @@ async function boundedCommand<T>(
 }
 
 export class RedisBridgeStore {
+  private readonly restoreDispatch?: RestoreDispatchEnrollment;
+
   constructor(
     private readonly redis: Redis,
     private readonly workerTtlSeconds = DEFAULT_WORKER_TTL_SECONDS,
@@ -530,7 +695,18 @@ export class RedisBridgeStore {
     public readonly laneGitEnabled = false,
     /** Schedule `detached` commands apart from their worktree. On by default; needs more than one slot. */
     private readonly detachedCommandsEnabled = true,
+    /** Internal proof transitions only; not wired to deployment configuration or negotiation. */
+    private readonly checkpointProofEnabled = false,
+    private readonly checkpointProofDurability?: CheckpointProofDurability,
+    /** Test-only until ticket consumption and publication are ready. */
+    private readonly checkpointLeaseTicketsEnabled = false,
+    /** Dark, process-local injection only; not wired to deployment configuration. */
+    restoreDispatch?: RestoreDispatchEnrollment,
+    /** Accept `resources` on command results and offer the feature at registration. On by default. */
+    public readonly commandResourcesEnabled = true,
   ) {
+    this.restoreDispatch = restoreDispatch == null ? undefined
+      : { workspaceId: restoreDispatch.workspaceId, checkout: { ...restoreDispatch.checkout } };
     if (
       !Number.isSafeInteger(maxWorkspaceLeaseSlots) ||
       maxWorkspaceLeaseSlots < 1 ||
@@ -540,6 +716,19 @@ export class RedisBridgeStore {
         'Workspace lease slot ceiling must be an integer from 1 to 8',
       );
     }
+  }
+
+  offersCheckpointLeaseTicket(registration: RegisteredBridgeWorker, auth: PairedAuthorization | undefined): boolean {
+    return this.checkpointLeaseTicketsEnabled && auth != null && auth.workerId === registration.workerId &&
+      auth.identityId != null && auth.identityId === registration.identityId &&
+      auth.binding != null && auth.binding.tenantId === registration.binding?.tenantId &&
+      auth.credentialId === auth.activeCredentialId && auth.credentialId === registration.credentialId &&
+      Number.isSafeInteger(auth.pairingGeneration) && auth.pairingGeneration >= 0 &&
+      registration.capabilities.checkpointLeaseTicketV1 === true &&
+      registration.capabilities.workspaceTools?.worktreeOwnerScope === true &&
+      registration.capabilities.workspaceTools.operations.includes('create_worktree') &&
+      registration.capabilities.requiresReadyConfirmation === true &&
+      this.workspaceLeaseCapacity(registration.capabilities.workspaceLeaseSlots) > 1;
   }
 
   workspaceLeaseCapacity(requested = 1): number {
@@ -643,6 +832,82 @@ export class RedisBridgeStore {
     };
   }
 
+  /** Requires an operator-confirmed stop of the old worker and its executor tree. */
+  async recoverStoppedWorker(workerId: string, incarnationId: string): Promise<void> {
+    const lock = lockKey(workerId);
+    const slots = `${workerKey(workerId)}:workspace-slots`;
+    const lockOwner = await boundedCommand(this.redis.get(lock), this.redisCommandTimeoutMs, 'Restart recovery lock read');
+    const concurrent = lockOwner === `workspace-slots:${incarnationId}`;
+    const ids = concurrent
+      ? Object.entries(await boundedCommand(this.redis.hgetall(slots), this.redisCommandTimeoutMs, 'Restart recovery slots read'))
+          .filter(([field]) => /^a:[0-7]$/.test(field)).map(([, id]) => id)
+      : lockOwner == null ? [] : [lockOwner];
+    const keys = [workerIncarnationKey(workerId), lock, lockIncarnationKey(workerId), slots,
+      incarnationFenceKey(workerId, incarnationId), workerKey(workerId), workerReadyKey(workerId)];
+    const args = [incarnationId, lockOwner ?? '', concurrent ? '1' : '0', String(ids.length)];
+    for (const id of ids) {
+      const raw = await boundedCommand(this.redis.get(assignmentKey(id)), this.redisCommandTimeoutMs, 'Restart recovery assignment read');
+      const assignment = raw == null ? undefined : JSON.parse(raw) as StoredAssignment;
+      if (assignment != null && (assignment.workerId !== workerId || assignment.incarnationId !== incarnationId)) {
+        throw new BridgeStoreError('WORKER_FENCED', 'Restart recovery assignment owner changed');
+      }
+      // A detached command is not indexed under the checkout fence. Do not
+      // bypass its worker-side recovery until the affected root can be proven.
+      if (assignment != null && isDetachedCommandFence(assignment.workspaceFence)) {
+        throw new BridgeStoreError('WORKER_BUSY', 'Detached work requires normal recovery');
+      }
+      const workspace = assignment == null ? undefined : assignmentWorkspace(assignment);
+      keys.push(assignmentKey(id), settlementKey(id), assignmentDeadlineKey(id), cancellationKey(id),
+        workspace == null ? `${assignmentKey(id)}:no-workspace` : workspaceQuarantineKey(workerId, workspace), `${assignmentKey(id)}:stopped-recovery`);
+      args.push(id, raw ?? '', workspace == null ? '0' : '1', JSON.stringify({
+        protocolVersion: BRIDGE_PROTOCOL_VERSION, incarnationId,
+        generation: assignment?.generation, leaseToken: assignment?.leaseToken,
+        status: 'rejected', error: 'Worker was stopped before a result could be confirmed. Do not replay automatically.',
+      }));
+    }
+    const accepted = await boundedCommand(this.redis.eval([
+      "local current = redis.call('GET', KEYS[1])",
+      "if current and current ~= ARGV[1] then return 0 end",
+      "if not current and (ARGV[2] == '' or redis.call('EXISTS', KEYS[6]) == 1 or redis.call('GET', KEYS[3]) ~= ARGV[1]) then return 0 end",
+      "if (redis.call('GET', KEYS[2]) or '') ~= ARGV[2] then return 0 end",
+      "if ARGV[2] ~= '' and redis.call('GET', KEYS[3]) ~= ARGV[1] then return 0 end",
+      'local n = tonumber(ARGV[4])',
+      "if ARGV[3] == '1' then",
+      '  local count = 0',
+      '  for slot = 0, 7 do',
+      "    local id = redis.call('HGET', KEYS[4], 'a:' .. slot)",
+      '    if id then',
+      "      if redis.call('HGET', KEYS[4], 'i:' .. slot) ~= ARGV[1] then return 0 end",
+      '      local found = false',
+      '      for i = 0, n-1 do if ARGV[5+i*4] == id then found = true end end',
+      '      if not found then return 0 end',
+      '      count = count + 1',
+      '    end',
+      '  end',
+      '  if count ~= n then return 0 end',
+      "elseif redis.call('EXISTS', KEYS[4]) == 1 then return 0 end",
+      'for i = 0, n-1 do',
+      "  if (redis.call('GET', KEYS[8+i*6]) or '') ~= ARGV[6+i*4] then return 0 end",
+      'end',
+      "redis.call('SET', KEYS[5], '1')",
+      'for i = 0, n-1 do',
+      '  local k = 8+i*6',
+      '  local a = 5+i*4',
+      // No confirmed local cleanup: preserve the root fence even if the result won.
+      "  if ARGV[a+2] == '1' and redis.call('GET', KEYS[k+4]) == ARGV[a] then",
+      "    redis.call('SET', KEYS[k+4], 'quarantined:' .. ARGV[a])",
+      '  end',
+      "  if redis.call('EXISTS', KEYS[k+1]) == 1 then redis.call('SET', KEYS[k+5], '1', 'EX', 86400) end",
+      "  if ARGV[a+1] ~= '' then redis.call('SET', KEYS[k+1], ARGV[a+3], 'EX', 86400, 'NX') end",
+      "  redis.call('SET', KEYS[k+3], '1', 'EX', 86400)",
+      "  redis.call('DEL', KEYS[k+2])",
+      'end',
+      "redis.call('DEL', KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[6], KEYS[7])",
+      'return 1',
+    ].join('\n'), keys.length, ...keys, ...args), this.redisCommandTimeoutMs, 'Restart recovery commit');
+    if (Number(accepted) !== 1) throw new BridgeStoreError('WORKER_FENCED', 'Restart recovery ownership changed');
+  }
+
   async register(
     registration: RegisteredBridgeWorker,
     authorization?:
@@ -651,8 +916,15 @@ export class RedisBridgeStore {
           identityId?: string;
           pairingGeneration?: number;
           activeCredentialId?: string;
-        },
+        }
+      | PairedAuthorization,
   ): Promise<number> {
+    registration = { ...registration };
+    delete registration.checkpointTicketPairingGeneration;
+    if (typeof authorization === 'object' && 'workerId' in authorization &&
+      this.offersCheckpointLeaseTicket(registration, authorization)) {
+      registration.checkpointTicketPairingGeneration = String(authorization.pairingGeneration);
+    }
     if (registration.capabilities.workspaceLeaseSlots !== undefined) {
       if (
         !isValidBridgeWorkerCapabilities(registration.capabilities) ||
@@ -713,6 +985,8 @@ export class RedisBridgeStore {
       'end',
       'local registrationGeneration = tonumber(redis.call(\'GET\', KEYS[10]) or \"0\")',
       "local registrationGenerationIncarnation = redis.call('GET', KEYS[11])",
+      // The same incarnation without a current registration: it expired between heartbeats.
+      'local lapsed = (not current and registrationGenerationIncarnation == ARGV[1]) and 1 or 0',
       'local registrationGenerationChanged = false',
       'if registrationGeneration < 1 or registrationGenerationIncarnation ~= ARGV[1] then',
       "  registrationGeneration = redis.call('INCR', KEYS[10])",
@@ -723,48 +997,52 @@ export class RedisBridgeStore {
       'redis.call(\'SET\', KEYS[4], ARGV[1], \"EX\", ARGV[3])',
       'redis.call(\'SET\', KEYS[13], ARGV[10], \"EX\", ARGV[3])',
       'if ARGV[9] == "1" and registrationGenerationChanged then redis.call(\'DEL\', KEYS[12]) end',
-      'return registrationGeneration',
+      'return { registrationGeneration, lapsed }',
     ].join('\n');
-    const result = Number(
-      await boundedCommand(
-        this.redis.eval(
-          script,
-          13,
-          workerKey(registration.workerId),
-          incarnationFenceKey(
-            registration.workerId,
-            registration.incarnationId,
-          ),
-          quarantineKey(registration.workerId, registration.incarnationId),
-          workerIncarnationKey(registration.workerId),
-          lockKey(registration.workerId),
-          lockIncarnationKey(registration.workerId),
-          `${PREFIX}:pairing-generation:${registration.workerId}`,
-          `${PREFIX}:stable-identity:${registration.workerId}`,
-          `${PREFIX}:identity:${registration.workerId}`,
-          workerRegistrationGenerationKey(registration.workerId),
-          workerRegistrationGenerationIncarnationKey(registration.workerId),
-          workerReadyKey(registration.workerId),
-          `${PREFIX}:worker:${encodeURIComponent(registration.workerId)}:workspace-slot-capacity`,
+    const reply: unknown = await boundedCommand(
+      this.redis.eval(
+        script,
+        13,
+        workerKey(registration.workerId),
+        incarnationFenceKey(
+          registration.workerId,
           registration.incarnationId,
-          JSON.stringify(registration),
-          String(this.workerTtlSeconds),
-          `${PREFIX}:worker:${encodeURIComponent(registration.workerId)}:incarnation:`,
-          authorizationObject?.pairingGeneration == null
-            ? ''
-            : String(authorizationObject.pairingGeneration),
-          authorizationObject?.identityId ?? '',
-          expectedActiveCredentialId ?? '',
-          registration.identityId ?? '',
-          registration.capabilities.requiresReadyConfirmation === true
-            ? '1'
-            : '0',
-          String(registration.capabilities.workspaceLeaseSlots ?? 1),
         ),
-        this.redisCommandTimeoutMs,
-        'Bridge worker registration',
+        quarantineKey(registration.workerId, registration.incarnationId),
+        workerIncarnationKey(registration.workerId),
+        lockKey(registration.workerId),
+        lockIncarnationKey(registration.workerId),
+        `${PREFIX}:pairing-generation:${registration.workerId}`,
+        `${PREFIX}:stable-identity:${registration.workerId}`,
+        `${PREFIX}:identity:${registration.workerId}`,
+        workerRegistrationGenerationKey(registration.workerId),
+        workerRegistrationGenerationIncarnationKey(registration.workerId),
+        workerReadyKey(registration.workerId),
+        `${PREFIX}:worker:${encodeURIComponent(registration.workerId)}:workspace-slot-capacity`,
+        registration.incarnationId,
+        JSON.stringify(registration),
+        String(this.workerTtlSeconds),
+        `${PREFIX}:worker:${encodeURIComponent(registration.workerId)}:incarnation:`,
+        authorizationObject?.pairingGeneration == null
+          ? ''
+          : String(authorizationObject.pairingGeneration),
+        authorizationObject?.identityId ?? '',
+        expectedActiveCredentialId ?? '',
+        registration.identityId ?? '',
+        registration.capabilities.requiresReadyConfirmation === true
+          ? '1'
+          : '0',
+        String(registration.capabilities.workspaceLeaseSlots ?? 1),
       ),
+      this.redisCommandTimeoutMs,
+      'Bridge worker registration',
     );
+    const [result, lapsed] = Array.isArray(reply) ? reply.map(Number) : [Number(reply), 0];
+    if (lapsed === 1) {
+      logger.warn('Bridge worker re-registered after its registration expired', {
+        'codeapi.worker.id': registration.workerId,
+      });
+    }
     if (result === -2) {
       throw new BridgeStoreError(
         'WORKER_QUARANTINED',
@@ -898,6 +1176,8 @@ export class RedisBridgeStore {
       if (Date.now() >= record.queueDeadlineAtMs) return {
         state: 'failed', error: { code: 'WORKSPACE_QUEUE_TIMEOUT', message: 'Workspace admission deadline expired. The operation was not started.' },
       };
+      // Keep existing durable submissions queued; admitted work still settles.
+      if (await this.isDraining()) return;
       const registration = await this.prepareDurableWorkspaceTool({
         ...record, queueWaitMs: Math.max(1, record.queueDeadlineAtMs - Date.now()),
       });
@@ -936,6 +1216,13 @@ export class RedisBridgeStore {
         workspaceLeaseSlot: slot, executionKind: 'workspace_tool', durableRequestKey: record.key,
         expiresAt: new Date(Date.now() + record.executionTimeoutMs).toISOString(),
         request: record.request,
+        ...(record.request.operation === 'create_worktree' && record.worktreeOwnerScope != null &&
+          registration.capabilities.workspaceTools?.worktreeOwnerScope === true
+          ? { worktreeOwnerScope: record.worktreeOwnerScope } : {}),
+        ...(record.request.operation === 'execute_command' && record.executionTimeoutMs ===
+          (record.request.timeoutMs ?? 0) + BRIDGE_WORKSPACE_COMMAND_SETTLEMENT_RESERVE_MS
+          ? { commandSettlementReserveMs: BRIDGE_WORKSPACE_COMMAND_SETTLEMENT_RESERVE_MS }
+          : {}),
       };
       const ready = await this.dispatchableRegistration(record.workerId);
       if (ready == null) throw new BridgeStoreError('WORKER_OFFLINE', 'Code environment is temporarily unavailable');
@@ -945,21 +1232,34 @@ export class RedisBridgeStore {
         !supportsWorkspaceTool(ready.registration, record.request, this.detachedCommandsOffered)) {
         throw new BridgeStoreError('WORKER_FENCED', 'Code environment changed before admission');
       }
-      await this.enqueueForActiveIncarnation(assignment, assignmentTtlSeconds(Date.parse(assignment.expiresAt)), ready.readyToken, guard);
+      try {
+        const ticketRegistration = this.checkpointLeaseTicketsEnabled && record.requireTenantBinding &&
+          ready.registration.binding?.tenantId === record.tenantId && ready.readyToken != null &&
+          slot !== undefined && isCheckpointDigest(assignment.worktreeOwnerScope) &&
+          ready.registration.checkpointTicketPairingGeneration != null ? ready.registration : undefined;
+        await this.enqueueForActiveIncarnation(assignment, assignmentTtlSeconds(Date.parse(assignment.expiresAt)),
+          ready.readyToken, guard, ticketRegistration, ready.registration);
+      } catch (error) {
+        // The atomic drain check rejected enqueue; release only our reservation.
+        if (!(error instanceof BridgeDrainError)) throw error;
+        if (slot === undefined) await this.releaseLock(record.workerId, record.id, guard);
+        else await new BridgeWorkspaceSlots(this.redis).release(record.workerId, registration.incarnationId, record.id, guard);
+      }
       return;
     }
     const assignment = record.assignment;
     if (assignment == null) throw new Error('Durable admitted request has no assignment');
+    let raw: string | null;
     let settlement: CodeBridgeWorkspaceSettlement;
     try {
-      const raw = await boundedCommand(this.redis.get(settlementKey(record.id)), this.redisCommandTimeoutMs, 'Durable settlement lookup');
+      raw = await boundedCommand(this.redis.get(settlementKey(record.id)), this.redisCommandTimeoutMs, 'Durable settlement lookup');
       if (raw == null && record.cancelRequested !== true && Date.now() < Date.parse(assignment.expiresAt)) return;
-      if (raw != null) settlement = JSON.parse(raw) as CodeBridgeWorkspaceSettlement;
-      else {
+      if (raw == null) {
         const controller = new AbortController();
         if (record.cancelRequested === true) controller.abort();
-        settlement = await this.waitForSettlement(assignment, Date.parse(assignment.expiresAt), controller.signal) as unknown as CodeBridgeWorkspaceSettlement;
+        raw = await this.waitForSettlementBytes(assignment, Date.parse(assignment.expiresAt), controller.signal);
       }
+      settlement = JSON.parse(raw) as CodeBridgeWorkspaceSettlement;
     } catch (error) {
       if (!(error instanceof BridgeStoreError) || error.code !== 'ASSIGNMENT_EXPIRED') throw error;
       if (record.cancelRequested === true && !isWorkspaceMutation(record.request)) return { state: 'cancelled' };
@@ -969,22 +1269,39 @@ export class RedisBridgeStore {
       if (!isWorkspaceToolResult(record.request, settlement.result, record.registration.capabilities.workspaceTools)) {
         return { state: 'failed', error: { code: 'RESULT_INVALID', message: 'Code environment returned an invalid workspace result. Do not replay this operation.' } };
       }
-      return { state: 'completed', result: settlement.result, settlement };
+      return {
+        state: 'completed', result: settlement.result, settlement,
+        ...(this.checkpointProofEnabled && assignment.worktreeOwnerScope != null &&
+          assignment.workspaceLeaseSlot !== undefined && record.request.operation === 'create_worktree'
+          ? { checkpointSettlementDigest: tokenHash(raw) } : {}),
+      };
     }
+    const commandFailure = readBridgeCommandFailure(settlement.commandFailure);
     return {
       state: record.cancelRequested === true ? 'cancelled' : 'failed',
-      error: { code: settlement.errorCode ?? 'WORKSPACE_TOOL_REJECTED', message: settlement.error }, settlement,
+      error: {
+        code: settlement.errorCode ?? 'WORKSPACE_TOOL_REJECTED', message: settlement.error,
+        ...(commandFailure !== undefined ? { commandFailure } : {}),
+      },
+      settlement,
     };
   }
 
   async finishDurableWorkspaceTool(record: StoredWorkspaceRequest): Promise<void> {
     if (record.assignment != null) {
-      if (record.settlement != null) await this.commitPendingWorkspace(record.assignment, record.settlement, record.key);
+      if (record.settlement != null) {
+        await this.commitPendingWorkspace(record.assignment, record.settlement, record.key, record);
+      }
       await this.cleanupDispatch(record.workerId, record.id, record.assignment);
+      await this.releaseManagedWriter(record.assignment);
     } else {
       await this.cleanupUnassignedSlot(record.workerId, record.registration.incarnationId, record.id);
     }
     await new BridgeAdmissionQueue(this.redis).leave(record.workerId, record.id);
+  }
+
+  private async isDraining(): Promise<boolean> {
+    return (await boundedCommand(this.redis.exists(BRIDGE_DRAIN_KEY), this.redisCommandTimeoutMs, 'Bridge drain read')) === 1;
   }
 
   async dispatchWorkspaceTool(args: {
@@ -1002,7 +1319,7 @@ export class RedisBridgeStore {
         'Invalid workspace tool request',
       );
     }
-    return (await this.dispatch({
+    return (await this.dispatchAssignment({
       ...args,
       body: {} as t.PayloadBody,
       headers: {},
@@ -1023,26 +1340,17 @@ export class RedisBridgeStore {
         }
         return settlement;
       },
-    })) as unknown as CodeBridgeWorkspaceSettlement;
+    }, true)) as unknown as CodeBridgeWorkspaceSettlement;
   }
 
-  async dispatch(args: {
-    workerId: string;
-    tenantId?: string;
-    requireTenantBinding?: boolean;
-    body: t.PayloadBody;
-    headers: Record<string, string>;
-    workspaceRequest?: WorkspaceToolRequest;
-    workspaceId?: string;
-    runtimeSessionId?: string;
-    deadlineAtMs: number;
-    executionTimeoutMs?: number;
-    signal: AbortSignal;
-    finalize?: (
-      settlement: CodeBridgeSettlement,
-      registration: RegisteredBridgeWorker,
-    ) => Promise<CodeBridgeSettlement>;
-  }): Promise<CodeBridgeSettlement> {
+  async dispatch(args: BridgeDispatchArgs): Promise<CodeBridgeSettlement> {
+    return this.dispatchAssignment(args);
+  }
+
+  private async dispatchAssignment(
+    args: BridgeDispatchArgs,
+    workspaceValidationOnly = false,
+  ): Promise<CodeBridgeSettlement> {
     if (args.workspaceRequest != null && args.workspaceId != null) {
       throw new BridgeStoreError(
         'ASSIGNMENT_INVALID',
@@ -1064,6 +1372,9 @@ export class RedisBridgeStore {
     let dispatchable: Awaited<ReturnType<typeof this.dispatchableRegistration>>;
     try {
       this.assertDispatchActive(args.signal, args.deadlineAtMs);
+      if (await this.dispatchCommand(() => this.isDraining(), args, 'Bridge admission drain check')) {
+        throw new BridgeDrainError();
+      }
       dispatchable = await this.dispatchCommand(
         () => this.dispatchableRegistration(args.workerId),
         args,
@@ -1349,7 +1660,12 @@ export class RedisBridgeStore {
         ...(args.workspaceRequest != null
           ? {
               executionKind: 'workspace_tool' as const,
+              ...(workspaceValidationOnly ? { workspaceValidationOnly: true as const } : {}),
               request: args.workspaceRequest,
+              ...(args.workspaceRequest.operation === 'execute_command' && args.executionTimeoutMs ===
+                (args.workspaceRequest.timeoutMs ?? 0) + BRIDGE_WORKSPACE_COMMAND_SETTLEMENT_RESERVE_MS
+                ? { commandSettlementReserveMs: BRIDGE_WORKSPACE_COMMAND_SETTLEMENT_RESERVE_MS }
+                : {}),
             }
           : args.workspaceId != null
             ? {
@@ -1377,7 +1693,7 @@ export class RedisBridgeStore {
             return this.enqueueForActiveIncarnation(
               assignment!,
               assignmentTtlSeconds(Date.parse(assignment!.expiresAt)),
-              readyToken,
+              readyToken, undefined, undefined, registration,
             );
           },
           args,
@@ -1504,6 +1820,7 @@ export class RedisBridgeStore {
       if (resultCommitted) {
         try {
           await this.cleanupWithRetry(args.workerId, assignmentId, assignment);
+          if (assignment != null) await this.releaseManagedWriter(assignment);
         } catch {
           // The lock and assignment have deadline-derived TTLs. Preserve the
           // already committed result rather than turning cleanup availability
@@ -1528,6 +1845,7 @@ export class RedisBridgeStore {
     signal?: AbortSignal,
     identityId?: string,
     slot?: number,
+    ticketAuth?: PairedAuthorization,
   ): Promise<CodeBridgeAssignment | undefined> {
     if (slot !== undefined) {
       const registration = await this.registration(workerId);
@@ -1610,7 +1928,8 @@ export class RedisBridgeStore {
           continue;
         }
         if (Date.parse(assignment.expiresAt) <= Date.now()) {
-          const acknowledged =
+          if (await this.closeUnstartedManagedWriter(assignment, signal)) continue;
+          const acknowledged = this.managedWriter(assignment) != null ||
             (await this.leaseCommand(
               this.redis.get(leaseAckKey(workerId, incarnationId, slot)),
               signal,
@@ -1639,10 +1958,23 @@ export class RedisBridgeStore {
           workerIdentityId: _workerIdentityId,
           workspaceFence: _workspaceFence,
           durableRequestKey: _durableRequestKey,
+          worktreeOwnerScope,
+          checkpointLeaseTicket: _checkpointLeaseTicket,
           ...wireAssignment
         } = assignment;
+        const ticket = this.checkpointLeaseTicketsEnabled && ticketAuth != null
+          ? await this.leaseCommand(this.checkpointLeaseTicket(assignment, registration, ticketAuth),
+              signal, 'Bridge checkpoint lease ticket')
+          : undefined;
+        if (signalAborted(signal)) {
+          await this.returnLease(assignment);
+          return undefined;
+        }
         return {
           ...wireAssignment,
+          ...(ticket != null ? { checkpointLeaseTicket: ticket } : {}),
+          ...(worktreeOwnerScope != null && registration.capabilities.workspaceTools?.worktreeOwnerScope === true
+            ? { worktreeOwnerScope } : {}),
           remainingMs: Math.max(
             0,
             Date.parse(assignment.expiresAt) - Date.now(),
@@ -1660,6 +1992,54 @@ export class RedisBridgeStore {
       }
     }
     return undefined;
+  }
+
+  private async checkpointLeaseTicket(
+    assignment: StoredAssignment,
+    registration: RegisteredBridgeWorker,
+    auth: PairedAuthorization,
+  ): Promise<CodeBridgeAssignment['checkpointLeaseTicket']> {
+    const { workerId, incarnationId, assignmentId, workspaceLeaseSlot: slot, workspaceFence,
+      durableRequestKey } = assignment;
+    const pairingGeneration = registration.checkpointTicketPairingGeneration;
+    if (!this.offersCheckpointLeaseTicket(registration, auth) ||
+      pairingGeneration !== String(auth.pairingGeneration) ||
+      assignment.workerIdentityId !== auth.identityId || slot === undefined || workspaceFence == null ||
+      durableRequestKey == null || assignment.executionKind !== 'workspace_tool' ||
+      (assignment.request as WorkspaceToolRequest).operation !== 'create_worktree' ||
+      !isCheckpointDigest(assignment.worktreeOwnerScope) || auth.binding == null || auth.identityId == null) return;
+    const parent = workspaceFenceParent(workspaceFence);
+    if (parent == null) return;
+    const fence = workspaceQuarantineKey(workerId, workspaceFence);
+    const keys = [
+      workspaceFenceReceiptKey(assignmentId), `${fence}:epoch`, fence, workspaceQuarantineKey(workerId, parent),
+      workerKey(workerId), workerReadyKey(workerId), workerIncarnationKey(workerId),
+      workerStableIdentityKey(workerId), `${PREFIX}:pairing-generation:${workerId}`,
+      workerIdentityKey(workerId), credentialDigestKey(auth.credentialId),
+      leaseClaimKey(workerId, incarnationId, slot), `${workerKey(workerId)}:workspace-slots`,
+      assignmentKey(assignmentId), assignmentDeadlineKey(assignmentId), durableRequestKey,
+      incarnationFenceKey(workerId, incarnationId), quarantineKey(workerId, incarnationId),
+      cancellationKey(assignmentId), settlementKey(assignmentId),
+    ];
+    const epoch = await this.redis.eval([
+      "local function get(key) return redis.pcall('GET', KEYS[key]) end",
+      "local function field(key, name) return redis.pcall('HGET', KEYS[key], name) end",
+      "local raw = field(1, 'checkpointLeaseTicketV1')",
+      "if type(raw) ~= 'string' then return nil end",
+      'local ok, ticket = pcall(cjson.decode, raw)',
+      "if not ok or type(ticket) ~= 'table' or type(ticket.epoch) ~= 'string' or type(ticket.ready) ~= 'string' then return nil end",
+      "if field(1, 'metadata') ~= ARGV[1] or field(1, 'epoch') ~= ticket.epoch or get(2) ~= ticket.epoch or get(3) ~= ARGV[2] then return nil end",
+      "if get(5) ~= ARGV[3] or get(6) ~= ticket.ready or get(7) ~= ARGV[4] or get(8) ~= ARGV[5] then return nil end",
+      "if ticket.pairingGeneration ~= ARGV[6] or (get(9) or '0') ~= ARGV[6] or get(10) ~= ARGV[7] or type(get(11)) ~= 'string' then return nil end",
+      'if ticket.ownerScope ~= ARGV[10] or ticket.tenantId ~= ARGV[11] or ticket.credentialId ~= ARGV[7] then return nil end',
+      "if get(12) ~= ARGV[2] or field(13, 'a:' .. ARGV[8]) ~= ARGV[2] or field(13, 'i:' .. ARGV[8]) ~= ARGV[4] then return nil end",
+      "if get(14) ~= ARGV[9] or get(15) ~= '1' or field(16, 'state') ~= 'admitted' or field(16, 'assignment') ~= ARGV[9] then return nil end",
+      "if redis.call('EXISTS', KEYS[4], KEYS[17], KEYS[18], KEYS[19], KEYS[20]) ~= 0 then return nil end",
+      'return ticket.epoch',
+    ].join('\n'), keys.length, ...keys, JSON.stringify(ownership(assignment)), assignmentId,
+    JSON.stringify(registration), incarnationId, auth.identityId, pairingGeneration, auth.credentialId,
+    String(slot), JSON.stringify(assignment), assignment.worktreeOwnerScope, auth.binding.tenantId);
+    if (typeof epoch === 'string' && /^[1-9][0-9]{0,18}$/.test(epoch)) return { version: 1, epoch };
   }
 
   async acknowledgeLease(
@@ -1680,39 +2060,53 @@ export class RedisBridgeStore {
       signal,
       'Bridge acknowledgement registration read',
     );
-    if (
-      assignment == null ||
-      assignment.workerId !== workerId ||
-      assignment.incarnationId !== incarnationId ||
-      registration?.incarnationId !== incarnationId ||
-      assignment.generation !== generation ||
-      tokenHash(leaseToken) !== assignment.leaseTokenHash
-    ) {
+    // An acknowledgement does not check the worker identity.
+    const stale = replacedIncarnation(assignment, workerId, incarnationId, registration) ??
+      staleRegistration(registration, incarnationId) ??
+      (assignment == null ? undefined
+        : staleOwnership(assignment, { incarnationId, generation, leaseToken }, assignment.workerIdentityId));
+    if (stale != null || assignment == null) {
+      logFenced('ack', workerId, assignmentId, stale ?? 'assignment_missing');
       throw new BridgeStoreError(
         'ASSIGNMENT_FENCED',
         'Bridge assignment lease acknowledgement is stale',
       );
     }
     const ttlSeconds = assignmentTtlSeconds(Date.parse(assignment.expiresAt));
+    const managed = this.managedWriter(assignment);
+    const keys = [leaseClaimKey(workerId, incarnationId, assignment.workspaceLeaseSlot),
+      leaseAckKey(workerId, incarnationId, assignment.workspaceLeaseSlot), workerIncarnationKey(workerId)];
+    if (managed != null) keys.push(managed.receipt);
     const acknowledged = Number(
       await this.leaseCommand(
         this.redis.eval(
           [
             "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end",
+            "if redis.call('GET', KEYS[3]) ~= ARGV[3] then return 0 end",
+            ...(managed == null ? [] : [
+              // The ordinary ACK key can expire or be deleted by a lease return.
+              // Preserve positive evidence for the lifetime of the exact receipt.
+              "if redis.call('HGET', KEYS[4], 'restoreWriter') == '1' then",
+              "  if redis.call('HGET', KEYS[4], 'metadata') ~= ARGV[4] then return 0 end",
+              "  redis.call('HSET', KEYS[4], 'restoreWriterAcked', '1')",
+              'end',
+            ]),
             "redis.call('SET', KEYS[2], ARGV[1], 'EX', ARGV[2])",
             'return 1',
           ].join('\n'),
-          2,
-          leaseClaimKey(workerId, incarnationId, assignment.workspaceLeaseSlot),
-          leaseAckKey(workerId, incarnationId, assignment.workspaceLeaseSlot),
+          keys.length,
+          ...keys,
           assignmentId,
           String(ttlSeconds),
+          incarnationId,
+          ...(managed == null ? [] : [managed.exact]),
         ),
         signal,
         'Bridge lease acknowledgement',
       ),
     );
     if (acknowledged !== 1) {
+      logFenced('ack', workerId, assignmentId, 'claim');
       throw new BridgeStoreError(
         'ASSIGNMENT_FENCED',
         'Bridge assignment is not the active lease claim',
@@ -1855,7 +2249,10 @@ export class RedisBridgeStore {
     signal?: AbortSignal,
     identityId?: string,
     quarantineWorkspace = false,
+    checkpointCandidate?: CheckpointCandidate,
+    authorization?: PairedAuthorization,
   ): Promise<void> {
+    settlement = withValidCommandFailure(settlement);
     if (quarantineWorkspace) {
       await this.quarantineSettledWorkspace(
         workerId,
@@ -1872,23 +2269,31 @@ export class RedisBridgeStore {
       signal,
       'Bridge settlement existing read',
     );
-    if (
-      existingSettlement != null &&
-      existingSettlement !== serializedSettlement &&
-      hasLaneGit(settlement.status === 'fulfilled' ? settlement.result : undefined)
-    ) {
+    if (existingSettlement != null && existingSettlement !== serializedSettlement) {
       // A retry of a committed settlement must stay recognizable whichever way this replica's
-      // lane Git setting differs from the replica that committed it.
-      const stripped = withoutLaneGit(settlement);
-      if (existingSettlement === JSON.stringify(stripped)) {
-        settlement = stripped;
+      // lane Git or command resources setting differs from the replica that committed it.
+      const committed = strippedVariants(settlement).find(
+        (variant) => JSON.stringify(variant) === existingSettlement,
+      );
+      if (committed !== undefined) {
+        settlement = committed;
         serializedSettlement = existingSettlement;
       }
     }
     if (
       existingSettlement != null &&
+      existingSettlement !== serializedSettlement &&
+      sameRejectionApartFromCommandFailure(existingSettlement, settlement)
+    ) {
+      // A replica that predates the field stores the cause unvalidated; the outcome is the same.
+      settlement = JSON.parse(existingSettlement) as AnyCodeBridgeSettlement;
+      serializedSettlement = existingSettlement;
+    }
+    if (
+      existingSettlement != null &&
       existingSettlement !== serializedSettlement
     ) {
+      logFenced('settle', workerId, assignmentId, 'different_result');
       throw new BridgeStoreError(
         'ASSIGNMENT_FENCED',
         'Bridge assignment was already settled with a different result',
@@ -1923,13 +2328,10 @@ export class RedisBridgeStore {
       signal,
       'Bridge settlement registration read',
     );
-    if (
-      settlement.incarnationId !== assignment.incarnationId ||
-      registration?.incarnationId !== settlement.incarnationId ||
-      settlement.generation !== assignment.generation ||
-      tokenHash(settlement.leaseToken) !== assignment.leaseTokenHash ||
-      assignment.workerIdentityId !== identityId
-    ) {
+    const stale = staleOwnership(assignment, settlement, identityId) ??
+      staleRegistration(registration, settlement.incarnationId);
+    if (stale != null || registration == null) {
+      logFenced('settle', workerId, assignmentId, stale ?? 'registration_missing');
       throw new BridgeStoreError(
         'ASSIGNMENT_FENCED',
         'Bridge assignment lease is stale',
@@ -1946,12 +2348,38 @@ export class RedisBridgeStore {
     }
     // Uses the assignment and registration already read above: no extra round trips on the
     // settlement path, which has only a short grace after the command ran.
-    const sanitized = this.sanitizeLaneGit(assignmentId, settlement, assignment, registration);
+    const sanitized = this.sanitizeCommandResources(
+      assignmentId,
+      this.sanitizeLaneGit(assignmentId, settlement, assignment, registration),
+      assignment,
+      registration,
+    );
     if (sanitized !== settlement) {
       settlement = sanitized;
       serializedSettlement = JSON.stringify(settlement);
     }
     const ttlSeconds = assignmentOutcomeTtlSeconds(assignment);
+    // This synchronous tool path has no external finalizer. A worker cleanup
+    // acknowledgement can finish its commit even after the dispatch waiter dies.
+    const validatedWorkspaceTool =
+      assignment.workspaceValidationOnly === true &&
+      assignment.workspaceLeaseSlot !== undefined &&
+      assignment.durableRequestKey == null &&
+      settlement.status === 'fulfilled' &&
+      isWorkspaceToolRequest(assignment.request) &&
+      isWorkspaceToolResult(
+        assignment.request,
+        settlement.result,
+        registration.capabilities.workspaceTools,
+      );
+    const enrollment = this.restoreDispatch;
+    const paired = this.restoreDispatchAuthorization(workerId, identityId, authorization);
+    const managedOutcome = paired != null && enrollment != null &&
+      assignment.executionKind === 'workspace_tool' && isWorkspaceToolRequest(assignment.request) &&
+      assignment.request.operation === 'write_file' && assignment.request.workspaceId === enrollment.workspaceId &&
+      assignment.request.worktree !== undefined && assignment.request.workspaceInstanceId === undefined &&
+      assignment.workspaceLeaseSlot !== undefined &&
+      (settlement.status === 'rejected' || isWorkspaceToolResult(assignment.request, settlement.result, registration.capabilities.workspaceTools));
     const settlementKeys = [
       assignmentKey(assignmentId),
       settlementKey(assignmentId),
@@ -1977,6 +2405,25 @@ export class RedisBridgeStore {
       `${PREFIX}:stable-identity:${workerId}`,
       workerIncarnationKey(workerId),
     );
+    if (validatedWorkspaceTool || managedOutcome) {
+      settlementKeys.push(workspaceFenceReceiptKey(assignmentId));
+    }
+    const settlementArgs = [
+      serializedSettlement, String(ttlSeconds), assignmentId, settlement.status,
+      identityId ?? '', hasWorkspace ? '1' : '0', settlement.incarnationId,
+      assignment.workspaceLeaseSlot === undefined ? '0' : '1', validatedWorkspaceTool ? '1' : '0',
+      String(settlementKeys.length - Number(validatedWorkspaceTool || managedOutcome)),
+      ...(managedOutcome ? [JSON.stringify(ownership(assignment)), String(paired.pairingGeneration), paired.credentialId] : []),
+    ];
+    if (managedOutcome) settlementKeys.push(`${PREFIX}:pairing-generation:${workerId}`,
+      workerIdentityKey(workerId), credentialDigestKey(paired.credentialId));
+    const checkpoint = this.checkpointProofEnabled && settlement.status === 'fulfilled' &&
+      checkpointCandidate != null && isCheckpointDigest(checkpointCandidate.commitment) &&
+      authorization != null && assignment.worktreeOwnerScope != null
+      ? checkpointTransition(settlementKeys, settlementArgs,
+        await this.readCheckpointContext(assignment, { authorization, signal }),
+        { kind: 'settlement', candidate: checkpointCandidate, digest: tokenHash(serializedSettlement), ackKey: settlementKeys[3] })
+      : [];
     const script = [
       "local existing = redis.call('GET', KEYS[2])",
       'if existing then',
@@ -1986,39 +2433,56 @@ export class RedisBridgeStore {
       "if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end",
       'if ARGV[6] == "1" and redis.call(\'GET\', KEYS[6]) ~= ARGV[3] then return -2 end',
       'if ARGV[4] ~= "rejected" and redis.call(\'EXISTS\', KEYS[5]) == 0 then return -3 end',
-      'local stableIdentityKey = KEYS[#KEYS - 1]',
+      'local last = tonumber(ARGV[10])',
+      'local stableIdentityKey = KEYS[last - 1]',
       'if ARGV[5] ~= "" then',
       "  if redis.call('GET', stableIdentityKey) ~= ARGV[5] then return -4 end",
       "elseif redis.call('EXISTS', stableIdentityKey) == 1 then return -4",
       'end',
-      "if redis.call('GET', KEYS[#KEYS]) ~= ARGV[7] then return -4 end",
+      "if redis.call('GET', KEYS[last]) ~= ARGV[7] then return -4 end",
       'redis.call(\'SET\', KEYS[2], ARGV[1], \"EX\", ARGV[2])',
+      ...checkpoint,
+      ...(managedOutcome ? [
+        "if redis.call('GET', KEYS[3]) == ARGV[3] and redis.call('GET', KEYS[4]) == ARGV[3] and redis.call('HGET', KEYS[last + 1], 'metadata') == ARGV[11] and",
+        "  (redis.call('GET', KEYS[last + 2]) or '0') == ARGV[12] and redis.call('GET', KEYS[last + 3]) == ARGV[13] and redis.call('EXISTS', KEYS[last + 4]) == 1 then",
+        "  redis.call('HSET', KEYS[last + 1], 'restoreWriterSettled', '1')",
+        'end',
+      ] : []),
       "if redis.call('GET', KEYS[3]) == ARGV[3] then redis.call('DEL', KEYS[3], KEYS[4]) end",
       'if ARGV[6] == "1" and ARGV[4] == "rejected" and ARGV[8] ~= "1" then',
       "  redis.call('DEL', KEYS[6])",
       'end',
+      "if ARGV[9] == '1' and redis.call('EXISTS', KEYS[last + 1]) == 1 then",
+      "  redis.call('HSET', KEYS[last + 1], 'validatedWorkspaceTool', '1')",
+      'end',
       'return 1',
     ].join('\n');
-    const accepted = Number(
+    let accepted = Number(
       await this.leaseCommand(
         this.redis.eval(
           script,
           settlementKeys.length,
           ...settlementKeys,
-          serializedSettlement,
-          String(ttlSeconds),
-          assignmentId,
-          settlement.status,
-          identityId ?? '',
-          hasWorkspace ? '1' : '0',
-          settlement.incarnationId,
-          assignment.workspaceLeaseSlot === undefined ? '0' : '1',
+          ...settlementArgs,
         ),
         signal,
         'Bridge settlement commit',
       ),
     );
+    if (accepted === -1 && settlement.status === 'rejected') {
+      // Another replica may have committed the rejection after our initial read.
+      const committed = await this.leaseCommand(
+        this.redis.get(settlementKey(assignmentId)),
+        signal,
+        'Bridge settlement concurrent read',
+      );
+      if (committed != null && sameRejectionApartFromCommandFailure(committed, settlement)) {
+        settlement = JSON.parse(committed) as AnyCodeBridgeSettlement;
+        accepted = 2;
+      }
+    }
     if (accepted === -1) {
+      logFenced('settle', workerId, assignmentId, 'different_result');
       throw new BridgeStoreError(
         'ASSIGNMENT_FENCED',
         'Bridge assignment was already settled with a different result',
@@ -2037,6 +2501,7 @@ export class RedisBridgeStore {
       );
     }
     if (accepted === -4) {
+      logFenced('settle', workerId, assignmentId, 'owner_changed');
       throw new BridgeStoreError(
         'ASSIGNMENT_FENCED',
         'Bridge assignment owner changed before settlement was committed',
@@ -2091,6 +2556,32 @@ export class RedisBridgeStore {
     return withoutLaneGit(settlement);
   }
 
+  /**
+   * The optional `resources` beside a result gets the same treatment as `laneGit` inside it: kept
+   * whole or dropped, never an error.
+   */
+  private sanitizeCommandResources(
+    assignmentId: string,
+    settlement: AnyCodeBridgeSettlement,
+    assignment: StoredAssignment,
+    registration: RegisteredBridgeWorker | undefined,
+  ): AnyCodeBridgeSettlement {
+    if (!hasCommandResources(settlement)) return settlement;
+    const dropped = commandResourcesDropReason({
+      resources: settlement.status === 'fulfilled' ? settlement.resources : undefined,
+      command:
+        settlement.status === 'fulfilled' &&
+        assignment.executionKind === 'workspace_tool' &&
+        (assignment.request as WorkspaceToolRequest).operation === 'execute_command',
+      enabled: this.commandResourcesEnabled,
+      advertised:
+        registration?.capabilities.workspaceTools?.commandResultFeatures?.includes('resources') === true,
+    });
+    if (dropped === undefined) return settlement;
+    logger.debug('Dropped resources from a command settlement', { reason: dropped, assignmentId });
+    return withoutCommandResources(settlement);
+  }
+
   async cancelled(
     workerId: string,
     incarnationId: string,
@@ -2107,20 +2598,20 @@ export class RedisBridgeStore {
       signal,
       'Bridge cancellation registration read',
     );
-    if (
-      assignment == null ||
-      assignment.workerId !== workerId ||
-      assignment.incarnationId !== incarnationId ||
-      registration?.incarnationId !== incarnationId
-    ) {
+    const replaced = replacedIncarnation(assignment, workerId, incarnationId, registration);
+    if (replaced != null) {
+      logFenced('cancellation', workerId, assignmentId, replaced);
       return true;
     }
+    // A registration that lapsed between heartbeats is no successor: none can register while this
+    // incarnation holds the worker lock, and a fenced or quarantined incarnation leaves its marker.
     return (
       (await this.leaseCommand(
-        this.redis.exists(cancellationKey(assignmentId)),
+        this.redis.exists(cancellationKey(assignmentId), incarnationFenceKey(workerId, incarnationId),
+          quarantineKey(workerId, incarnationId)),
         signal,
         'Bridge cancellation marker read',
-      )) === 1
+      )) > 0
     );
   }
 
@@ -2164,6 +2655,8 @@ export class RedisBridgeStore {
     intent: AnyCodeBridgeSettlement,
     signal?: AbortSignal,
     identityId?: string,
+    checkpointCandidate?: CheckpointCandidate,
+    authorization?: PairedAuthorization,
   ): Promise<void> {
     await this.quarantineSettledWorkspace(
       workerId,
@@ -2172,7 +2665,118 @@ export class RedisBridgeStore {
       signal,
       identityId,
       false,
+      checkpointCandidate,
+      authorization,
     );
+  }
+
+  get checkpointProofRetrievalEnabled(): boolean {
+    return this.checkpointProofEnabled && this.checkpointProofDurability != null;
+  }
+
+  async checkpointProof(
+    workerId: string,
+    assignmentId: string,
+    request: CheckpointProofRequest,
+    authorization: PairedAuthorization,
+  ): Promise<CheckpointProof> {
+    const durability = this.checkpointProofDurability;
+    if (!this.checkpointProofEnabled || durability == null || authorization.workerId !== workerId ||
+      authorization.identityId == null || authorization.binding == null || !/^durable-[A-Za-z0-9_-]{24}$/.test(assignmentId)) {
+      return { state: 'unavailable' };
+    }
+    return readCheckpointProof(this.redis, workspaceFenceReceiptKey(assignmentId), request, assignmentId,
+      durability, this.redisCommandTimeoutMs, raw => {
+        if (raw.metadata == null || raw.epoch !== request.epoch) return;
+        const receipt = JSON.parse(raw.metadata) as AssignmentOwnership | null;
+        if (receipt == null || receipt.workerId !== workerId || receipt.assignmentId !== assignmentId ||
+          receipt.incarnationId !== request.originalIncarnationId || receipt.generation !== request.generation ||
+          receipt.workspaceLeaseSlot !== request.slot || receipt.workerIdentityId !== authorization.identityId) return;
+        const admission = readCheckpointAdmission(raw.checkpointAdmissionV1, raw.epoch);
+        if (admission == null || admission.pairingGeneration !== String(authorization.pairingGeneration) ||
+          admission.tenantId !== authorization.binding?.tenantId) return;
+        return this.checkpointContext(receipt, raw);
+      }, [incarnationFenceKey(workerId, request.incarnationId), quarantineKey(workerId, request.incarnationId),
+        workerIdentityKey(workerId), credentialDigestKey(authorization.credentialId)], authorization.activeCredentialId);
+  }
+
+  private checkpointContext(
+    receipt: AssignmentOwnership,
+    raw: Partial<Record<string, string>>,
+  ): CheckpointContext | undefined {
+    if (receipt.durableRequestKey == null || receipt.workerIdentityId == null ||
+      receipt.workspaceLeaseSlot === undefined || receipt.workspaceFence == null) return;
+    const parent = workspaceFenceParent(receipt.workspaceFence);
+    const admission = readCheckpointAdmission(raw.checkpointAdmissionV1, raw.epoch);
+    if (parent == null || admission == null || raw.metadata == null || raw.checkpointAdmissionV1 == null) return;
+    const { workerId, incarnationId, assignmentId } = receipt;
+    const fence = workspaceQuarantineKey(workerId, receipt.workspaceFence);
+    return {
+      keys: [workspaceFenceReceiptKey(assignmentId), `${fence}:epoch`, fence,
+        workspaceQuarantineKey(workerId, parent), workerIncarnationKey(workerId),
+        workerStableIdentityKey(workerId), `${PREFIX}:pairing-generation:${workerId}`,
+        incarnationFenceKey(workerId, incarnationId), quarantineKey(workerId, incarnationId), workerKey(workerId)],
+      epoch: admission.epoch,
+      args: [raw.metadata, raw.checkpointAdmissionV1, admission.epoch, assignmentId, incarnationId,
+        receipt.workerIdentityId, admission.pairingGeneration, admission.tenantId,
+        tokenHash(JSON.stringify([raw.metadata, raw.checkpointAdmissionV1]))],
+    };
+  }
+
+  private checkpointVoteAuthority(
+    receipt: AssignmentOwnership,
+    admission: CheckpointAdmission,
+    authorization: PairedAuthorization,
+  ): CheckpointContext['authority'] {
+    if (authorization.workerId !== receipt.workerId || authorization.identityId == null ||
+      authorization.identityId !== receipt.workerIdentityId || authorization.binding?.tenantId !== admission.tenantId ||
+      !Number.isSafeInteger(authorization.pairingGeneration) ||
+      String(authorization.pairingGeneration) !== admission.pairingGeneration ||
+      !isCheckpointDigest(authorization.activeCredentialId) || !isCheckpointDigest(authorization.credentialId)) return;
+    return { workerId: receipt.workerId, activeCredentialId: authorization.activeCredentialId,
+      credentialId: authorization.credentialId };
+  }
+
+  private async readCheckpointContext(
+    assignment: StoredAssignment,
+    source: { authorization: PairedAuthorization; signal?: AbortSignal } | { tenantId: string },
+  ): Promise<CheckpointContext | undefined> {
+    if (assignment.executionKind !== 'workspace_tool' || assignment.durableRequestKey == null ||
+      assignment.workspaceLeaseSlot === undefined || assignment.worktreeOwnerScope == null ||
+      !isWorkspaceToolRequest(assignment.request) || assignment.request.operation !== 'create_worktree') return;
+    try {
+      const [metadata, checkpointAdmissionV1, epoch, activeCredentialId] = await this.leaseCommand(
+        this.redis.hmget(workspaceFenceReceiptKey(assignment.assignmentId),
+          'metadata', 'checkpointAdmissionV1', 'epoch', 'checkpointActiveCredentialId'),
+        'authorization' in source ? source.signal : undefined, 'Checkpoint receipt read');
+      if (metadata == null || checkpointAdmissionV1 == null || epoch == null) return;
+      const receipt = JSON.parse(metadata) as AssignmentOwnership | null;
+      const admission = readCheckpointAdmission(checkpointAdmissionV1, epoch);
+      if (receipt == null || admission == null || admission.ownerScope !== assignment.worktreeOwnerScope ||
+        ('tenantId' in source && admission.tenantId !== source.tenantId) ||
+        receipt.assignmentId !== assignment.assignmentId || receipt.workerId !== assignment.workerId ||
+        receipt.incarnationId !== assignment.incarnationId || receipt.generation !== assignment.generation ||
+        receipt.workspaceLeaseSlot !== assignment.workspaceLeaseSlot || receipt.workspaceFence !== assignment.workspaceFence ||
+        receipt.workerIdentityId !== assignment.workerIdentityId || receipt.leaseTokenHash !== assignment.leaseTokenHash ||
+        receipt.durableRequestKey !== assignment.durableRequestKey || receipt.expiresAt !== assignment.expiresAt) return;
+      const context = this.checkpointContext(receipt, { metadata, checkpointAdmissionV1, epoch });
+      if (context == null) return;
+      // The reconciler has no signed request. It can only extend the authority
+      // accepted by settlement, not acquire a new one after rotation/re-pairing.
+      const authority = 'authorization' in source
+        ? this.checkpointVoteAuthority(receipt, admission, source.authorization)
+        : activeCredentialId != null && isCheckpointDigest(activeCredentialId)
+          ? { workerId: receipt.workerId, activeCredentialId } : undefined;
+      if (authority != null) return { ...context, authority };
+    } catch { /* An unavailable receipt must not decide ordinary settlement or cleanup. */ }
+  }
+
+  private restoreDispatchAuthorization(workerId: string, identityId?: string, auth?: PairedAuthorization) {
+    const checkout = this.restoreDispatch?.checkout;
+    return checkout != null && checkout.workerId === workerId && checkout.workerIdentityId === identityId &&
+      auth?.workerId === workerId && auth.identityId === identityId && auth.binding?.tenantId === checkout.tenantId &&
+      auth.pairingGeneration === checkout.pairingGeneration && auth.credentialId === auth.activeCredentialId
+      ? auth : undefined;
   }
 
   private async quarantineSettledWorkspace(
@@ -2182,6 +2786,8 @@ export class RedisBridgeStore {
     signal?: AbortSignal,
     identityId?: string,
     quarantine = true,
+    checkpointCandidate?: CheckpointCandidate,
+    authorization?: PairedAuthorization,
   ): Promise<void> {
     // Keep a small, expiring ownership receipt separate from assignment cleanup.
     // A local guard can fail to clear after the result has already committed.
@@ -2195,33 +2801,72 @@ export class RedisBridgeStore {
       raw.metadata == null
         ? undefined
         : (JSON.parse(raw.metadata) as AssignmentOwnership);
-    if (
-      receipt == null ||
-      receipt.workerId !== workerId ||
-      receipt.assignmentId !== assignmentId ||
-      receipt.workspaceFence == null ||
-      receipt.workspaceLeaseSlot === undefined ||
-      settlement.status !== 'rejected' ||
-      receipt.incarnationId !== settlement.incarnationId ||
-      receipt.generation !== settlement.generation ||
-      receipt.leaseTokenHash !== tokenHash(settlement.leaseToken) ||
-      receipt.workerIdentityId !== identityId
-    ) {
+    const operation = quarantine ? 'quarantine' : 'workspace-cleanup';
+    const stale = staleReceipt(receipt, workerId, assignmentId, settlement, identityId);
+    if (stale != null || receipt?.workspaceFence == null || receipt.workspaceLeaseSlot === undefined) {
+      logFenced(operation, workerId, assignmentId, stale ?? 'receipt_changed');
       throw new BridgeStoreError(
         'ASSIGNMENT_FENCED',
         'Workspace quarantine ownership is stale',
       );
     }
     const fence = workspaceQuarantineKey(workerId, receipt.workspaceFence);
+    const keys = [
+    receiptKey,
+    workerIncarnationKey(workerId),
+    workerStableIdentityKey(workerId),
+    `${fence}:epoch`,
+    fence,
+    settlementKey(assignmentId),
+    leaseClaimKey(
+      workerId,
+      receipt.incarnationId,
+      receipt.workspaceLeaseSlot,
+    ),
+    leaseAckKey(
+      workerId,
+      receipt.incarnationId,
+      receipt.workspaceLeaseSlot,
+    ),
+    ];
+    const args = [
+    raw.metadata,
+    receipt.incarnationId,
+    identityId ?? '',
+    raw.epoch,
+    assignmentId,
+    JSON.stringify(settlement),
+    assignmentOutcomeTtlSeconds(receipt),
+    quarantine ? '1' : '0',
+    this.detachedFenceTtlSeconds(receipt),
+    ];
+    const paired = !quarantine && raw.restoreWriterSettled === '1'
+      ? this.restoreDispatchAuthorization(workerId, identityId, authorization) : undefined;
+    if (paired != null) {
+      keys.push(`${PREFIX}:pairing-generation:${workerId}`, workerIdentityKey(workerId), credentialDigestKey(paired.credentialId));
+      args.push(String(paired.pairingGeneration), paired.credentialId);
+    }
+    let checkpoint: string[] = [];
+    if (this.checkpointProofEnabled && !quarantine && checkpointCandidate != null && authorization != null) {
+      const admission = readCheckpointAdmission(raw.checkpointAdmissionV1, raw.epoch);
+      if (admission != null) {
+        const authority = this.checkpointVoteAuthority(receipt, admission, authorization);
+        const context = authority == null ? undefined : this.checkpointContext(receipt, raw);
+        if (context != null) checkpoint = checkpointTransition(keys, args, { ...context, authority },
+          { kind: 'cleanup', candidate: checkpointCandidate });
+      }
+    }
     const accepted = Number(
       await this.leaseCommand(
         this.redis.eval(
           [
-            "if redis.call('HGET', KEYS[1], 'metadata') ~= ARGV[1] then return 0 end",
-            "if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[4] then return 0 end",
-            "if redis.call('GET', KEYS[2]) ~= ARGV[2] then return 0 end",
-            "if (redis.call('GET', KEYS[3]) or '') ~= ARGV[3] then return 0 end",
-            "if (redis.call('GET', KEYS[4]) or '0') ~= ARGV[4] then return 0 end",
+            "if redis.call('HGET', KEYS[1], 'metadata') ~= ARGV[1] then return -1 end",
+            "if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[4] then return -1 end",
+            "local registered = redis.call('GET', KEYS[2])",
+            'if not registered then return -2 end',
+            'if registered ~= ARGV[2] then return -3 end',
+            "if (redis.call('GET', KEYS[3]) or '') ~= ARGV[3] then return -4 end",
+            "if (redis.call('GET', KEYS[4]) or '0') ~= ARGV[4] then return -5 end",
             'if ARGV[8] == "1" then',
             // A completed cleanup receipt is terminal: a lost response must
             // not let a late quarantine overwrite a newer root owner.
@@ -2235,52 +2880,128 @@ export class RedisBridgeStore {
             "  redis.call('SET', KEYS[6], ARGV[6], 'EX', ARGV[7], 'NX')",
             'else',
             "  local fence = redis.call('GET', KEYS[5])",
-            "  if fence and string.sub(fence, 1, 12) == 'quarantined:' then return 0 end",
+            "  if fence and string.sub(fence, 1, 12) == 'quarantined:' then return -6 end",
+            ...checkpoint,
             "  redis.call('HSET', KEYS[1], 'localCleanup', '1')",
+            ...(paired == null ? [] : [
+              "  if redis.call('HGET', KEYS[1], 'restoreWriterSettled') == '1' and redis.call('EXISTS', KEYS[6]) == 1 and (redis.call('GET', KEYS[9]) or '0') == ARGV[10] and redis.call('GET', KEYS[10]) == ARGV[11] and redis.call('EXISTS', KEYS[11]) == 1 then",
+              "    redis.call('HSET', KEYS[1], 'restoreCleanupCredential', ARGV[11])",
+              '  end',
+            ]),
+            "  if fence == ARGV[5] and redis.call('HGET', KEYS[1], 'validatedWorkspaceTool') == '1' and redis.call('EXISTS', KEYS[6]) == 1 then",
+            "    redis.call('HSET', KEYS[1], 'resultCommitted', '1')",
+            '  end',
             "  if redis.call('HGET', KEYS[1], 'resultCommitted') == '1' and fence == ARGV[5] then redis.call('DEL', KEYS[5]) end",
             'end',
             "if redis.call('GET', KEYS[7]) == ARGV[5] then redis.call('DEL', KEYS[7]) end",
             "if redis.call('GET', KEYS[8]) == ARGV[5] then redis.call('DEL', KEYS[8]) end",
             'return 1',
           ].join('\n'),
-          8,
-          receiptKey,
-          workerIncarnationKey(workerId),
-          workerStableIdentityKey(workerId),
-          `${fence}:epoch`,
-          fence,
-          settlementKey(assignmentId),
-          leaseClaimKey(
-            workerId,
-            receipt.incarnationId,
-            receipt.workspaceLeaseSlot,
-          ),
-          leaseAckKey(
-            workerId,
-            receipt.incarnationId,
-            receipt.workspaceLeaseSlot,
-          ),
-          raw.metadata,
-          receipt.incarnationId,
-          identityId ?? '',
-          raw.epoch,
-          assignmentId,
-          JSON.stringify(settlement),
-          assignmentOutcomeTtlSeconds(receipt),
-          quarantine ? '1' : '0',
-          this.detachedFenceTtlSeconds(receipt),
+          keys.length,
+          ...keys,
+          ...args,
         ),
         signal,
         'Workspace quarantine fence commit',
       ),
     );
     if (accepted !== 1) {
+      logFenced(operation, workerId, assignmentId, RECEIPT_REFUSALS[accepted] ?? 'receipt_changed');
       throw new BridgeStoreError(
         'ASSIGNMENT_FENCED',
         'Workspace quarantine ownership changed or was reset',
       );
     }
     await this.cleanupWithRetry(workerId, assignmentId, receipt);
+    if (paired != null) await this.releaseManagedWriter(receipt, signal);
+  }
+
+  private managedWriter(assignment: AssignmentOwnership) {
+    const enrollment = this.restoreDispatch;
+    if (enrollment == null) return;
+    if ('request' in assignment && (!isWorkspaceToolRequest(assignment.request) ||
+      assignment.request.operation !== 'write_file' || assignment.request.workspaceId !== enrollment.workspaceId)) return;
+    const { checkout } = enrollment;
+    const { assignmentId, workerId, workspaceFence, workspaceLeaseSlot, workerIdentityId } = assignment;
+    if (checkout.workerId !== workerId || checkout.workerIdentityId !== workerIdentityId ||
+      workspaceFence == null || workspaceLeaseSlot === undefined ||
+      workspaceFenceParent(workspaceFence) !== `${NATIVE_WORKSPACE_FENCE_PREFIX}${enrollment.workspaceId}`) return;
+    return {
+      checkout, writer: restoreDispatchWriter(checkout), exact: JSON.stringify(ownership(assignment)),
+      receipt: workspaceFenceReceiptKey(assignmentId), fence: workspaceQuarantineKey(workerId, workspaceFence),
+    };
+  }
+
+  private unstartedManagedWriter(assignment: AssignmentOwnership, keys: string[], args: string[]) {
+    const managed = this.managedWriter(assignment);
+    if (managed == null) return [];
+    const { assignmentId, workerId, incarnationId, workspaceLeaseSlot: slot } = assignment;
+    const { writer, exact, receipt, fence } = managed;
+    const keyOffset = keys.length;
+    const argOffset = args.length;
+    const k = (i: number) => `KEYS[${keyOffset + i}]`;
+    const a = (i: number) => `ARGV[${argOffset + i}]`;
+    const script = [
+      'local function closeUnstartedWriter()',
+      `  local id = ${a(1)}`,
+      `  if redis.call('HGET', ${k(1)}, 'metadata') ~= ${a(2)} or redis.call('HGET', ${k(1)}, 'restoreWriter') ~= '1' then return false end`,
+      `  if redis.call('HEXISTS', ${k(1)}, 'restoreWriterAcked') ~= 0 or redis.call('GET', ${k(8)}) == id then return false end`,
+      `  local epoch = redis.call('HGET', ${k(1)}, 'epoch')`,
+      `  if not epoch or redis.call('GET', ${k(2)}) ~= epoch or redis.call('GET', ${k(3)}) ~= id then return false end`,
+      `  local assignment = redis.call('GET', ${k(5)})`,
+      `  if redis.call('EXISTS', ${k(4)}) ~= 0 or not assignment or redis.sha1hex(assignment) ~= redis.call('HGET', ${k(1)}, 'restoreWriterAssignment') then return false end`,
+      `  local claimed = redis.call('GET', ${k(7)}) == id`,
+      `  local queued = redis.call('LREM', ${k(6)}, 0, id)`,
+      '  if queued == 0 and not claimed then return false end',
+      // A lease handed out but not acknowledged can no longer pass the ACK
+      // gate. Positive queue/claim evidence is required; elapsed TTLs prove nothing.
+      `  if claimed then redis.call('DEL', ${k(7)}) end`,
+      `  redis.call('DEL', ${k(5)}, ${k(9)}, ${k(3)})`,
+      writer.finish(k(10), a(3), a(4), a(5), a(2)),
+      '  return true',
+      'end',
+      'if closeUnstartedWriter() then return 1 end',
+    ];
+    keys.push(receipt, `${fence}:epoch`, fence, settlementKey(assignmentId), assignmentKey(assignmentId),
+      queueKey(workerId, incarnationId, slot), leaseClaimKey(workerId, incarnationId, slot),
+      leaseAckKey(workerId, incarnationId, slot), assignmentDeadlineKey(assignmentId), writer.key);
+    args.push(assignmentId, exact, ...writer.args);
+    return script;
+  }
+
+  private async closeUnstartedManagedWriter(assignment: AssignmentOwnership, signal?: AbortSignal): Promise<boolean> {
+    const keys: string[] = [];
+    const args: string[] = [];
+    const script = this.unstartedManagedWriter(assignment, keys, args);
+    if (script.length === 0) return false;
+    return Number(await this.leaseCommand(this.redis.eval([...script, 'return 0'].join('\n'),
+      keys.length, ...keys, ...args), signal, 'Managed unstarted writer closure')) === 1;
+  }
+
+  private async releaseManagedWriter(assignment: AssignmentOwnership, signal?: AbortSignal): Promise<void> {
+    const managed = this.managedWriter(assignment);
+    if (managed == null) return;
+    const { checkout, writer, exact, receipt, fence } = managed;
+    const { assignmentId, workerId, incarnationId, workerIdentityId, durableRequestKey } = assignment;
+    // Either cleanup or durable finalization can be last. A rejected result can
+    // set resultCommitted and remove the assignment before the terminal outcome exists.
+    const [credential, epoch] = await this.leaseCommand(
+      this.redis.hmget(receipt, 'restoreCleanupCredential', 'epoch'), signal, 'Managed workspace cleanup proof');
+    if (credential == null || epoch == null) return;
+    await this.leaseCommand(this.redis.eval([
+      "if redis.call('HGET', KEYS[1], 'metadata') ~= ARGV[1] or redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[2] or redis.call('GET', KEYS[2]) ~= ARGV[2] then return 0 end",
+      "if redis.call('HGET', KEYS[1], 'restoreCleanupCredential') ~= ARGV[6] or redis.call('HGET', KEYS[1], 'restoreWriterSettled') ~= '1' or redis.call('HGET', KEYS[1], 'resultCommitted') ~= '1' or redis.call('HGET', KEYS[1], 'restoreWriterClosed') ~= '1' then return 0 end",
+      "if redis.call('EXISTS', KEYS[3]) ~= 0 or redis.call('EXISTS', KEYS[8]) ~= 1 or redis.call('EXISTS', KEYS[9]) ~= 0 then return 0 end",
+      ...(durableRequestKey == null ? [] : ["if redis.call('HGET', KEYS[1], 'restoreWriterDurable') ~= '1' then return 0 end"]),
+      "if redis.call('GET', KEYS[4]) ~= ARGV[3] or redis.call('GET', KEYS[5]) ~= ARGV[4] or (redis.call('GET', KEYS[6]) or '0') ~= ARGV[5] or redis.call('GET', KEYS[7]) ~= ARGV[6] or redis.call('EXISTS', KEYS[10]) ~= 1 then return 0 end",
+      writer.finish('KEYS[11]', 'ARGV[7]', 'ARGV[8]', 'ARGV[9]', 'ARGV[1]'),
+      'return 1',
+    ].join('\n'), 11,
+    receipt, `${fence}:epoch`, assignmentKey(assignmentId), workerIncarnationKey(workerId),
+    workerStableIdentityKey(workerId), `${PREFIX}:pairing-generation:${workerId}`, workerIdentityKey(workerId),
+    settlementKey(assignmentId), fence, credentialDigestKey(credential), writer.key,
+    exact, epoch, incarnationId, workerIdentityId!, String(checkout.pairingGeneration), credential, ...writer.args),
+    signal, 'Managed workspace writer release');
   }
 
   async resetWorkspace(
@@ -2384,6 +3105,14 @@ export class RedisBridgeStore {
     deadlineAtMs: number,
     signal: AbortSignal,
   ): Promise<CodeBridgeSettlement> {
+    return JSON.parse(await this.waitForSettlementBytes(assignment, deadlineAtMs, signal)) as CodeBridgeSettlement;
+  }
+
+  private async waitForSettlementBytes(
+    assignment: StoredAssignment,
+    deadlineAtMs: number,
+    signal: AbortSignal,
+  ): Promise<string> {
     let pollError: unknown;
     try {
       while (!signal.aborted && Date.now() < deadlineAtMs) {
@@ -2396,7 +3125,7 @@ export class RedisBridgeStore {
           'Bridge settlement poll',
           signal,
         );
-        if (raw != null) return JSON.parse(raw) as CodeBridgeSettlement;
+        if (raw != null) return raw;
         await delay(POLL_INTERVAL_MS, signal);
       }
     } catch (error) {
@@ -2414,6 +3143,9 @@ export class RedisBridgeStore {
       (assignment.executionKind === 'workspace_programmatic' ||
         (workspaceRequest != null && isWorkspaceMutation(workspaceRequest)));
     const cancelledDurableWorkspace = signal.aborted && assignment.durableRequestKey != null && workspaceRequest != null;
+    if (await this.closeUnstartedManagedWriter(assignment)) {
+      throw new BridgeStoreError('ASSIGNMENT_EXPIRED', 'Bridge assignment closed before execution');
+    }
     if (cancelledMutation || cancelledDurableWorkspace) {
       try {
         // Keep the acknowledged assignment available long enough for the
@@ -2439,7 +3171,7 @@ export class RedisBridgeStore {
             ),
             'Bridge cancelled workspace settlement poll',
           );
-          if (raw != null) return JSON.parse(raw) as CodeBridgeSettlement;
+          if (raw != null) return raw;
           await delay(
             Math.min(
               cancellationPollMs,
@@ -2487,7 +3219,7 @@ export class RedisBridgeStore {
       'Bridge settlement close',
     );
     if (finalSettlement != null) {
-      return JSON.parse(String(finalSettlement)) as CodeBridgeSettlement;
+      return String(finalSettlement);
     }
     if (pollError != null && !signal.aborted && Date.now() < deadlineAtMs) {
       throw pollError;
@@ -2525,9 +3257,39 @@ export class RedisBridgeStore {
     ttlSeconds: number,
     readyToken?: string,
     guard?: DurableWorkspaceGuard,
+    ticketRegistration?: RegisteredBridgeWorker,
+    registration?: RegisteredBridgeWorker,
   ): Promise<boolean> {
+    const selected = this.restoreDispatch;
+    const request = selected != null && assignment.executionKind === 'workspace_tool' && isWorkspaceToolRequest(assignment.request)
+      ? assignment.request : undefined;
+    const managed = selected != null && selected.checkout.workerId === assignment.workerId &&
+      request?.operation === 'write_file' && request.workspaceId === selected.workspaceId;
+    const checkout = managed ? selected.checkout : undefined;
+    const credential = registration?.credentialId;
+    if (checkout != null && (request?.worktree === undefined || request.workspaceInstanceId !== undefined ||
+      assignment.workspaceLeaseSlot === undefined ||
+      registration?.identityId !== checkout.workerIdentityId || registration.binding?.tenantId !== checkout.tenantId ||
+      credential == null || readyToken == null)) {
+      throw new BridgeStoreError('ASSIGNMENT_FENCED', 'Managed workspace writer is unavailable');
+    }
+    const writer = checkout == null ? undefined : restoreDispatchWriter(checkout);
+    const ticketGeneration = ticketRegistration?.checkpointTicketPairingGeneration;
+    const ticketCredential = ticketRegistration?.credentialId;
+    const ticketTenant = ticketRegistration?.binding?.tenantId;
+    const ticketOwner = assignment.worktreeOwnerScope;
+    const bindTicket = guard != null && ticketTenant != null && ticketGeneration != null && ticketCredential != null &&
+      ticketRegistration?.identityId === assignment.workerIdentityId && assignment.workerIdentityId != null &&
+      ticketOwner != null && readyToken != null;
+    // Writer and create-worktree ticket are mutually exclusive. On the writer
+    // path, the final keys are registration, pairing, identity, credential, and gate.
+    const lock = writer == null ? 'KEYS[#KEYS-1]' : 'KEYS[#KEYS-7]';
     const script = [
+      "if redis.call('EXISTS', KEYS[#KEYS]) == 1 then return -3 end",
       'local keyCount = tonumber(ARGV[10])',
+      ...(guard != null ? [] : assignment.workspaceLeaseSlot === undefined
+        ? [`if redis.call('GET', ${lock}) ~= ARGV[4] then return -4 end`]
+        : [`if redis.call('HGET', ${lock}, 'a:${assignment.workspaceLeaseSlot}') ~= ARGV[4] or redis.call('HGET', ${lock}, 'i:${assignment.workspaceLeaseSlot}') ~= ARGV[1] then return -4 end`]),
       ...(guard == null ? [] : [
         ...durableAdmissionFence('KEYS[keyCount + 1]', 'KEYS[keyCount + 2]', 'ARGV[11]', -2),
         ...(assignment.workspaceLeaseSlot === undefined
@@ -2554,6 +3316,11 @@ export class RedisBridgeStore {
       '  for i = 11, keyCount do if redis.call(\'EXISTS\', KEYS[i]) == 1 then return -1 end end',
       '  for i = 11, keyCount do redis.call(\'SREM\', KEYS[10], KEYS[i]) end',
       'end',
+      ...(writer == null ? [] : [
+        "if redis.call('EXISTS', KEYS[2], KEYS[8]) ~= 0 then return -5 end",
+        "if redis.call('GET', KEYS[#KEYS-6]) ~= ARGV[18] or (redis.call('GET', KEYS[#KEYS-5]) or '0') ~= ARGV[17] or redis.call('GET', KEYS[#KEYS-4]) ~= ARGV[19] or redis.call('GET', KEYS[#KEYS-3]) ~= ARGV[20] or redis.call('EXISTS', KEYS[#KEYS-2]) ~= 1 then return -5 end",
+        writer.claim('KEYS[#KEYS-1]', 'ARGV[14]', 'ARGV[15]', 'ARGV[16]', 'ARGV[8]'),
+      ]),
       'redis.call(\'SET\', KEYS[2], ARGV[2], \"EX\", ARGV[3])',
       "redis.call('RPUSH', KEYS[3], ARGV[4])",
       "redis.call('EXPIRE', KEYS[3], ARGV[3])",
@@ -2577,6 +3344,18 @@ export class RedisBridgeStore {
       "  local epoch = redis.call('GET', KEYS[9])",
       '  if redis.call(\'PTTL\', KEYS[9]) < tonumber(ARGV[12]) * 1000 then redis.call(\'EXPIRE\', KEYS[9], ARGV[12]) end',
       "  redis.call('HSET', KEYS[8], 'metadata', ARGV[8], 'epoch', epoch)",
+      ...(writer == null ? [] : [
+        "  redis.call('HSET', KEYS[8], 'restoreWriter', '1', 'restoreWriterAssignment', redis.sha1hex(ARGV[2]))",
+      ]),
+      ...(bindTicket ? [
+        "  if ARGV[9] == 'lane' and redis.pcall('GET', KEYS[#KEYS-5]) == ARGV[14] and",
+        "    (redis.pcall('GET', KEYS[#KEYS-4]) or '0') == ARGV[15] and",
+        "    redis.pcall('GET', KEYS[#KEYS-3]) == ARGV[16] and",
+        "    redis.pcall('GET', KEYS[#KEYS-2]) == ARGV[17] and type(redis.pcall('GET', KEYS[#KEYS-1])) == 'string' then",
+        // Deliberately not checkpointAdmissionV1: a ticket cannot opt this lease into proof votes.
+        "    redis.call('HSET', KEYS[8], 'checkpointLeaseTicketV1', cjson.encode({epoch = epoch, pairingGeneration = ARGV[15], ready = ARGV[7], ownerScope = ARGV[18], tenantId = ARGV[19], credentialId = ARGV[17]}))",
+        '  end',
+      ] : []),
       '  redis.call(\'EXPIRE\', KEYS[8], ARGV[12])',
       'end',
       ...(guard == null ? [] : [
@@ -2604,18 +3383,6 @@ export class RedisBridgeStore {
         ),
       );
     }
-    const receipt: AssignmentOwnership = {
-      assignmentId: assignment.assignmentId,
-      workerId: assignment.workerId,
-      incarnationId: assignment.incarnationId,
-      workspaceFence: assignment.workspaceFence,
-      workspaceLeaseSlot: assignment.workspaceLeaseSlot,
-      generation: assignment.generation,
-      leaseTokenHash: assignment.leaseTokenHash,
-      workerIdentityId: assignment.workerIdentityId,
-      expiresAt: assignment.expiresAt,
-      durableRequestKey: assignment.durableRequestKey,
-    };
     let fenceScope: '' | 'lane' | 'checkout' | 'detached' = '';
     if (assignment.workspaceLeaseSlot !== undefined) {
       keys.push(
@@ -2651,6 +3418,13 @@ export class RedisBridgeStore {
     if (guard != null) keys.push(guard.key, guard.claimKey,
       assignment.workspaceLeaseSlot === undefined ? lockKey(assignment.workerId)
         : `${workerKey(assignment.workerId)}:workspace-slots`);
+    if (guard == null) keys.push(assignment.workspaceLeaseSlot === undefined ? lockKey(assignment.workerId) : `${workerKey(assignment.workerId)}:workspace-slots`);
+    if (bindTicket) keys.push(workerKey(assignment.workerId), `${PREFIX}:pairing-generation:${assignment.workerId}`,
+      workerStableIdentityKey(assignment.workerId), workerIdentityKey(assignment.workerId), credentialDigestKey(ticketCredential));
+    if (writer != null) keys.push(workerKey(assignment.workerId), `${PREFIX}:pairing-generation:${assignment.workerId}`,
+      workerStableIdentityKey(assignment.workerId), workerIdentityKey(assignment.workerId),
+      credentialDigestKey(credential!), writer.key);
+    keys.push(BRIDGE_DRAIN_KEY);
     const result = await this.redis.eval(
       script,
       keys.length,
@@ -2662,13 +3436,19 @@ export class RedisBridgeStore {
       String(ttlSeconds * 1000),
       String(Date.parse(assignment.expiresAt)),
       readyToken ?? '',
-      JSON.stringify(receipt),
+      JSON.stringify(ownership(assignment)),
       fenceScope,
       keyCount,
       guard?.token ?? '',
       guard == null ? ttlSeconds : assignmentOutcomeTtlSeconds(assignment),
       this.detachedFenceTtlSeconds(assignment),
+      ...(writer == null ? [] : [...writer.args, checkout!.pairingGeneration, JSON.stringify(registration),
+        checkout!.workerIdentityId, credential!]),
+      ...(bindTicket ? [JSON.stringify(ticketRegistration), ticketGeneration, assignment.workerIdentityId!, ticketCredential, ticketOwner, ticketTenant] : []),
     );
+    if (Number(result) === -5) throw new BridgeStoreError('ASSIGNMENT_FENCED', 'Managed workspace writer is unavailable');
+    if (Number(result) === -4) throw new BridgeStoreError('ASSIGNMENT_FENCED', 'Bridge assignment reservation was revoked before enqueue');
+    if (Number(result) === -3) throw new BridgeDrainError();
     if (Number(result) === -1) {
       throw new BridgeStoreError(
         'WORKSPACE_QUARANTINED',
@@ -2756,13 +3536,48 @@ export class RedisBridgeStore {
     assignment: StoredAssignment,
     settlement: AnyCodeBridgeSettlement,
     durableKey?: string,
+    record?: StoredWorkspaceRequest,
   ): Promise<void> {
     if (assignment.workspaceLeaseSlot !== undefined) {
+      const keys = [
+        workspaceQuarantineKey(assignment.workerId, assignment.workspaceFence!),
+        workspaceFenceReceiptKey(assignment.assignmentId),
+      ];
+      const args = [assignment.assignmentId, settlement.status];
+      const managed = this.managedWriter(assignment);
+      const terminal = managed != null && record != null && durableKey != null &&
+        durableKey === assignment.durableRequestKey && record.id === assignment.assignmentId &&
+        record.workerId === assignment.workerId && record.rawAssignment != null && record.rawOutcome != null &&
+        (record.state === 'completed' || record.state === 'failed' || record.state === 'cancelled');
+      if (terminal) {
+        keys.push(durableKey, settlementKey(assignment.assignmentId));
+        args.push(managed.exact, record.state, record.rawAssignment!, record.rawOutcome!, JSON.stringify(settlement));
+      }
+      const checkpoint = this.checkpointProofEnabled && record?.state === 'completed' &&
+        settlement.status === 'fulfilled' && durableKey === assignment.durableRequestKey &&
+        durableKey != null && record.rawOutcome != null && record.rawAssignment != null &&
+        isCheckpointDigest(record.checkpointSettlementDigest) &&
+        record.id === assignment.assignmentId && record.workerId === assignment.workerId &&
+        record.request.operation === 'create_worktree' && assignment.worktreeOwnerScope != null &&
+        isWorkspaceToolResult(record.request, settlement.result, record.registration.capabilities.workspaceTools)
+        ? checkpointTransition(keys, args, await this.readCheckpointContext(assignment, { tenantId: record.tenantId }), {
+          kind: 'finalization', key: durableKey, digest: record.checkpointSettlementDigest,
+          outcome: record.rawOutcome, assignment: record.rawAssignment,
+        })
+        : [];
       const committed = Number(
         await boundedCommand(
           this.redis.eval(
             [
               "if redis.call('EXISTS', KEYS[2]) == 0 then return 0 end",
+              ...checkpoint,
+              ...(terminal ? [
+                "if redis.call('HGET', KEYS[2], 'metadata') == ARGV[3] and redis.call('HGET', KEYS[2], 'restoreWriterSettled') == '1' and",
+                "  redis.call('HGET', KEYS[3], 'state') == ARGV[4] and redis.call('HGET', KEYS[3], 'assignment') == ARGV[5] and",
+                "  redis.call('HGET', KEYS[3], 'outcome') == ARGV[6] and redis.call('GET', KEYS[4]) == ARGV[7] then",
+                "  redis.call('HSET', KEYS[2], 'restoreWriterDurable', '1')",
+                'end',
+              ] : []),
               "redis.call('HSET', KEYS[2], 'resultCommitted', '1')",
               // A worker rejects only work that left the root unchanged, so its fence need not
               // wait for a cleanup acknowledgement that a stopping worker may never deliver.
@@ -2770,14 +3585,9 @@ export class RedisBridgeStore {
               "if (ARGV[2] == 'rejected' or redis.call('HGET', KEYS[2], 'localCleanup') == '1') and redis.call('GET', KEYS[1]) == ARGV[1] then redis.call('DEL', KEYS[1]) end",
               'return 1',
             ].join('\n'),
-            2,
-            workspaceQuarantineKey(
-              assignment.workerId,
-              assignment.workspaceFence!,
-            ),
-            workspaceFenceReceiptKey(assignment.assignmentId),
-            assignment.assignmentId,
-            settlement.status,
+            keys.length,
+            ...keys,
+            ...args,
           ),
           this.redisCommandTimeoutMs,
           'Bridge native workspace result commit',
@@ -2801,6 +3611,10 @@ export class RedisBridgeStore {
       ...(durableKey == null ? [] : [
         'if redis.call(\'EXISTS\', KEYS[2]) == 1 then return 1 end',
       ]),
+      "if redis.call('GET', KEYS[1]) == 'quarantined:' .. ARGV[1] and redis.call('EXISTS', KEYS[#KEYS]) == 1 then",
+      ...(durableKey == null ? [] : ["  redis.call('SET', KEYS[2], '1', 'PX', 86400000)"]),
+      '  return 1',
+      'end',
       "if redis.call('GET', KEYS[1]) == ARGV[1] then",
       ...(durableKey == null
         ? ['  return redis.call(\'DEL\', KEYS[1])']
@@ -2816,9 +3630,10 @@ export class RedisBridgeStore {
       await boundedCommand(
         this.redis.eval(
           script,
-          durableKey == null ? 1 : 2,
+          durableKey == null ? 2 : 3,
           workspaceQuarantineKey(assignment.workerId, runtimeSessionId),
           ...(durableKey == null ? [] : [`${durableKey}:committed:${assignment.assignmentId}`]),
+          `${assignmentKey(assignment.assignmentId)}:stopped-recovery`,
           assignment.assignmentId,
         ),
         // Once settlement wins, caller cancellation must not prevent its
@@ -2878,11 +3693,20 @@ export class RedisBridgeStore {
             assignmentWorkspace(assignment)!,
           ),
     ];
+    const args = [assignment.assignmentId, assignmentWorkspace(assignment) === undefined ? '0' : '1',
+      assignment.workspaceLeaseSlot === undefined ? '0' : '1'];
+    const managed = this.managedWriter(assignment);
+    if (managed != null) {
+      keys.push(managed.receipt);
+      args.push(managed.exact);
+    }
     const cleanupScript = [
+      ...this.unstartedManagedWriter(assignment, keys, args),
       "local queued = redis.call('LREM', KEYS[2], 0, ARGV[1])",
       "local claimed = redis.call('GET', KEYS[3]) == ARGV[1]",
       "local acknowledged = redis.call('GET', KEYS[4]) == ARGV[1]",
-      'if ARGV[2] == "1" and (queued > 0 or (claimed and not acknowledged)) and redis.call(\'GET\', KEYS[5]) == ARGV[1] then',
+      ...(managed == null ? ['local managed = false'] : ["local managed = redis.call('HGET', KEYS[6], 'restoreWriter') == '1'"]),
+      'if not managed and ARGV[2] == "1" and (queued > 0 or (claimed and not acknowledged)) and redis.call(\'GET\', KEYS[5]) == ARGV[1] then',
       "  redis.call('DEL', KEYS[5])",
       'end',
       'if claimed and not acknowledged then',
@@ -2896,7 +3720,16 @@ export class RedisBridgeStore {
       // assignment's claim or acknowledgement when that happens.
       "if claimed then redis.call('DEL', KEYS[3]) end",
       "if acknowledged then redis.call('DEL', KEYS[4]) end",
-      "return redis.call('DEL', KEYS[1])",
+      ...(managed == null ? [] : [
+        "local stored = redis.call('GET', KEYS[1])",
+        "if managed and stored and (redis.call('HGET', KEYS[6], 'metadata') ~= ARGV[4] or redis.sha1hex(stored) ~= redis.call('HGET', KEYS[6], 'restoreWriterAssignment')) then return -1 end",
+        "local closed = redis.call('DEL', KEYS[1])",
+        "if managed and closed == 1 and redis.call('HGET', KEYS[6], 'restoreWriterSettled') == '1' then",
+        "  redis.call('HSET', KEYS[6], 'restoreWriterClosed', '1')",
+        'end',
+        'return closed',
+      ]),
+      ...(managed == null ? ["return redis.call('DEL', KEYS[1])"] : []),
     ].join('\n');
     const cleanupResult = Number(
       await boundedCommand(
@@ -2904,9 +3737,7 @@ export class RedisBridgeStore {
           cleanupScript,
           keys.length,
           ...keys,
-          assignment.assignmentId,
-          assignmentWorkspace(assignment) === undefined ? '0' : '1',
-          assignment.workspaceLeaseSlot === undefined ? '0' : '1',
+          ...args,
         ),
         this.redisCommandTimeoutMs,
         'Bridge assignment cleanup',
@@ -2930,8 +3761,12 @@ export class RedisBridgeStore {
   private async releaseLock(
     workerId: string,
     assignmentId: string,
+    guard?: DurableWorkspaceGuard,
   ): Promise<void> {
+    const keys = [lockKey(workerId), lockIncarnationKey(workerId)];
+    if (guard != null) keys.push(guard.key, guard.claimKey);
     const script = [
+      ...(guard == null ? [] : durableQueuedClaimFence('KEYS[3]', 'KEYS[4]', 'ARGV[2]', 0)),
       'if redis.call(\'GET\', KEYS[1]) == ARGV[1] then',
       '  return redis.call(\'DEL\', KEYS[1], KEYS[2])',
       'end',
@@ -2939,10 +3774,10 @@ export class RedisBridgeStore {
     ].join('\n');
     await this.redis.eval(
       script,
-      2,
-      lockKey(workerId),
-      lockIncarnationKey(workerId),
+      keys.length,
+      ...keys,
       assignmentId,
+      guard?.token ?? '',
     );
   }
 }

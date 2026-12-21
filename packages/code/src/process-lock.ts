@@ -23,6 +23,18 @@ async function lockBinding() {
   return await binding;
 }
 
+function tryLock(native: Awaited<ReturnType<typeof lockBinding>>, fd: number): boolean {
+  if (native.flock(fd, LOCK_EX | LOCK_NB) === 0) return true;
+  const errno = native.errno();
+  if (errno === native.eagain) return false;
+  throw new Error(`Conversation worktree lock failed with errno ${errno}`);
+}
+
+/** The caller owns the descriptor and releases the lock by closing it. */
+export async function tryLockDescriptor(fd: number): Promise<boolean> {
+  return tryLock(await lockBinding(), fd);
+}
+
 /** Process-lifetime advisory lock; the kernel releases it on crash or restart. */
 export async function withProcessLock<T>(
   path: string,
@@ -43,13 +55,7 @@ export async function withProcessLock<T>(
   try {
     for (;;) {
       signal?.throwIfAborted();
-      if (native.flock(handle.fd, LOCK_EX | LOCK_NB) === 0) break;
-      const errno = native.errno();
-      if (errno !== native.eagain) {
-        throw new Error(
-          `Conversation worktree lock failed with errno ${errno}`
-        );
-      }
+      if (tryLock(native, handle.fd)) break;
       if (!wait) throw new ProcessLockBusyError('Process lock is active');
       await delay(50, undefined, { signal });
     }

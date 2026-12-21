@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { BridgeProtocolError } from './protocol.js';
-import type { WorkspaceToolRequest } from './protocol.js';
+import type { BridgeWorkspaceToolCapabilities, WorkspaceExecuteCommandRequest, WorkspaceToolRequest } from './protocol.js';
+import { NativeProcessWorkspaceCommandSandbox } from './native-process.js';
 import { BridgeWorker, BridgeWorkspaceQuarantinedError } from './worker.js';
 import { SandboxWorkspaceTools, WorkspaceToolError } from './workspace.js';
 
 const incarnationId = 'incarnation-00000001';
 
-test('worker logs command failures locally without changing bridge settlements', async () => {
+test('worker logs command failures locally and settles only their sanitized cause', async () => {
   for (const sink of ['sync', 'async', 'pending'] as const) {
   for (const operation of ['execute_command', 'list_files'] as const) {
     const events: unknown[] = [];
@@ -58,8 +62,70 @@ test('worker logs command failures locally without changing bridge settlements',
     assert.equal(settlement?.status, 'rejected');
     assert.equal(settlement?.errorCode, 'COMMAND_UNAVAILABLE');
     assert.equal('diagnostic' in settlement!, false);
+    if (operation === 'execute_command') {
+      assert.deepEqual(settlement?.commandFailure, { stage: 'credential_resolution', reason: 'credential_failed' });
+    } else assert.equal('commandFailure' in settlement!, false);
     assert.equal(JSON.stringify(events).includes('secret'), false);
   }
+  }
+});
+
+test('worker settles a native executor failure with its cause but without its path or message', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'command-failure-settlement-'));
+  const workspaceRoot = join(directory, 'missing-private-root');
+  const sandbox = new NativeProcessWorkspaceCommandSandbox({ workspaceRoot });
+  t.after(async () => {
+    await sandbox.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const capabilities = {
+    protocolVersion: 1 as const,
+    operations: ['execute_command' as const],
+    workspaces: [{ id: 'primary' }],
+  };
+  const events: unknown[] = [];
+  let settlement: Record<string, unknown> | undefined;
+  const worker = new BridgeWorker({
+    codeApiUrl: 'https://code.example/v1', token: 'worker-secret', workerId: 'vm-1', incarnationId,
+    sandboxEndpoint: 'http://127.0.0.1:2000/api/v2',
+    capabilities: { statefulWorkspace: false, sandboxProfile: 'anthropic-srt', runtimes: [], workspaceTools: capabilities },
+    workspaceTools: {
+      capabilities, mutationFailuresAreAtomic: true,
+      execute: request => sandbox.execute(request as WorkspaceExecuteCommandRequest),
+    },
+    workspaceQuarantines: new Map([['primary', mutationQuarantine()]]),
+    onCommandFailure(event) {
+      events.push(event);
+    },
+    fetchImpl: async (_input, init) => {
+      settlement = JSON.parse(String(init?.body));
+      return Response.json({ protocolVersion: 1, accepted: true });
+    },
+  });
+  await worker.executeAndSettle({
+    protocolVersion: 1, assignmentId: 'assignment-1', workerId: 'vm-1', incarnationId, generation: 4,
+    leaseToken: 'lease-token-that-is-long-enough-for-testing', expiresAt: new Date(Date.now() + 5000).toISOString(),
+    executionKind: 'workspace_tool',
+    request: { protocolVersion: 1, operation: 'execute_command', workspaceId: 'primary', command: 'echo token=secret' },
+  });
+  assert.deepEqual(settlement, {
+    protocolVersion: 1,
+    generation: 4,
+    leaseToken: 'lease-token-that-is-long-enough-for-testing',
+    incarnationId,
+    status: 'rejected',
+    errorCode: 'COMMAND_UNAVAILABLE',
+    error: 'Native executor request failed',
+    commandFailure: { stage: 'sandbox_startup', reason: 'startup_failed', osCode: 'ENOENT', errorName: 'Error' },
+  });
+  assert.deepEqual(events, [{
+    event: 'workspace_command_unavailable', stage: 'sandbox_startup', reason: 'startup_failed',
+    osCode: 'ENOENT', errorName: 'Error', assignmentId: 'assignment-1', workerId: 'vm-1', incarnationId,
+    workspaceId: 'primary', operation: 'execute_command', mutationMayHaveCommitted: false, requiresQuarantine: false,
+  }]);
+  const serialized = JSON.stringify(settlement);
+  for (const leaked of [directory, 'missing-private-root', 'secret', 'echo']) {
+    assert.equal(serialized.includes(leaked), false, leaked);
   }
 });
 
@@ -1451,6 +1517,7 @@ test('worker keeps a selected workspace usable after an atomic programmatic setu
   }]);
   assert.equal('commandDiagnostic' in settlement!, false);
   assert.equal('diagnostic' in settlement!, false);
+  assert.equal('commandFailure' in settlement!, false);
 });
 
 test('worker keeps a selected workspace usable after confirmed programmatic cancellation cleanup', async () => {
@@ -3532,3 +3599,109 @@ test('worker rejects legacy replacement writes outside its advertised mode', asy
   assert.equal(settlement?.status, 'rejected');
   assert.match(String(settlement?.error), /write mode is not advertised/i);
 });
+
+test('native command timeout preserves leased settlement headroom', async () => {
+  const capabilities = {
+    protocolVersion: 1 as const,
+    operations: ['execute_command' as const],
+    workspaces: [{ id: 'primary' }],
+  };
+  let actualTimeout: number | undefined;
+  let status: string | undefined;
+  const worker = new BridgeWorker({
+    codeApiUrl: 'https://code.example/v1', token: 'worker-secret', workerId: 'vm-1', incarnationId,
+    sandboxEndpoint: 'http://127.0.0.1:2000/api/v2',
+    capabilities: { statefulWorkspace: false, sandboxProfile: 'anthropic-srt', runtimes: [], workspaceTools: capabilities },
+    workspaceTools: {
+      capabilities,
+      async execute(request) {
+        if (request.operation === 'execute_command') actualTimeout = request.timeoutMs;
+        return { protocolVersion: 1, operation: 'execute_command', workspaceId: 'primary', stdout: 'ok', stderr: '', exitCode: 0, timedOut: false, truncated: false };
+      },
+    },
+    workspaceQuarantines: new Map([['primary', mutationQuarantine()]]),
+    fetchImpl: async (input, init) => {
+      if (String(input).endsWith('/settle')) status = JSON.parse(String(init?.body)).status;
+      return Response.json({ protocolVersion: 1, accepted: true });
+    },
+  });
+  await worker.executeAndSettle({
+    protocolVersion: 1, assignmentId: 'assignment-1', workerId: 'vm-1', incarnationId, generation: 4,
+    leaseToken: 'lease-token-that-is-long-enough-for-testing', expiresAt: new Date(Date.now() + 6000).toISOString(),
+    remainingMs: 6000, commandSettlementReserveMs: 5000, executionKind: 'workspace_tool',
+    request: { protocolVersion: 1, operation: 'execute_command', workspaceId: 'primary', command: 'echo ok', timeoutMs: 5000 },
+  });
+  assert.ok(actualTimeout != null && actualTimeout > 0 && actualTimeout <= 1000);
+  assert.equal(status, 'fulfilled');
+});
+
+for (const [workerOffered, bridgeOffered, operation, scope, expected] of [
+  [true, true, 'create_worktree', 'b'.repeat(64), true],
+  [true, true, 'create_worktree', 'malformed', false],
+  [true, true, 'create_worktree', undefined, false],
+  [true, true, 'remove_worktree', 'b'.repeat(64), false],
+  [false, true, 'create_worktree', 'b'.repeat(64), false],
+  [true, false, 'create_worktree', 'b'.repeat(64), false],
+] as const) {
+  test(`worker passes owner scope only on negotiated explicit creation (${workerOffered}/${bridgeOffered}/${operation}/${scope?.length})`, async () => {
+    const workspaceTools: BridgeWorkspaceToolCapabilities = {
+      protocolVersion: 1,
+      operations: ['read_file', 'create_worktree', 'remove_worktree'],
+      workspaces: [{ id: 'primary', workspaceScopes: ['git_linked_worktree'],
+        operations: ['read_file', 'create_worktree', 'remove_worktree'] }],
+      ...(workerOffered ? { worktreeOwnerScope: true } : {}),
+    };
+    const calls: string[] = [];
+    const registrations: BridgeWorkspaceToolCapabilities[] = [];
+    const guard = mutationQuarantine(undefined, () => calls.push('arm'), () => calls.push('clear'));
+    const worker = new BridgeWorker({
+      codeApiUrl: 'https://code.example/v1', token: 'worker-secret', workerId: 'vm-1', incarnationId,
+      sandboxEndpoint: 'http://127.0.0.1:2000/api/v2',
+      capabilities: { sandboxProfile: 'native-srt', statefulWorkspace: false, runtimes: [],
+        workspaceTools, workspaceLeaseSlots: 2, requiresReadyConfirmation: true },
+      workspaceQuarantines: new Map([['primary', guard]]),
+      linkedWorktreeQuarantineResolver: () => guard,
+      linkedWorktreeNames: async () => [],
+      workspaceTools: { capabilities: workspaceTools, mutationFailuresAreAtomic: true,
+        async execute(request, _signal, context) {
+          assert.equal(context?.worktreeOwnerScope, expected ? scope : undefined);
+          assert.ok(!Object.hasOwn(request, 'worktreeOwnerScope'));
+          assert.ok(request.operation === 'create_worktree' || request.operation === 'remove_worktree');
+          calls.push('execute');
+          return request;
+        },
+      },
+      fetchImpl: async (input, init) => {
+        const action = new URL(String(input)).pathname.split('/').at(-1);
+        if (action === 'register') {
+          registrations.push(JSON.parse(String(init?.body)).capabilities.workspaceTools);
+          return Response.json({ protocolVersion: 1, workerId: 'vm-1', incarnationId,
+            registrationGeneration: 1, registeredAt: new Date().toISOString(), leaseTtlMs: 60_000,
+            workspaceLeaseSlots: 2, supportedWorkspaceToolOperations: workspaceTools.operations,
+            supportedWorkspaceScopes: ['git_linked_worktree'], ...(bridgeOffered ? { supportedWorktreeOwnerScope: true } : {}),
+          });
+        }
+        if (action === 'settle') {
+          const settlement = JSON.parse(String(init?.body));
+          assert.equal(settlement.status, 'fulfilled');
+          assert.ok(!JSON.stringify(settlement).includes('worktreeOwnerScope'));
+          calls.push('settle');
+        }
+        if (action === 'workspace-cleanup') calls.push('cleanup');
+        return Response.json({ protocolVersion: 1, accepted: true, ready: true, cancelled: false });
+      },
+    });
+    await worker.register();
+    assert.equal(registrations[0]?.worktreeOwnerScope, undefined);
+    assert.equal(registrations.at(-1)?.worktreeOwnerScope, workerOffered && bridgeOffered ? true : undefined);
+    const target = { protocolVersion: 1, workspaceId: 'primary', worktree: 'lane' } as const;
+    await worker.executeAndSettle({
+      protocolVersion: 1, assignmentId: 'assignment-1', workerId: 'vm-1', incarnationId,
+      generation: 4, leaseToken: 'lease-token-that-is-long-enough-for-testing',
+      expiresAt: new Date(Date.now() + 5_000).toISOString(), executionKind: 'workspace_tool',
+      workspaceLeaseSlot: 0, worktreeOwnerScope: scope,
+      request: operation === 'create_worktree' ? { ...target, operation, commit: 'a'.repeat(40) } : { ...target, operation },
+    });
+    assert.deepEqual(calls, ['arm', 'execute', 'settle', 'clear', 'cleanup']);
+  });
+}

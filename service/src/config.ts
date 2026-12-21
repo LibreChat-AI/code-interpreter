@@ -435,6 +435,13 @@ export const env = {
    */
   BRIDGE_DETACHED_COMMANDS: process.env.CODEAPI_BRIDGE_DETACHED_COMMANDS !== 'false',
   /**
+   * Offer `resources` to workers and accept it on command results: how long a command ran and,
+   * on Linux, its CPU time, peak memory and whether the kernel killed it for memory. On by
+   * default; set to `false` so that workers stop sending it. It is logged, and returned only to
+   * a caller that lists `resources` in `X-LibreChat-Workspace-Result-Features`.
+   */
+  BRIDGE_COMMAND_RESOURCES: process.env.CODEAPI_BRIDGE_COMMAND_RESOURCES !== 'false',
+  /**
    * Largest stored object relayed into a worker by `import_file`. The operation
    * is offered only when EGRESS_GATEWAY_URL can mint its one-object grant.
    */

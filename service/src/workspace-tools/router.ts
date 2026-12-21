@@ -14,8 +14,11 @@ import { BridgeStoreError } from '../bridge/store';
 import { checkServiceShutDown } from '../lifecycle';
 import {
   isWorkspaceToolRequest,
+  isWorkspaceLifecycleOperation,
   isBridgeWorkspaceImportFileRequest,
+  readBridgeCommandFailure,
   BRIDGE_WORKSPACE_COMMAND_DEFAULT_TIMEOUT_MS,
+  BRIDGE_WORKSPACE_COMMAND_SETTLEMENT_RESERVE_MS,
   BRIDGE_WORKSPACE_IMPORT_FILE_TIMEOUT_MS,
 } from '../../../packages/code/src/protocol';
 import {
@@ -25,7 +28,19 @@ import {
 } from '../bridge/selection';
 import { principalWorkspaceInstanceId } from '../bridge/workspace-instance';
 import { WorkspaceRequestConflict } from './requests';
-import type { RedisWorkspaceRequests } from './requests';
+import {
+  WORKSPACE_RESULT_FEATURES_HEADER,
+  callerAcceptsCommandResources,
+  readCommandResources,
+  resultForCaller,
+} from '../bridge/command-resources';
+import type { RedisWorkspaceRequests, WorkspaceRequestStatus } from './requests';
+
+/** A durable request's status as its caller receives it: resources move into the result, or are left out. */
+function statusForCaller(status: WorkspaceRequestStatus, acceptsResources: boolean): WorkspaceRequestStatus {
+  const { resources, ...rest } = status;
+  return rest.result === undefined ? rest : { ...rest, result: resultForCaller(rest.result, resources, acceptsResources) };
+}
 
 const MAX_WORKSPACE_QUEUE_WAIT_MS = 5 * 60_000;
 const DEFAULT_WORKSPACE_QUEUE_WAIT_MS = 30_000;
@@ -91,6 +106,7 @@ export function createWorkspaceToolsRouter(options: WorkspaceToolsRouterOptions)
     }
     if (
       !isWorkspaceToolRequest(req.body) ||
+      (!durable && isWorkspaceLifecycleOperation(req.body.operation)) ||
       (req.body.operation === 'import_file' && !isBridgeWorkspaceImportFileRequest(req.body))
     ) {
       outcome.errorCode = 'INVALID_WORKSPACE_TOOL_REQUEST';
@@ -126,6 +142,7 @@ export function createWorkspaceToolsRouter(options: WorkspaceToolsRouterOptions)
       return;
     }
     const queueBudgetMs = Math.min(requestedQueueWaitMs, queueCeilingMs);
+    const acceptsResources = callerAcceptsCommandResources(req.header(WORKSPACE_RESULT_FEATURES_HEADER));
     outcome.operation = req.body.operation;
     const principalRequest: WorkspaceToolRequest = req.body.workspaceInstanceId == null
       ? req.body
@@ -144,7 +161,7 @@ export function createWorkspaceToolsRouter(options: WorkspaceToolsRouterOptions)
       ) }
       : principalRequest;
     let executionBudgetMs = Math.min(options.timeoutMs ?? 30_000, 30_000);
-    if (request.operation === 'execute_command') executionBudgetMs = request.timeoutMs! + 5_000;
+    if (request.operation === 'execute_command') executionBudgetMs = request.timeoutMs! + BRIDGE_WORKSPACE_COMMAND_SETTLEMENT_RESERVE_MS;
     if (request.operation === 'import_file') {
       executionBudgetMs = Math.min(
         options.timeoutMs ?? BRIDGE_WORKSPACE_IMPORT_FILE_TIMEOUT_MS,
@@ -206,7 +223,13 @@ export function createWorkspaceToolsRouter(options: WorkspaceToolsRouterOptions)
       try {
         const prepare = prepareImport;
         const status = await options.requests.submit({
-          owner: principal, requestId: req.header('X-LibreChat-Workspace-Request-Id') ?? '',
+          owner: {
+            tenantId: principal.tenantId,
+            userId: principal.userId,
+            // Legacy auth context can default to a JWT source without proving it.
+            principalSource: req.codeApiPrincipal?.principalSource,
+          },
+          requestId: req.header('X-LibreChat-Workspace-Request-Id') ?? '',
           workerId: selection.workerId,
           requireTenantBinding: selection.explicit && (options.dynamicWorkers || selection.workerId !== options.configuredWorkerId),
           request, queueWaitMs: queueBudgetMs, executionTimeoutMs: executionBudgetMs,
@@ -217,7 +240,7 @@ export function createWorkspaceToolsRouter(options: WorkspaceToolsRouterOptions)
             },
           }),
         });
-        res.status(202).json(status);
+        res.status(202).json(statusForCaller(status, acceptsResources));
       } catch (error) {
         if (sendImportError(error)) return;
         if (error instanceof WorkspaceRequestConflict) {
@@ -290,13 +313,17 @@ export function createWorkspaceToolsRouter(options: WorkspaceToolsRouterOptions)
         if (settlement.errorCode === 'WRITE_LIMIT_EXCEEDED') status = 413;
         if (settlement.errorCode === 'WRITE_UNAVAILABLE') status = 503;
         if (settlement.errorCode === 'EDIT_CONFLICT') status = 409;
+        const commandFailure = readBridgeCommandFailure(settlement.commandFailure);
+        outcome.commandFailure = commandFailure;
         res.status(status).json({
           error: settlement.error,
           code: settlement.errorCode ?? 'WORKSPACE_TOOL_REJECTED',
+          ...(commandFailure !== undefined ? { commandFailure } : {}),
         });
         return;
       }
-      res.status(200).json(settlement.result);
+      outcome.resources = readCommandResources(settlement);
+      res.status(200).json(resultForCaller(settlement.result, outcome.resources, acceptsResources));
     } catch (error) {
       if (error instanceof BridgeStoreError) {
         outcome.errorCode = error.code;
@@ -337,7 +364,7 @@ export function createWorkspaceToolsRouter(options: WorkspaceToolsRouterOptions)
       ? await options.requests?.cancel(principal, req.params.requestId)
       : await options.requests?.get(principal, req.params.requestId);
     if (status == null) { res.status(404).json({ error: 'Workspace request not found' }); return; }
-    res.json(status);
+    res.json(statusForCaller(status, callerAcceptsCommandResources(req.header(WORKSPACE_RESULT_FEATURES_HEADER))));
   });
   router.get('/workspace-tools/requests/:requestId', requestStatus(false));
   router.delete('/workspace-tools/requests/:requestId', requestStatus(true));

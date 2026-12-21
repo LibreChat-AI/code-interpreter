@@ -7,6 +7,11 @@ export const policy = Object.freeze({
     deadlineMs: 10_000,
     maxSegments: 128,
 });
+export const pdfPageCount = Object.freeze({
+    operation: 'document.pdf-page-count',
+    inputBytes: 32 * 1024 * 1024,
+    resultBytes: 256,
+});
 export type Format = 'pdf' | 'docx';
 export type ErrorCode =
     | 'INVALID_REQUEST'
@@ -102,6 +107,30 @@ export function validateResult(
         throw new ExtractionError('INVALID_DOCUMENT');
     return result;
 }
+export function validatePdfPageCount(bytes: Buffer, digest: string): void {
+    if (bytes.length > pdfPageCount.resultBytes)
+        throw new ExtractionError('OUTPUT_LIMIT');
+    let result;
+    try {
+        result = JSON.parse(
+            new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+        );
+    } catch {
+        throw new ExtractionError('INVALID_DOCUMENT');
+    }
+    if (
+        !result ||
+        typeof result !== 'object' ||
+        !keys(result, ['version', 'operation', 'inputSha256', 'pages']) ||
+        result.version !== 1 ||
+        result.operation !== pdfPageCount.operation ||
+        result.inputSha256 !== digest ||
+        !Number.isSafeInteger(result.pages) ||
+        result.pages < 1
+    )
+        throw new ExtractionError('INVALID_DOCUMENT');
+}
+
 export function sha256(bytes: Buffer): string {
     return createHash('sha256').update(bytes).digest('hex');
 }

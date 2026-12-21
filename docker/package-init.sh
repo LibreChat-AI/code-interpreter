@@ -25,6 +25,7 @@ BUN_VERSION="${BUN_VERSION:-1.4.4}"
 BASH_PACKAGE_VERSION="${BASH_PACKAGE_VERSION:-5.2.0}"
 INSTALL_FAILED=false
 JS_PACKAGE_MANIFEST="${JS_PACKAGE_MANIFEST:-${SCRIPT_DIR}/javascript-packages.txt}"
+ARTIFACT_RUNTIME="${ARTIFACT_RUNTIME:-${SCRIPT_DIR}/artifact-runtime}"
 
 load_js_packages() {
     if [ ! -f "$JS_PACKAGE_MANIFEST" ]; then
@@ -159,6 +160,8 @@ if [ -f "$MARKER_FILE" ] && [ "$FORCE_REBUILD" != "true" ]; then
     if packages_ready; then
         write_node_launcher "/pkgs/node/${NODE_VERSION}"
         write_bun_launcher "/pkgs/bun/${BUN_VERSION}"
+        # Has a version of its own, so an update does not reinstall the rest.
+        bash "${ARTIFACT_RUNTIME}/install.sh" "/pkgs/bun/${BUN_VERSION}"
         echo "Packages already initialized (marker file exists)"
         echo "Set FORCE_REBUILD=true to force reinstall"
         echo ""
@@ -526,6 +529,14 @@ elif [ "$BUN_INSTALLED" = true ]; then
     INSTALL_FAILED=true
 else
     echo "Skipping Bun package installation because Bun was not installed"
+fi
+
+# ==============================
+# Install the artifact build program
+# ==============================
+if [ "$BUN_INSTALLED" = true ] && ! bash "${ARTIFACT_RUNTIME}/install.sh" "$BUN_DEST"; then
+    echo "ERROR: Installing the artifact build program failed"
+    INSTALL_FAILED=true
 fi
 
 # ==============================

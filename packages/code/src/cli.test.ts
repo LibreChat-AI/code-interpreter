@@ -127,7 +127,7 @@ test('CLI rejects an unknown native SRT command policy preset', () => {
   );
 
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /must be restricted or trusted-vm/);
+  assert.match(result.stderr, /must be restricted, restricted-local, or trusted-vm/);
 });
 
 test('CLI refuses a permissive policy when native commands are unavailable', () => {
@@ -387,6 +387,14 @@ test('CLI permits installation-scoped GitHub tokens only for a trusted VM with r
   };
   const restricted = spawnSync(process.execPath, [cli], { encoding: 'utf8', env: base });
   assert.match(restricted.stderr, /Installation-scoped GitHub tokens require the trusted-vm/);
+  const local = spawnSync(process.execPath, [cli], {
+    encoding: 'utf8',
+    env: { ...base, LIBRECHAT_CODE_COMMAND_POLICY_PRESET: 'restricted-local' },
+  });
+  assert.match(local.stderr, /Installation-scoped GitHub tokens require the trusted-vm/);
+  const notice = /restricted-local adds nothing to restricted on this platform/;
+  if (process.platform === 'darwin') assert.doesNotMatch(local.stderr, notice);
+  else assert.match(local.stderr, notice);
   const trusted = spawnSync(process.execPath, [cli], {
     encoding: 'utf8',
     env: { ...base, LIBRECHAT_CODE_COMMAND_POLICY_PRESET: 'trusted-vm' },

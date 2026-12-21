@@ -21,6 +21,7 @@ import {
   isWorkspaceImportFilePath,
   isValidBridgeWorkspaceToolCapabilities,
   isWorkspaceToolRequest,
+  isMeasuredWorkspaceToolResult,
   isWorkspaceToolResult,
   WORKSPACE_EDIT_FILE_FEATURES,
   workspaceEditRequestReportsMatches,
@@ -107,9 +108,19 @@ export interface WorkspaceFileImporter {
   availableBytes(directory: string): Promise<number>;
 }
 
+/**
+ * Trusted, registration-time check of a verified canonical root. Only `true`
+ * admits it. This does not pin mount topology or recheck it during requests.
+ */
+export type WorkspaceRootAdmissionPolicy = (
+  identity: Readonly<WorkspaceRootIdentity>,
+) => boolean | Promise<boolean>;
+
 export interface LocalWorkspaceToolsOptions {
   workspaces: LocalWorkspaceConfig[];
   repositoryInstructions?: boolean;
+  /** Requires a supplied identity on every root; not a protocol or CLI option. */
+  admitRoot?: WorkspaceRootAdmissionPolicy;
   /** Enables `import_file` on writable workspaces. */
   importer?: WorkspaceFileImporter;
 }
@@ -124,8 +135,13 @@ export interface WorkspaceToolExecutor {
   execute(
     request: WorkspaceToolRequest,
     signal?: AbortSignal,
-    /** Local epoch ms after which the worker aborts this execution. Advisory work must finish well before it. */
-    context?: { deadlineAtMs?: number },
+    context?: {
+      /** Local epoch ms after which the worker aborts this execution. Advisory work must finish well before it. */
+      deadlineAtMs?: number;
+      commandDeadlineAtMs?: number;
+      /** Trusted lease context only; absent for unscoped or non-create requests. */
+      worktreeOwnerScope?: string;
+    },
   ): Promise<WorkspaceToolResult>;
 }
 
@@ -143,6 +159,7 @@ export interface WorkspaceCommandSandbox {
   execute(
     request: WorkspaceExecuteCommandRequest,
     signal?: AbortSignal,
+    context?: { commandDeadlineAtMs?: number },
   ): Promise<unknown>;
 }
 
@@ -155,6 +172,8 @@ export interface SandboxWorkspaceToolsOptions {
   programmaticLanguages?: BridgeWorkspaceToolCapabilities['programmaticLanguages'];
   /** Command request features the command sandbox itself can honor. */
   commandFeatures?: BridgeWorkspaceToolCapabilities['commandFeatures'];
+  /** Command result fields the command sandbox itself produces. */
+  commandResultFeatures?: BridgeWorkspaceToolCapabilities['commandResultFeatures'];
 }
 
 const MAX_SEARCH_CANDIDATE_BYTES = 1024 * 1024;
@@ -229,7 +248,7 @@ export class WorkspaceToolError extends Error {
     public readonly mutationMayHaveCommitted = false,
     /** Retain the durable mutation guard when process or write settlement is uncertain. */
     public readonly requiresQuarantine = mutationMayHaveCommitted,
-    /** Worker-local diagnostic metadata; never serialized into bridge settlements. */
+    /** Settled to the bridge only for `COMMAND_UNAVAILABLE`, rebuilt from its allowlisted fields. */
     public readonly commandDiagnostic?: CommandFailureDiagnostic,
   ) {
     super(message);
@@ -2377,13 +2396,26 @@ export class LocalWorkspaceTools implements WorkspaceToolExecutor {
     options: LocalWorkspaceToolsOptions,
   ): Promise<LocalWorkspaceTools> {
     const roots = new Map<string, WorkspaceRoot>();
+    const admit = options.admitRoot;
     for (const workspace of options.workspaces) {
       let canonicalRoot: string;
+      let identity = workspace.identity;
       try {
+        if (admit !== undefined) {
+          if (identity == null) throw new Error();
+          const { path, dev, ino } = identity;
+          identity = Object.freeze({ path, dev, ino });
+        }
         canonicalRoot = await realpath(workspace.root);
-        if (workspace.identity && !await matchesWorkspaceRoot(canonicalRoot, workspace.identity)) throw new Error();
-        await withWorkspaceRoot(canonicalRoot, workspace.identity, async () => undefined);
+        if (identity && !(await matchesWorkspaceRoot(canonicalRoot, identity))) throw new Error();
+        await withWorkspaceRoot(canonicalRoot, identity, async () => undefined);
         if (!(await stat(canonicalRoot)).isDirectory()) throw new Error();
+        if (
+          admit !== undefined &&
+          (identity == null ||
+            (await admit(identity)) !== true ||
+            !(await matchesWorkspaceRoot(canonicalRoot, identity)))
+        ) throw new Error();
       } catch {
         throw new WorkspaceToolError(
           'Invalid workspace registration',
@@ -2392,14 +2424,14 @@ export class LocalWorkspaceTools implements WorkspaceToolExecutor {
       }
       const writable = workspace.writable === true;
       roots.set(workspace.id, {
-        identity: workspace.identity,
+        identity,
         root: canonicalRoot,
         writable,
         /** Imports land in folders that may not exist yet, so only where parents can be created. */
         imports:
           writable &&
           options.importer != null &&
-          (await canAnchorWorkspaceRoot(canonicalRoot, workspace.identity)),
+          (await canAnchorWorkspaceRoot(canonicalRoot, identity)),
       });
     }
     const anyWritable = options.workspaces.some(
@@ -2555,6 +2587,13 @@ export class LocalWorkspaceTools implements WorkspaceToolExecutor {
       );
     }
 
+    if (request.operation === 'create_worktree' || request.operation === 'remove_worktree') {
+      throw new WorkspaceToolError(
+        'Worktree lifecycle requires a linked worktree executor',
+        'WRITE_UNAVAILABLE',
+      );
+    }
+
     if (request.instructionSha256 !== undefined) {
       const snapshot = this.repositoryInstructions ? await readRepositoryInstructions(root) : undefined;
       if (!snapshot || snapshot.descriptor.path !== request.path || snapshot.descriptor.sha256 !== request.instructionSha256) {
@@ -2623,6 +2662,9 @@ export class SandboxWorkspaceTools implements WorkspaceToolExecutor {
       ...(options.commandFeatures?.length
         ? { commandFeatures: [...options.commandFeatures] }
         : {}),
+      ...(options.commandResultFeatures?.length
+        ? { commandResultFeatures: [...options.commandResultFeatures] }
+        : {}),
       ...(options.programmaticLanguages?.length
         ? { programmaticLanguages: [...options.programmaticLanguages] }
         : {}),
@@ -2647,6 +2689,7 @@ export class SandboxWorkspaceTools implements WorkspaceToolExecutor {
   async execute(
     request: WorkspaceToolRequest,
     signal?: AbortSignal,
+    context?: { deadlineAtMs?: number; commandDeadlineAtMs?: number },
   ): Promise<WorkspaceToolResult> {
     if (!isWorkspaceToolRequest(request)) {
       throw new WorkspaceToolError(
@@ -2655,7 +2698,7 @@ export class SandboxWorkspaceTools implements WorkspaceToolExecutor {
       );
     }
     if (request.operation !== 'execute_command') {
-      return this.options.workspaceTools.execute(request, signal);
+      return this.options.workspaceTools.execute(request, signal, context);
     }
     if (request.environmentAction) {
       throw new WorkspaceToolError('Environment action was not resolved by this worker', 'INVALID_REQUEST');
@@ -2677,7 +2720,7 @@ export class SandboxWorkspaceTools implements WorkspaceToolExecutor {
     }
     let result: unknown;
     try {
-      result = await this.options.commandSandbox.execute(request, signal);
+      result = await this.options.commandSandbox.execute(request, signal, context);
     } catch (error) {
       if (error instanceof WorkspaceToolError) {
         if (
@@ -2694,7 +2737,7 @@ export class SandboxWorkspaceTools implements WorkspaceToolExecutor {
         true,
       );
     }
-    if (!isWorkspaceToolResult(request, result)) {
+    if (!isMeasuredWorkspaceToolResult(request, result)) {
       throw new WorkspaceToolError(
         'Sandboxed command returned an invalid result',
         'COMMAND_UNAVAILABLE',

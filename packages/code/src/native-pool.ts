@@ -1,4 +1,4 @@
-import { NativeProcessWorkspaceCommandSandbox } from './native-process.js';
+import { NativeExecutorStoppedError, NativeProcessWorkspaceCommandSandbox } from './native-process.js';
 import { WorkspaceToolError } from './workspace.js';
 import { commandFailureDiagnostic } from './command-diagnostics.js';
 import type { NativeProcessSandboxOptions } from './native-process.js';
@@ -251,7 +251,8 @@ export class NativeWorkspaceCommandPool {
    */
   private async executeDetached(
     request: WorkspaceExecuteCommandRequest,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    context?: { commandDeadlineAtMs?: number },
   ): Promise<WorkspaceExecuteCommandResult> {
     const { detached: _detached, ...command } = request;
     const key = `${DETACHED_EXECUTOR_KEY_PREFIX}${++this.detachedSequence}`;
@@ -262,7 +263,7 @@ export class NativeWorkspaceCommandPool {
           'Command cancelled before dispatch',
           'EXECUTION_ABORTED'
         );
-      return await entry.sandbox.execute(command, signal);
+      return await entry.sandbox.execute(command, signal, context);
     } finally {
       this.allocation = this.allocation.then(async () => {
         try {
@@ -279,9 +280,10 @@ export class NativeWorkspaceCommandPool {
 
   async execute(
     request: WorkspaceExecuteCommandRequest,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    context?: { commandDeadlineAtMs?: number },
   ): Promise<WorkspaceExecuteCommandResult> {
-    if (request.detached === true) return this.executeDetached(request, signal);
+    if (request.detached === true) return this.executeDetached(request, signal, context);
     const entry = await this.allocate(request.workspaceId);
     let enteredExecutor = false;
     try {
@@ -291,12 +293,12 @@ export class NativeWorkspaceCommandPool {
           'EXECUTION_ABORTED'
         );
       enteredExecutor = true;
-      return await entry.sandbox.execute(request, signal);
+      return await entry.sandbox.execute(request, signal, context);
     } catch (error) {
       if (
         enteredExecutor &&
         error instanceof WorkspaceToolError &&
-        !error.mutationMayHaveCommitted
+        (!error.mutationMayHaveCommitted || error instanceof NativeExecutorStoppedError)
       ) {
         // Never retry the command here. Retire a failed executor only after
         // close succeeds, allowing a later assignment to create a fresh child.

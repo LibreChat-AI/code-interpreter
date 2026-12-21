@@ -152,6 +152,33 @@ jobs:
             oven/bun:1.4.4-debian \
             bun test src/cleanup.integration.test.ts
 
+  artifact-runtime-tests:
+    name: Artifact Runtime Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: docker/artifact-runtime
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Cache Bun packages
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-codeapi-artifact-bun-1.4.4-${{ hashFiles('docker/artifact-runtime/bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-codeapi-artifact-bun-1.4.4-
+
+      - name: Install dependencies
+        run: bun ci
+
+      - name: Bun tests
+        run: bun test
+
   nsjail-ipc-tests:
     name: NsJail IPC Filter (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
@@ -260,6 +287,21 @@ jobs:
               /work/tests/sandbox_pipe_addon_image.ts "$addon_path"
           done
 
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+      - name: Build an artifact in the packaged sandbox
+        run: |
+          runtime="$RUNNER_TEMP/bun-runtime"
+          mkdir -p "$runtime"
+          cp -L "$(command -v bun)" "$runtime/bun"
+          bash docker/artifact-runtime/install.sh "$runtime"
+          docker run --rm --privileged --network none \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/work,readonly" \
+            --mount "type=bind,source=$runtime,target=/pkgs/bun/1.4.4" \
+            --entrypoint bun guest-api-test \
+            /work/tests/sandbox_pipe_addon_image.ts artifact
+
   service-unit-tests:
     name: Service Unit Tests
     runs-on: ubuntu-latest
@@ -286,6 +328,9 @@ jobs:
 
       - name: Install Redis for ledger integration tests
         run: sudo apt-get update && sudo apt-get install -y redis-server
+
+      - name: Verify isolated Redis AOF reopen after process exit
+        run: bun test src/test/redis.test.ts
 
       - name: Verify fleet admission with isolated Redis
         run: |
@@ -364,6 +409,10 @@ jobs:
         env:
           LIBRECHAT_CODE_LIVE_SRT_TESTS: '1'
         run: node --test dist/environment-live.test.js
+      - name: Native command policy containment tests
+        env:
+          LIBRECHAT_CODE_LIVE_SRT_TESTS: '1'
+        run: node --test dist/restricted-local-live.test.js
 
   linux-native-sandbox-tests:
     name: Linux Native Sandbox Tests
@@ -384,13 +433,15 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: npm ci
       - run: npm run build
-      - name: Linked worktree lane and root Git metadata containment
+      - name: Linked worktree lane, root Git metadata, checkpoint and command policy containment
         env:
           LIBRECHAT_CODE_LIVE_SRT_TESTS: '1'
         run: >-
           node --test
           dist/linked-worktrees-live.test.js
           dist/root-git-denies-live.test.js
+          dist/checkpoint-isolation-live.test.js
+          dist/restricted-local-live.test.js
 
   lambda-microvm-provisioning:
     name: Lambda MicroVM Provisioning

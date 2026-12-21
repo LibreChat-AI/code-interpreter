@@ -60,3 +60,37 @@ Focused regression coverage lives in `service/src/bridge/admission.test.ts`,
 `service/src/bridge/worker-admission.test.ts`,
 `service/src/bridge/concurrent-store.test.ts`, and
 `service/src/workspace-tools/router.test.ts`.
+
+### Bridge maintenance drain
+
+Deploy a drain-aware build to every API and workspace coordinator sharing the
+bridge Redis database before using this mode. Set the Redis key
+`codeapi:bridge:v1:maintenance:drain` using `SET <key> <unique-owner> NX EX 900`
+(or an expiry longer than the complete drain and restart budget). The fence is
+checked atomically when an assignment would be enqueued, across all replicas.
+It does not pause worker polls, acknowledgements, result settlement, or cleanup.
+Synchronous workspace requests receive the existing retryable pre-admission
+503 (`WORKSPACE_QUEUE_TIMEOUT`). Durable workspace requests may queue with their
+normal deadlines and retain their request IDs. They may time out unstarted if
+maintenance exceeds their queue budget.
+
+Wait for admitted work, including settling assignments and active reservations,
+to reach zero before restarting. Do not count durable requests that remain queued
+as in-flight. Abort without restarting if the drain deadline is reached or the
+key is no longer owned by this maintenance job. Keep the fence set across the
+restart, verify health, then release it by atomically comparing its value to the
+owner token before deleting it. Do not delete a newer job's fence. Keep Redis
+running throughout maintenance.
+
+### Recovering a stopped worker with stale reservations
+
+Use the bridge administrator credential to call
+`POST /v1/bridge/workers/<workerId>/recover-stopped` with
+`{"incarnationId":"<old incarnation>","confirmStopped":true}` **only after**
+confirming the old worker and its executor process tree have stopped. A missed
+heartbeat is not proof of shutdown. The endpoint fences the named incarnation,
+preserves committed results, and releases its scheduling reservations so the
+replacement can register. Uncertain workspace state remains quarantined; do not
+replay an operation on the basis of a recovered reservation. Detached work still
+requires the normal recovery procedure. A request naming an older incarnation
+cannot recover a newer registration.

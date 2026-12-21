@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { NativeWorkspaceCommandPool, detachedCommandsEnabled } from './native-pool.js';
+import { NativeExecutorStoppedError } from './native-process.js';
 import { SandboxWorkspaceTools, WorkspaceToolError } from './workspace.js';
 import type { WorkspaceExecuteCommandRequest } from './protocol.js';
 
@@ -596,5 +597,27 @@ test('checkout commands reach the pool with detached intact only when the sandbo
   assert.equal('commandFeatures' in withholding.capabilities, false);
   await assert.rejects(withholding.execute(command('a', 'refused', true)), { code: 'INVALID_REQUEST' });
   assert.equal(fixture.executors.length, 2);
+  await pool.close();
+});
+
+test('an executor whose silent command was proven stopped is retired before the next command', async () => {
+  let created = 0;
+  let closed = 0;
+  const pool = new NativeWorkspaceCommandPool(roots, 2, () => {
+    const generation = ++created;
+    return {
+      async prepare() {},
+      async close() { closed += 1; },
+      async execute(req) {
+        if (generation === 1) throw new NativeExecutorStoppedError();
+        return { ...req, stdout: '', stderr: '', exitCode: 0, timedOut: false, truncated: false };
+      },
+    };
+  });
+  await assert.rejects(pool.execute(request('a')), (error: unknown) =>
+    error instanceof NativeExecutorStoppedError && !error.requiresQuarantine);
+  assert.equal(closed, 1);
+  assert.equal((await pool.execute(request('a'))).exitCode, 0);
+  assert.equal(created, 2);
   await pool.close();
 });

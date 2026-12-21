@@ -40,7 +40,7 @@ writer.append(root / 'pages.pdf')
 writer.encrypt('private-test-password')
 writer.write(root / 'encrypted.pdf')
 writer = PdfWriter()
-for index in range(129):
+for index in range(601):
     writer.add_blank_page(width=10, height=10)
 writer.write(root / 'too-many-pages.pdf')
 print('Adversarial documents generated')

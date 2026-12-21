@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { open } from 'node:fs/promises';
 import { join } from 'node:path';
-import { ExtractionError, policy } from './protocol.js';
+import { ExtractionError, pdfPageCount, policy } from './protocol.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Backend } from './backend.js';
 import type { Format } from './protocol.js';
@@ -51,7 +51,11 @@ function reply(res: ServerResponse, code: number, bytes: Buffer): void {
     });
     res.end(bytes);
 }
-function requestFormat(req: IncomingMessage): Format {
+function requestFormat(
+    req: IncomingMessage,
+    maxBytes: number,
+    countPages: boolean
+): Format {
     const seen = new Set<string>();
     for (let i = 0; i < req.rawHeaders.length; i += 2) {
         const name = req.rawHeaders[i]!.toLowerCase();
@@ -81,15 +85,12 @@ function requestFormat(req: IncomingMessage): Format {
         throw new ExtractionError('INVALID_REQUEST');
     }
     const format = req.headers['x-extraction-format'];
-    if (format !== 'pdf' && format !== 'docx')
+    if (format !== 'pdf' && (countPages || format !== 'docx'))
         throw new ExtractionError('INVALID_REQUEST');
     const length = req.headers['content-length'];
     if (typeof length !== 'string' || !/^[1-9]\d*$/.test(length))
         throw new ExtractionError('INVALID_REQUEST');
-    if (
-        !Number.isSafeInteger(Number(length)) ||
-        Number(length) > policy.inputBytes
-    )
+    if (!Number.isSafeInteger(Number(length)) || Number(length) > maxBytes)
         throw new ExtractionError('INPUT_LIMIT');
     return format;
 }
@@ -155,15 +156,29 @@ export function extractionServer(
         res: ServerResponse
     ): Promise<void> {
         if (!authorized(req)) return unauthorized(res);
-        if (req.method === 'GET' && req.url === '/v1/capabilities') {
-            reply(
-                res,
-                backend.healthy ? 200 : 503,
-                Buffer.from(JSON.stringify(capabilities))
-            );
-            return;
+        if (req.method === 'GET') {
+            if (req.url === '/v1/capabilities') {
+                reply(
+                    res,
+                    backend.healthy ? 200 : 503,
+                    Buffer.from(JSON.stringify(capabilities))
+                );
+                return;
+            }
+            if (req.url === '/v1/pdf-page-count/capabilities') {
+                reply(
+                    res,
+                    backend.healthy ? 200 : 503,
+                    Buffer.from(JSON.stringify({ version: 1, ...pdfPageCount }))
+                );
+                return;
+            }
         }
-        if (req.method !== 'POST' || req.url !== '/v1/extract-text') {
+        const countPages = req.url === '/v1/pdf-page-count';
+        if (
+            req.method !== 'POST' ||
+            (!countPages && req.url !== '/v1/extract-text')
+        ) {
             reply(
                 res,
                 404,
@@ -171,9 +186,12 @@ export function extractionServer(
             );
             return;
         }
+        const maxBytes = countPages
+            ? pdfPageCount.inputBytes
+            : policy.inputBytes;
         let format: Format;
         try {
-            format = requestFormat(req);
+            format = requestFormat(req, maxBytes, countPages);
         } catch (error) {
             const code =
                 error instanceof ExtractionError
@@ -232,7 +250,7 @@ export function extractionServer(
                 for await (const chunk of req) {
                     controller.signal.throwIfAborted();
                     size += chunk.length;
-                    if (size > policy.inputBytes)
+                    if (size > maxBytes)
                         throw new ExtractionError('INPUT_LIMIT');
                     digest.update(chunk);
                     await file.writeFile(chunk);
@@ -247,7 +265,8 @@ export function extractionServer(
                 job,
                 format,
                 digest.digest('hex'),
-                controller.signal
+                controller.signal,
+                countPages
             );
         } catch (error) {
             failure = error;

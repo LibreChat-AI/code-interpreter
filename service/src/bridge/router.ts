@@ -22,6 +22,8 @@ import {
 } from '../../../packages/code/src/protocol';
 import { BridgePairingError, RedisBridgePairingStore } from './pairing';
 import { BridgeStoreError, RedisBridgeStore } from './store';
+import { splitCheckpointSettlement } from './checkpoint';
+import { parseCheckpointProofRequest } from './checkpoint-proof';
 
 const INCARNATION_ID_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
 const MAX_LEASE_WAIT_MS = 30_000;
@@ -510,6 +512,23 @@ export function createBridgeRouter(options: BridgeRouterOptions): Router {
     }),
   );
 
+  router.post('/workers/:workerId/recover-stopped', adminAuth, asyncRoute(async (req, res) => {
+    const workerId = req.params.workerId;
+    const body = req.body;
+    if (!validWorkerId(workerId) || !configuredWorker(workerId) || !isRecord(body) ||
+      !validIncarnationId(body.incarnationId) || body.confirmStopped !== true) {
+      res.status(400).json({ error: 'Restart recovery requires the previous incarnation and explicit confirmation it stopped' });
+      return;
+    }
+    try {
+      await options.store.recoverStoppedWorker(workerId, body.incarnationId);
+      res.json({ protocolVersion: BRIDGE_PROTOCOL_VERSION, recovered: true });
+    } catch (error) {
+      if (!(error instanceof BridgeStoreError)) throw error;
+      res.status(409).json({ error: error.message, code: error.code });
+    }
+  }));
+
   router.get(
     '/workers/:workerId/status',
     adminAuth,
@@ -556,15 +575,7 @@ router.post(
       return;
     }
     const authorization = options.authMode === 'paired'
-      ? (
-          res.locals.bridgeWorkerAuthorization as {
-            identityId: string;
-            pairingGeneration: number;
-            credentialId: string;
-            activeCredentialId: string;
-            binding?: BridgeWorkerBinding;
-          }
-        )
+      ? res.locals.bridgeWorkerAuthorization as Awaited<ReturnType<RedisBridgePairingStore['authorize']>>
       : undefined;
     const trustedRegistration: BridgeWorkerRegistration & {
       binding?: BridgeWorkerBinding;
@@ -608,14 +619,24 @@ router.post(
           'preview_edit',
           'edit_file',
           'execute_command',
+          'create_worktree',
+          'remove_worktree',
           ...(options.workspaceImportFile === true ? ['import_file' as const] : []),
         ],
+        supportedWorktreeOwnerScope: true,
+        ...(options.store.offersCheckpointLeaseTicket(trustedRegistration, authorization)
+          ? { supportedCheckpointLeaseTicketV1: true } : {}),
         supportedWorkspaceWriteFileModes: ['replace', 'create'],
         supportedWorkspaceEditFileModes: ['single', 'batch'],
         supportedWorkspaceEditFileFeatures: [...WORKSPACE_EDIT_FILE_FEATURES],
         supportedWorkspaceListFileFeatures: ['after_path'],
-        ...(options.store.laneGitEnabled
-          ? { supportedWorkspaceCommandResultFeatures: ['lane_git'] }
+        ...(options.store.laneGitEnabled || options.store.commandResourcesEnabled
+          ? {
+            supportedWorkspaceCommandResultFeatures: [
+              ...(options.store.laneGitEnabled ? ['lane_git' as const] : []),
+              ...(options.store.commandResourcesEnabled ? ['resources' as const] : []),
+            ],
+          }
           : {}),
         ...(options.store.detachedCommandsOffered
           ? { supportedWorkspaceCommandFeatures: ['detached'] }
@@ -623,7 +644,7 @@ router.post(
         supportedWorkspaceProgrammaticLanguages: ['bash'],
         supportedWorkspaceInstanceTypes: ['git_worktree'],
         supportedWorkspaceScopes: ['git_linked_worktree'],
-        supportedWorkspaceToolErrorCodes: ['NOT_FOUND'],
+        supportedWorkspaceToolErrorCodes: ['NOT_FOUND', 'WORKSPACE_INTERRUPTED'],
       });
     } catch (error) {
       if (error instanceof BridgeStoreError) {
@@ -745,6 +766,7 @@ router.post(
       !validIncarnationId(body.incarnationId) ||
       !Number.isFinite(requestedWait) ||
       requestedWait < 0 ||
+      (body.checkpointLeaseTicketV1 !== undefined && body.checkpointLeaseTicketV1 !== true) ||
       (body.workspaceLeaseSlot !== undefined &&
         (!Number.isSafeInteger(body.workspaceLeaseSlot) ||
           Number(body.workspaceLeaseSlot) < 0 ||
@@ -766,17 +788,17 @@ router.post(
       res.once('close', abortLease);
       let assignment: CodeBridgeAssignment | undefined;
       try {
+        const authorization = options.authMode === 'paired'
+          ? res.locals.bridgeWorkerAuthorization as Awaited<ReturnType<RedisBridgePairingStore['authorize']>>
+          : undefined;
         assignment = await options.store.lease(
           workerId,
           body.incarnationId,
           Math.min(requestedWait, MAX_LEASE_WAIT_MS),
           leaseController.signal,
-          (
-            res.locals.bridgeWorkerAuthorization as
-              | { identityId: string }
-              | undefined
-          )?.identityId,
+          authorization?.identityId,
           body.workspaceLeaseSlot === undefined ? undefined : Number(body.workspaceLeaseSlot),
+          body.checkpointLeaseTicketV1 === true ? authorization : undefined,
         );
         if (leaseController.signal.aborted) {
           if (assignment != null) await options.store.returnLease(assignment);
@@ -798,6 +820,23 @@ router.post(
       }
       throw error;
     }
+  }),
+);
+
+// Not mounted by the production store. This route cannot settle, release or replay an assignment.
+if (options.authMode === 'paired' && options.store.checkpointProofRetrievalEnabled) router.post(
+  '/workers/:workerId/assignments/:assignmentId/checkpoint-proof',
+  (_req, res, next) => { res.set('Cache-Control', 'no-store'); next(); },
+  pairedWorkerAuth,
+  asyncRoute(async (req, res) => {
+    const { workerId, assignmentId } = req.params;
+    const body = parseCheckpointProofRequest(req.body);
+    if (body == null || !configuredWorker(workerId)) {
+      res.json({ state: 'unavailable' });
+      return;
+    }
+    const authorization = res.locals.bridgeWorkerAuthorization as Awaited<ReturnType<RedisBridgePairingStore['authorize']>>;
+    res.json(await options.store.checkpointProof(workerId, assignmentId, body, authorization));
   }),
 );
 
@@ -857,11 +896,13 @@ router.post(
   ],
   workerAuth,
   asyncRoute(async (req, res) => {
-    const settlement = req.body as unknown;
-    if (!isSettlement(settlement)) {
+    const body = req.body as unknown;
+    if (!isSettlement(body)) {
       res.status(400).json({ error: 'Invalid bridge settlement' });
       return;
     }
+    // Do not forward candidates until the vote CAS can revalidate the paired credential.
+    const { settlement } = splitCheckpointSettlement(body);
     try {
       const settlementController = new AbortController();
       const abortSettlement = (): void => settlementController.abort();
@@ -871,7 +912,8 @@ router.post(
         if (req.path.endsWith('/workspace-cleanup')) {
           await options.store.confirmWorkspaceCleanup(req.params.workerId, req.params.assignmentId,
             settlement, settlementController.signal,
-            (res.locals.bridgeWorkerAuthorization as {identityId: string} | undefined)?.identityId);
+            (res.locals.bridgeWorkerAuthorization as {identityId: string} | undefined)?.identityId,
+            undefined, res.locals.bridgeWorkerAuthorization);
         } else await options.store.settle(
           req.params.workerId,
           req.params.assignmentId,
@@ -883,6 +925,7 @@ router.post(
               | undefined
           )?.identityId,
           req.path.endsWith('/quarantine'),
+          undefined, res.locals.bridgeWorkerAuthorization,
         );
         if (!settlementController.signal.aborted) {
           res.json({

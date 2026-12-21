@@ -633,7 +633,7 @@ export function detachedWorkspaceMutationQuarantinePath(
   return join(detachedWorkspaceMutationQuarantineDirectory(path), `${assignmentId}.json`);
 }
 
-async function detachedWorkspaceMutationQuarantinePaths(path: string): Promise<string[]> {
+export async function detachedWorkspaceMutationQuarantinePaths(path: string): Promise<string[]> {
   const directory = detachedWorkspaceMutationQuarantineDirectory(path);
   let names: string[];
   try {
