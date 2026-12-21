@@ -41,6 +41,14 @@ otel:
 
 # Encrypted grants/handles owned by the egress gateway. Sandbox-runner,
 # service-api, and service-worker never receive this secret.
+# Output file types, applied to both the sandbox runner and the egress gateway.
+# Comma separated, without spaces.
+artifactTypes:
+  # Replaces the built-in allow-list when set, e.g. ".txt,.csv,.pdf,.epub"
+  supportedExtensions: ""
+  # Adds to or overrides the built-in map, e.g. ".epub=application/epub+zip"
+  mimeTypes: ""
+
 egressGrant:
   secret: "changeme-egress-grant-secret-32-bytes-minimum"
   ttlSeconds: 900

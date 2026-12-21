@@ -22,6 +22,8 @@ services:
     volumes:
       - ${SANDBOX_PACKAGES_PATH:-./data/pkgs}:/host-packages:ro
     environment:
+      - CODEAPI_SUPPORTED_EXTENSIONS
+      - CODEAPI_MIME_TYPES
       - KVM_ENABLED=${KVM_ENABLED:-true}
       - LAUNCHER_PACKAGES_HOST=/disabled-host-packages
       - LAUNCHER_VCPUS=2

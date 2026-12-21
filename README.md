@@ -15,8 +15,6 @@ Code Interpreter (internally `codeapi`, the prefix used by its env vars, images,
 - **Package Delivery** - Bakes Python, Node, and Bun into the default microVM
   block-root image; a package-init PVC mode remains available for direct NsJail
   development
-- **Artifact Build Program** - Builds React artifacts inside the sandbox; see
-  [`docker/artifact-runtime`](docker/artifact-runtime/README.md)
 - **Remote Code Bridge** - Lets an operator-owned VM connect outbound and serve
   as a fenced, stateful sandbox through the `@librechat/code` worker
 
@@ -288,3 +286,15 @@ session-management routes stay unauthenticated for backwards compatibility.
 - Worker: `GET /health` and `GET /ready`
 - File Server: `GET /health` and `GET /ready`
 - Tool Call Server: `GET /health`
+
+## Output file types
+
+| Variable | Effect |
+| --- | --- |
+| `CODEAPI_SUPPORTED_EXTENSIONS` | **Replaces** the built-in output allow-list, e.g. `.txt,.csv,.pdf,.epub` |
+| `CODEAPI_MIME_TYPES` | **Adds to or overrides** the built-in types, e.g. `.epub=application/epub+zip` |
+
+Set the same values on the sandbox runner, the egress gateway and any remote
+worker. Use commas without spaces: with KVM enabled, values travel on the guest
+kernel command line, which also limits their total length. A very long
+allow-list can stop the microVM from booting.

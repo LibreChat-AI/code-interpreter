@@ -8,6 +8,8 @@ services:
     volumes:
       - ${SANDBOX_PACKAGES_PATH:-./data/pkgs}:/pkgs:ro
     environment:
+      - CODEAPI_SUPPORTED_EXTENSIONS
+      - CODEAPI_MIME_TYPES
       - KVM_ENABLED=false
       - SANDBOX_USE_CGROUPV2=false
       - SANDBOX_REMOVE_UMOUNT_AFTER_STARTUP=false
