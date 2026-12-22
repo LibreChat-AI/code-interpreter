@@ -1,6 +1,6 @@
 import type { BucketItem, Client } from 'minio';
 import type IORedis from 'ioredis';
-import { canonicalObjectId, legacyObjectId, mapObjectDetails } from './file-object-resolver';
+import { canonicalObjectId, legacyObjectId } from './file-object-resolver';
 import { sessionCacheKey } from './session-ownership';
 import logger from './fileServerLogger';
 import { isValidId } from './utils';
@@ -56,18 +56,7 @@ export async function sweepStoredFiles(
   const cutoff = Date.now() - retentionSeconds * 1000;
   const result: FileRetentionResult = { removed: 0, failed: 0 };
 
-  async function* expired(): AsyncGenerator<{ key: string; session: string }> {
-    const objects: AsyncIterable<BucketItem> = storage.listObjects(bucket, '', true);
-    for await (const { name, lastModified } of objects) {
-      if (signal?.aborted === true) return;
-      if (name == null || lastModified == null || !(lastModified.getTime() < cutoff)) continue;
-      const session = storedFileSession(name);
-      if (session != null) yield { key: name, session };
-    }
-  }
-
-  await mapObjectDetails(expired(), async ({ key, session }) => {
-    if (signal?.aborted === true) return;
+  const removeExpired = async (key: string, session: string): Promise<void> => {
     try {
       // A live session can still read its files and replace them under the same key.
       if (await redis.exists(sessionCacheKey(session)) !== 0) return;
@@ -77,7 +66,23 @@ export async function sweepStoredFiles(
       result.failed += 1;
       if (result.failed === 1) logger.warn('Could not remove an expired file', { error, key });
     }
-  }, REMOVE_CONCURRENCY);
+  };
+
+  // Keeps at most one batch in memory, however many files have expired.
+  let batch: Promise<void>[] = [];
+  const objects: AsyncIterable<BucketItem> = storage.listObjects(bucket, '', true);
+  for await (const { name, lastModified } of objects) {
+    if (signal?.aborted === true) break;
+    if (name == null || lastModified == null || !(lastModified.getTime() < cutoff)) continue;
+    const session = storedFileSession(name);
+    if (session == null) continue;
+    batch.push(removeExpired(name, session));
+    if (batch.length === REMOVE_CONCURRENCY) {
+      await Promise.all(batch);
+      batch = [];
+    }
+  }
+  await Promise.all(batch);
   return result;
 }
 
