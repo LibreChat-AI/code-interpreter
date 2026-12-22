@@ -17,9 +17,15 @@ pdf-lib@1.17.1
 exceljs@4.4.0
 mammoth@1.12.3
 marked@18.0.2
+<<<<<<< HEAD
 markdown-it@14.3.3
 papaparse@5.5.3
 js-yaml@4.3.2
+=======
+markdown-it@14.1.1
+papaparse@5.7.1
+js-yaml@4.1.1
+>>>>>>> origin/main
 cheerio@1.2.0
 ajv@8.20.0
 gray-matter@4.0.3
