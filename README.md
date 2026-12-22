@@ -282,6 +282,46 @@ development value by default. Production deployments must override it with a
 strong secret; when it is unset, file object routes and Tool Call Server
 session-management routes stay unauthenticated for backwards compatibility.
 
+Redis and MinIO in the Compose files also start with shared development logins.
+Before you use a stack for anything other than local development, set your own
+values in `.env`:
+
+| Variable | Default | Used for |
+| --- | --- | --- |
+| `CODEAPI_REDIS_PASSWORD` | `localdev` | Redis password |
+| `CODEAPI_MINIO_ROOT_USER` | `minioadmin` | MinIO user, at least 3 characters |
+| `CODEAPI_MINIO_ROOT_PASSWORD` | `minioadmin` | MinIO password, at least 8 characters |
+
+Every service in the stack reads the same variables, so run `docker compose up -d`
+after a change to recreate them together. Write a `$` in a value as `$$`, or put
+the value in single quotes.
+
+### Published ports
+
+The Compose files publish only the API port (3112) on every host interface.
+Redis, MinIO, the file server, the egress gateway, the sandbox runner and the
+tool call server are published on `127.0.0.1`. The services reach each other over
+the Compose network and do not need these ports.
+
+- **From another machine**, use an SSH tunnel, or a reverse proxy on the Compose
+  host. Remote workers that use the file relay need the egress gateway this way,
+  over HTTPS.
+- **From another container on a Linux host**, `host.docker.internal` does not
+  reach a port on `127.0.0.1`. Attach that container to the Compose network and
+  use the service name, for example `http://egress_gateway:3190`.
+- **To publish a port on another address**, replace the list in an override file
+  (`!override` needs Docker Compose 2.24.4 or later):
+
+  ```yaml
+  services:
+    egress_gateway:
+      ports: !override
+        - 10.0.0.5:3190:3190
+  ```
+
+`CODEAPI_FILE_SERVER_PORT`, `CODEAPI_REDIS_PORT`, `CODEAPI_MINIO_PORT` and
+`CODEAPI_MINIO_CONSOLE_PORT` take a port number only, without an address.
+
 ## Health Checks
 
 - API: `GET /v1/health`

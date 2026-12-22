@@ -49,6 +49,9 @@ jobs:
       - name: Compose bridge configuration
         run: node tests/compose-bridge-config.cjs
 
+      - name: Compose published ports and logins
+        run: node tests/compose-published-ports.cjs
+
       - name: OpenShell evaluation probe (no gateway)
         run: node --test scripts/openshell/probe.test.mjs
 
