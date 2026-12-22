@@ -1,5 +1,5 @@
 {{/*
-Simple MinIO deployment using official image.
+Simple MinIO-compatible deployment using Silo, a maintained fork of MinIO.
 Only deployed if minio.useSimple=true (bypasses Bitnami chart)
 */}}
 {{- if .Values.minio.useSimple }}
@@ -26,12 +26,12 @@ spec:
       containers:
         - name: minio
           # Pin to specific release for reproducibility
-          # Update policy: Check https://github.com/minio/minio/releases for new versions
-          # Test thoroughly before updating - MinIO releases can include breaking changes
-          image: minio/minio:RELEASE.2024-11-07T00-52-20Z
+          # Update policy: Check https://github.com/pgsty/silo/releases for new versions
+          # Test thoroughly before updating - releases can include breaking changes
+          image: pgsty/silo:RELEASE.2026-12-16T00-00-00Z@sha256:e4c99e238f95c277084ff4ea3d1767cda5cd53739d1405d86f5bb6cfa5022d8f
           imagePullPolicy: IfNotPresent
           command:
-            - minio
+            - silo
             - server
             - /data
             - --console-address
@@ -104,10 +104,8 @@ spec:
       restartPolicy: OnFailure
       containers:
         - name: mc
-          # MinIO Client for bucket setup
-          # Update policy: Should be compatible with the MinIO server version above
-          # Check https://github.com/minio/mc/releases for new versions
-          image: minio/mc:RELEASE.2024-11-17T19-35-25Z
+          # The server image includes the MinIO client. Keep both images the same.
+          image: pgsty/silo:RELEASE.2026-12-16T00-00-00Z@sha256:e4c99e238f95c277084ff4ea3d1767cda5cd53739d1405d86f5bb6cfa5022d8f
           command:
             - /bin/sh
             - -c
