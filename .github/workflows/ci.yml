@@ -46,6 +46,9 @@ jobs:
       - name: Bridge pairing rollout safety
         run: tests/bridge_pairing_rollout.sh
 
+      - name: Helm object storage
+        run: tests/helm_object_storage.sh
+
       - name: Compose bridge configuration
         run: node tests/compose-bridge-config.cjs
 

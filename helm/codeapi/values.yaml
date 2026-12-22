@@ -470,17 +470,55 @@ redis:
 minio:
   enabled: true  # Set to false if using external S3/MinIO
 
-  # Bitnami MinIO chart configuration
-  mode: standalone  # Use 'distributed' for HA
+  # One Silo server, a maintained fork of MinIO. Set siloImage to use a mirror.
+  siloImage: ""
+
   auth:
     rootUser: minioadmin
-    rootPassword: "changeme-in-production"
+    # Empty: generated on the first install and kept on upgrades. Set it when you
+    # render the chart without access to the cluster (Argo CD, `helm template`).
+    rootPassword: ""
 
+  # The claim is kept when the release is uninstalled.
   persistence:
-    enabled: true
+    enabled: true  # false: files are lost when the pod is replaced
     size: 10Gi
+    storageClass: ""  # Empty: the default class of the cluster
+    accessModes:
+      - ReadWriteOnce
+    existingClaim: ""  # Use this claim instead of creating one
 
   defaultBuckets: "codeapi-files"
+
+  # Same user and group as the former Bitnami subchart, so existing volumes work.
+  podSecurityContext:
+    enabled: true
+    fsGroup: 1001
+    fsGroupChangePolicy: OnRootMismatch
+  containerSecurityContext:
+    enabled: true
+    runAsUser: 1001
+    runAsGroup: 1001
+    runAsNonRoot: true
+    readOnlyRootFilesystem: true
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+    seccompProfile:
+      type: RuntimeDefault
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+  # Only for this pod. The settings for all pods below do not apply to it.
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
 
   # If using external MinIO/S3:
   # external:

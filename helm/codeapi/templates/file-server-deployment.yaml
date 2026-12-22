@@ -34,6 +34,10 @@ spec:
     metadata:
       labels:
         {{- include "codeapi.fileServer.selectorLabels" . | nindent 8 }}
+      {{- if include "codeapi.minio.inCluster" . }}
+      annotations:
+        {{- include "codeapi.minio.credentialsChecksum" . | nindent 8 }}
+      {{- end }}
     spec:
       {{- if or .Values.fileServer.serviceAccount.create .Values.fileServer.serviceAccount.name }}
       serviceAccountName: {{ .Values.fileServer.serviceAccount.name | default (printf "%s-file-server" (include "codeapi.fullname" .)) }}

@@ -172,7 +172,7 @@ jobs:
           git clone --branch __VERSION__ --depth 1 __REPO_URL__.git
           ```
 
-          The attached `__CHART_NAME__` is the packaged Helm chart (chart `__CHART_VERSION__`, appVersion `__APP_VERSION__`) with its Redis and MinIO subcharts vendored, so it installs without adding any chart repositories:
+          The attached `__CHART_NAME__` is the packaged Helm chart (chart `__CHART_VERSION__`, appVersion `__APP_VERSION__`) with its Redis subchart vendored, so it installs without adding any chart repositories:
 
           ```bash
           helm install codeapi ./__CHART_NAME__ -f my-values.yaml

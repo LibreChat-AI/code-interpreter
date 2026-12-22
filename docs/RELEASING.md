@@ -74,8 +74,8 @@ git push origin v1.1.0
 - Notes: a preamble on pinning and installing, followed by the merged
   pull requests since the previous tag, categorised per
   [.github/release.yml](../.github/release.yml).
-- `codeapi-<chart version>.tgz`, the packaged Helm chart with its Redis and
-  MinIO subcharts vendored, so it installs without adding chart repositories.
+- `codeapi-<chart version>.tgz`, the packaged Helm chart with its Redis
+  subchart vendored, so it installs without adding chart repositories.
 
 Release candidates are marked as pre-releases. The *Latest* badge moves only
 when the release is stable **and** is the highest stable version in the

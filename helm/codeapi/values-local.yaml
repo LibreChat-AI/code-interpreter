@@ -117,10 +117,12 @@ redis:
     persistence:
       enabled: false  # No persistence for local dev
 
-# Simple MinIO for local dev (bypasses Bitnami chart image issues)
+# Object storage without a volume for local dev
 minio:
-  enabled: false  # Disable Bitnami subchart
-  useSimple: true  # Use our simple minio-simple.yaml instead
+  enabled: false
+  useSimple: true  # Older name of minio.enabled, kept for existing local clusters
+  persistence:
+    enabled: false  # Files are lost when the pod is replaced
   auth:
     rootUser: minioadmin
     rootPassword: "localdev"
