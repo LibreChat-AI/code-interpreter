@@ -282,6 +282,31 @@ development value by default. Production deployments must override it with a
 strong secret; when it is unset, file object routes and Tool Call Server
 session-management routes stay unauthenticated for backwards compatibility.
 
+## Stored file clean-up
+
+Stored inputs and outputs stay in the bucket until a client deletes them. The
+file server can also remove them by age. This is off by default, because turning
+it on removes existing old files with the first run, right after startup.
+
+| Environment variable | Helm value | Default | Meaning |
+| --- | --- | --- | --- |
+| `CODEAPI_FILE_RETENTION_ENABLED` | `fileServer.retentionEnabled` | `false` | `true` turns the clean-up on |
+| `CODEAPI_FILE_RETENTION_DAYS` | `fileServer.retentionDays` | `90` | Age in days since the file was last stored |
+
+- An age shorter than `SESSION_CACHE_TTL` (24 hours by default) is raised to it.
+  With the clean-up on, the file server does not start if the age is not a
+  positive number.
+- It runs every 6 hours and works with MinIO and external S3. The storage
+  credentials need permission to list the bucket and delete objects, which the
+  file server already uses.
+- Only files the file server stored itself are removed. Session checkpoints and
+  other objects are kept, also when they share the bucket, and so are files of a
+  session that is still active.
+- Several file servers can run at the same time. Those that share a Redis take
+  turns.
+- In a bucket with versioning, S3 keeps the earlier versions. Remove those with a
+  lifecycle rule of the bucket.
+
 ## Health Checks
 
 - API: `GET /v1/health`

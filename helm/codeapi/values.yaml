@@ -345,6 +345,9 @@ workerSandbox:
 fileServer:
   objectIndexEnabled: false
   metadataConcurrency: 1
+  # Remove stored files older than retentionDays. Never shorter than SESSION_CACHE_TTL.
+  retentionEnabled: false
+  retentionDays: 90
   enabled: true
   replicaCount: 1
 

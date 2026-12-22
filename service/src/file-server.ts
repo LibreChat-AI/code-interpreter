@@ -8,6 +8,7 @@ import {
   storageKeyForUpload,
 } from './file-object-resolver';
 import { sendFileDownload } from './file-download';
+import { fileRetentionSeconds, startFileRetention } from './file-retention';
 import path from 'path';
 import IORedis from 'ioredis';
 import express from 'express';
@@ -41,6 +42,11 @@ app.use(traceHttpRequest('codeapi.file_server.request'));
 app.use(httpMetricsMiddleware);
 
 const bucketName = process.env.MINIO_BUCKET ?? 'test-bucket';
+/** Resolved at load so that an invalid age stops the server instead of the clean-up. */
+const retentionSeconds = env.FILE_RETENTION_ENABLED
+  ? fileRetentionSeconds(env.FILE_RETENTION_DAYS, env.SESSION_CACHE_TTL)
+  : undefined;
+let stopFileRetention: (() => void) | undefined;
 
 let minioClient: Client;
 let storageInitialized = false;
@@ -666,6 +672,15 @@ async function startServer(): Promise<void> {
       logger.info(`[${INSTANCE_ID}] Server running on ${host ?? '*'}:${port}`);
     };
     server = host ? app.listen(port, host, onListen) : app.listen(port, onListen);
+    if (retentionSeconds != null) {
+      logger.info('Stored files are removed by age', { retentionDays: retentionSeconds / 86_400 });
+      stopFileRetention = startFileRetention({
+        storage: minioClient,
+        redis: redisClient,
+        bucket: bucketName,
+        retentionSeconds,
+      });
+    }
   } catch (err) {
     logger.error('Critical: Could not initialize storage', { error: err });
     process.exit(1);
@@ -686,6 +701,7 @@ async function shutdown(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   logger.info(`[${INSTANCE_ID}] Shutting down file server...`);
+  stopFileRetention?.();
   try {
     await closeHttpServer();
     await redisClient.quit();
