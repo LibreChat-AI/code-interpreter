@@ -6,6 +6,7 @@ test('/exec answers a request without a usable language or code, and starts noth
   const probe = Bun.spawn([process.execPath, '-e', `
     import { mock } from 'bun:test';
     import assert from 'node:assert/strict';
+    import { EventEmitter } from 'node:events';
     const passthrough = (_req, _res, next) => next();
     mock.module('./src/middleware/auth', () => ({ sessionAuth: passthrough }));
     mock.module('./src/middleware/limits', () => ({
@@ -25,6 +26,7 @@ test('/exec answers a request without a usable language or code, and starts noth
       pyQueue: queue(), otherQueue: queue(),
       pyQueueEvents: {}, otherQueueEvents: {}, queueNames: { python: 'python', other: 'other' },
       connection: { set: async () => { writes++; return 'OK'; }, eval: async () => 1, zrem: async () => 1 },
+      jobCancellationRegistry: { register: async () => {}, unregister: async () => {} },
     }));
     const { env } = await import('./src/config');
     env.RUNTIME_SESSION_MODE = 'stateless';
@@ -35,12 +37,14 @@ test('/exec answers a request without a usable language or code, and starts noth
     const { default: router } = await import('./src/service/router');
     const handler = router.stack.find(layer => layer.route?.path === '/exec').route.stack.at(-1).handle;
     async function request(body) {
-      const req = {
-        body, headers: {}, header: () => undefined, on: () => {},
+      const req = Object.assign(new EventEmitter(), {
+        body, headers: {}, header: () => undefined,
         codeApiPrincipal: { userId: 'user', tenantId: 'tenant', principalSource: 'none' },
         codeApiAuthContext: { userId: 'user', tenantId: 'tenant' },
-      };
-      const res = { status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; return this; } };
+      });
+      const res = Object.assign(new EventEmitter(), {
+        status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; return this; },
+      });
       await handler(req, res);
       return res;
     }

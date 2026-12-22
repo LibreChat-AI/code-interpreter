@@ -45,8 +45,8 @@ function parseTarget(raw: string): JobTarget | undefined {
  *
  * The durable marker closes the publish-before-subscribe race while one
  * process-wide pub/sub connection makes active cancellation O(events), not
- * O(active jobs) Redis polling. Only explicitly cancellable replay jobs use
- * this path, so ordinary queue traffic pays no extra Redis round trips.
+ * O(active jobs) Redis polling. Workers register only jobs that opt in
+ * with `cancellable`; other jobs can still be removed while they are queued.
  */
 export class JobCancellationRegistry {
   private subscriber?: IORedis;
@@ -563,6 +563,9 @@ export async function waitForJobWithCancellation<T>(args: {
   cancellationTtlSeconds: number;
   deadlineAtMs?: number;
   signal?: AbortSignal;
+  /** On abort, stop waiting only if the job could still be removed from the
+   * queue. A job that already started is awaited to its end. */
+  queuedOnly?: boolean;
 }): Promise<T> {
   const {
     commands,
@@ -604,6 +607,14 @@ export async function waitForJobWithCancellation<T>(args: {
     const cancel = (): void => {
       if (cancelling) return;
       cancelling = true;
+      if (args.queuedOnly === true) {
+        void removeJobIfWaiting(job)
+          .then(removed => {
+            if (removed) reject(programmaticCancellationError());
+          })
+          .catch(() => undefined);
+        return;
+      }
       void fence()
         .then(async outcome => {
           if (outcome.status === 'completed') {
