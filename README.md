@@ -120,7 +120,7 @@ git clone --branch v1.0.0 --depth 1 https://github.com/LibreChat-AI/code-interpr
 ```
 
 Every release attaches `codeapi-<chart version>.tgz`, the packaged Helm chart
-with its Redis and MinIO subcharts vendored:
+with its Redis subchart vendored:
 
 ```bash
 helm install codeapi ./codeapi-0.3.1.tgz -f my-values.yaml

@@ -7,8 +7,8 @@ Deploy the horizontally-scalable Code Interpreter API stack to Kubernetes.
 - Docker Desktop with Kubernetes enabled, OR
 - Minikube installed (`brew install minikube` / `choco install minikube`)
 - Helm >= 3.8 (`brew install helm` / `choco install kubernetes-helm`) — the
-  redis and minio subcharts are pulled from an OCI registry, which older Helm
-  releases only support behind an experimental flag
+  redis subchart is pulled from an OCI registry, which older Helm releases only
+  support behind an experimental flag
 - kubectl (`brew install kubectl` / `choco install kubernetes-cli`)
 
 ## Execution manifest signing keys (required)
@@ -245,6 +245,72 @@ baked target before enabling the 0.3.x default. To keep an existing
 directory-root image during migration, set
 `workerSandbox.packages.source=pvc`; the established image repository/tag
 override remains unchanged in either mode.
+
+## Object storage
+
+By default the chart runs one [Silo](https://github.com/pgsty/silo) server, a
+maintained fork of the MinIO server, with a persistent volume. All settings are
+under `minio` in `values.yaml`. There is one replica, and an update stops the old
+pod before it starts the new one, so two servers never use the volume together.
+
+| Goal | Values |
+|---|---|
+| Change the volume | `minio.persistence.size`, `minio.persistence.storageClass` |
+| Use a claim you created | `minio.persistence.existingClaim` |
+| No volume, for local use | `minio.persistence.enabled=false` |
+| Pull from a mirror | `minio.siloImage` |
+| Use external S3 | `minio.enabled=false` and `fileServer.s3.enabled=true` |
+
+**Volume.** `helm uninstall` keeps the claim, and an install with the same release
+name and namespace uses it again (with Helm 4, use a current version: 4.0.0 fails
+here). To delete the files, delete the claim:
+`kubectl delete pvc codeapi-minio`.
+
+**Password.** `minio.auth.rootPassword` is empty by default. The chart then
+generates a password on the first install and keeps it on upgrades. To read it:
+
+```bash
+kubectl get secret codeapi-secrets -o jsonpath='{.data.minio-secret-key}' | base64 -d
+```
+
+**Argo CD and `helm template`.** These render the chart without access to the
+cluster. Set `minio.auth.rootPassword` yourself, otherwise every render generates
+a new one. The upgrade checks below cannot run either, so go through them by hand.
+
+### Upgrade from the Bitnami MinIO subchart (chart 0.3.x)
+
+Back up the volume first. Then run `helm upgrade` with your usual values. The
+server, service and claim keep their names, the new server reads the existing
+files, and an existing password stays as it is. Storage is unavailable for a
+short time while the pod is replaced.
+
+The upgrade stops before it changes anything in these cases:
+
+- **`minio.mode=distributed`:** the files are spread over several volumes, which
+  one server cannot read. Move them by hand, see below.
+- **No volume before (`minio.persistence.enabled=false`):** the files are inside
+  the pod. Keep that setting, or copy the files and delete the Deployment.
+- **The claim is no longer part of the release**, for example when you change to
+  external S3: Helm would delete it. Keep it with
+  `kubectl annotate pvc codeapi-minio helm.sh/resource-policy=keep`.
+- **Installed with Helm 4:** it cannot change the update strategy of the running
+  server by itself. The message contains the `kubectl patch` command to run first.
+  It does not restart anything.
+
+To move the files by hand, install this chart under another release name, forward
+a local port to each of the two storage services, and copy the bucket with the
+[MinIO client](https://github.com/minio/mc). Remove the old release after you have
+checked the copy:
+
+```bash
+mc alias set old http://127.0.0.1:9000 OLD_USER OLD_PASSWORD
+mc alias set new http://127.0.0.1:9100 NEW_USER NEW_PASSWORD
+mc mirror --preserve old/codeapi-files new/codeapi-files
+```
+
+Other settings of the Bitnami subchart, such as `minio.image`, `minio.ingress` or
+`minio.metrics`, no longer have an effect. The web console is now on port 9001 of
+the storage service.
 
 ## Quick Start (Local Development)
 
@@ -508,17 +574,9 @@ package-init Job or packages PVC is rendered.
 kubectl port-forward svc/codeapi-api 3112:3112
 ```
 
-### MinIO `ImagePullBackOff` (production values)
-```bash
-# Bitnami no longer publishes the image of its MinIO chart (minio.enabled=true).
-#
-# In production, use external S3-compatible storage:
-#   minio.enabled=false and fileServer.s3.enabled=true
-#
-# For local dev, values-local.yaml uses minio.useSimple=true, which deploys
-# Silo, a maintained fork of MinIO. It has no persistent volume: stored files
-# are lost when the pod is replaced.
-```
+### An upgrade stops with a message about MinIO
+The upgrade would have deleted stored files or left them behind. Nothing was
+changed. See [Object storage](#object-storage).
 
 ---
 

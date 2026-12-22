@@ -1,34 +1,78 @@
 {{/*
-Simple MinIO-compatible deployment using Silo, a maintained fork of MinIO.
-Only deployed if minio.useSimple=true (bypasses Bitnami chart)
+Object storage: one Silo server (a maintained fork of MinIO) with a persistent
+volume. The file server creates the bucket when it starts.
 */}}
-{{- if .Values.minio.useSimple }}
+{{- include "codeapi.minio.validate" . }}
+{{- if include "codeapi.minio.inCluster" . }}
+{{- $name := include "codeapi.minio.fullname" . }}
+{{- $claim := include "codeapi.minio.claimName" . }}
+{{- if and $claim (not .Values.minio.persistence.existingClaim) }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $claim }}
+  labels:
+    {{- include "codeapi.minio.selectorLabels" . | nindent 4 }}
+  annotations:
+    # The stored files outlive the release.
+    helm.sh/resource-policy: keep
+    {{- with .Values.minio.persistence.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  accessModes:
+    {{- toYaml (.Values.minio.persistence.accessModes | default (list "ReadWriteOnce")) | nindent 4 }}
+  resources:
+    requests:
+      storage: {{ .Values.minio.persistence.size | quote }}
+  {{- /* Same order as the former Bitnami subchart: the class of a claim cannot be changed. */}}
+  {{- $class := .Values.global.storageClass | default .Values.minio.persistence.storageClass | default .Values.global.defaultStorageClass }}
+  {{- if eq ($class | default "") "-" }}
+  storageClassName: ""
+  {{- else if $class }}
+  storageClassName: {{ $class }}
+  {{- end }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "codeapi.fullname" . }}-minio
+  name: {{ $name }}
   labels:
-    app.kubernetes.io/name: minio
-    app.kubernetes.io/instance: {{ .Release.Name }}
+    {{- include "codeapi.minio.selectorLabels" . | nindent 4 }}
 spec:
   replicas: 1
+  # The old server must be gone before the new one opens the volume.
+  strategy:
+    type: Recreate
+    rollingUpdate: null
   selector:
     matchLabels:
-      app.kubernetes.io/name: minio
-      app.kubernetes.io/instance: {{ .Release.Name }}
+      {{- include "codeapi.minio.selectorLabels" . | nindent 6 }}
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: minio
-        app.kubernetes.io/instance: {{ .Release.Name }}
+        {{- include "codeapi.minio.selectorLabels" . | nindent 8 }}
+      annotations:
+        {{- include "codeapi.minio.credentialsChecksum" . | nindent 8 }}
     spec:
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      # Set explicitly: the Bitnami subchart used its own account, which is removed.
+      serviceAccountName: default
+      automountServiceAccountToken: false
+      {{- if (.Values.minio.podSecurityContext).enabled }}
+      securityContext:
+        {{- omit .Values.minio.podSecurityContext "enabled" | toYaml | nindent 8 }}
+      {{- end }}
       containers:
         - name: minio
-          # Pin to specific release for reproducibility
-          # Update policy: Check https://github.com/pgsty/silo/releases for new versions
-          # Test thoroughly before updating - releases can include breaking changes
-          image: pgsty/silo:RELEASE.2026-12-16T00-00-00Z@sha256:e4c99e238f95c277084ff4ea3d1767cda5cd53739d1405d86f5bb6cfa5022d8f
+          # Pinned release. Check https://github.com/pgsty/silo/releases for updates
+          # and test them first, releases can include breaking changes.
+          image: {{ .Values.minio.siloImage | default "pgsty/silo:RELEASE.2026-12-16T00-00-00Z@sha256:e4c99e238f95c277084ff4ea3d1767cda5cd53739d1405d86f5bb6cfa5022d8f" }}
           imagePullPolicy: IfNotPresent
           command:
             - silo
@@ -36,11 +80,21 @@ spec:
             - /data
             - --console-address
             - ":9001"
+          {{- if (.Values.minio.containerSecurityContext).enabled }}
+          securityContext:
+            {{- omit .Values.minio.containerSecurityContext "enabled" | toYaml | nindent 12 }}
+          {{- end }}
           env:
             - name: MINIO_ROOT_USER
-              value: {{ .Values.minio.auth.rootUser | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "codeapi.fullname" . }}-secrets
+                  key: minio-access-key
             - name: MINIO_ROOT_PASSWORD
-              value: {{ .Values.minio.auth.rootPassword | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "codeapi.fullname" . }}-secrets
+                  key: minio-secret-key
           ports:
             - name: api
               containerPort: 9000
@@ -49,6 +103,8 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+            - name: tmp
+              mountPath: /tmp
           livenessProbe:
             httpGet:
               path: /minio/health/live
@@ -61,17 +117,39 @@ spec:
               port: api
             initialDelaySeconds: 5
             periodSeconds: 10
+          {{- with .Values.minio.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
       volumes:
         - name: data
+          {{- if $claim }}
+          persistentVolumeClaim:
+            claimName: {{ $claim }}
+          {{- else }}
           emptyDir: {}
+          {{- end }}
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.minio.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.minio.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.minio.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "codeapi.fullname" . }}-minio
+  name: {{ $name }}
   labels:
-    app.kubernetes.io/name: minio
-    app.kubernetes.io/instance: {{ .Release.Name }}
+    {{- include "codeapi.minio.selectorLabels" . | nindent 4 }}
 spec:
   type: ClusterIP
   ports:
@@ -82,44 +160,5 @@ spec:
       port: 9001
       targetPort: console
   selector:
-    app.kubernetes.io/name: minio
-    app.kubernetes.io/instance: {{ .Release.Name }}
----
-# Job to create default bucket after MinIO is ready
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: {{ include "codeapi.fullname" . }}-minio-setup
-  labels:
-    app.kubernetes.io/name: minio-setup
-    app.kubernetes.io/instance: {{ .Release.Name }}
-  annotations:
-    # Run after install/upgrade
-    "helm.sh/hook": post-install,post-upgrade
-    "helm.sh/hook-weight": "0"
-    "helm.sh/hook-delete-policy": hook-succeeded
-spec:
-  template:
-    spec:
-      restartPolicy: OnFailure
-      containers:
-        - name: mc
-          # The server image includes the MinIO client. Keep both images the same.
-          image: pgsty/silo:RELEASE.2026-12-16T00-00-00Z@sha256:e4c99e238f95c277084ff4ea3d1767cda5cd53739d1405d86f5bb6cfa5022d8f
-          command:
-            - /bin/sh
-            - -c
-            - |
-              echo "Waiting for MinIO to be ready..."
-              until mc alias set myminio http://{{ include "codeapi.fullname" . }}-minio:9000 ${MINIO_ROOT_USER} ${MINIO_ROOT_PASSWORD} 2>/dev/null; do
-                sleep 2
-              done
-              echo "Creating bucket..."
-              mc mb --ignore-existing myminio/{{ .Values.minio.defaultBuckets | default "codeapi-files" }}
-              echo "Bucket created successfully"
-          env:
-            - name: MINIO_ROOT_USER
-              value: {{ .Values.minio.auth.rootUser | quote }}
-            - name: MINIO_ROOT_PASSWORD
-              value: {{ .Values.minio.auth.rootPassword | quote }}
+    {{- include "codeapi.minio.selectorLabels" . | nindent 4 }}
 {{- end }}

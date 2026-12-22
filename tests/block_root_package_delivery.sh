@@ -207,7 +207,7 @@ assert_not_contains \
     "default Helm render must not mount /host-packages"
 assert_not_contains \
     "$TMP_DIR/helm-image.yaml" \
-    '^kind: PersistentVolumeClaim$' \
+    '^  name: .*-packages$' \
     "default Helm render must not create the packages PVC"
 assert_not_contains \
     "$TMP_DIR/helm-image.yaml" \
@@ -261,7 +261,7 @@ assert_contains \
     "PVC compatibility mode must mount /host-packages"
 assert_contains \
     "$TMP_DIR/helm-pvc.yaml" \
-    '^kind: PersistentVolumeClaim$' \
+    '^  name: .*-packages$' \
     "PVC compatibility mode must create the packages PVC"
 assert_contains \
     "$TMP_DIR/helm-pvc.yaml" \

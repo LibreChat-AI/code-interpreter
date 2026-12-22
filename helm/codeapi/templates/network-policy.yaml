@@ -237,11 +237,11 @@ spec:
         - protocol: TCP
           port: 53
     {{- include "codeapi.otelEgress" . | nindent 4 }}
-    {{- if .Values.minio.enabled }}
+    {{- if include "codeapi.minio.inCluster" . }}
     - to:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/name: minio
+              {{- include "codeapi.minio.selectorLabels" . | nindent 14 }}
       ports:
         - protocol: TCP
           port: 9000
