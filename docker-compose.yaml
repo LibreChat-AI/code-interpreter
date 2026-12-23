@@ -55,7 +55,7 @@ services:
             - CODEAPI_INTERNAL_SERVICE_TOKEN=${CODEAPI_INTERNAL_SERVICE_TOKEN:-localdev-internal-service-token}
             - REDIS_HOST=redis
             - REDIS_PORT=6379
-            - REDIS_PASSWORD=localdev
+            - REDIS_PASSWORD=${CODEAPI_REDIS_PASSWORD:-localdev}
         depends_on:
             - redis
             - tool_call_server
@@ -96,7 +96,7 @@ services:
             - CODEAPI_INTERNAL_SERVICE_TOKEN=${CODEAPI_INTERNAL_SERVICE_TOKEN:-localdev-internal-service-token}
             - REDIS_HOST=redis
             - REDIS_PORT=6379
-            - REDIS_PASSWORD=localdev
+            - REDIS_PASSWORD=${CODEAPI_REDIS_PASSWORD:-localdev}
             - PYTHON_CONCURRENCY=${PYTHON_CONCURRENCY:-1}
             - OTHER_CONCURRENCY=${OTHER_CONCURRENCY:-8}
             - WORKER_HEALTH_PORT=3113
@@ -113,7 +113,7 @@ services:
             target: production
         container_name: egress_gateway
         ports:
-            - 3190:3190
+            - 127.0.0.1:3190:3190
         environment:
             - SERVICE_NAME=egress-gateway
             - CODEAPI_HARDENED_SANDBOX_MODE=${CODEAPI_HARDENED_SANDBOX_MODE:-true}
@@ -126,7 +126,7 @@ services:
             - CODEAPI_INTERNAL_SERVICE_TOKEN=${CODEAPI_INTERNAL_SERVICE_TOKEN:-localdev-internal-service-token}
             - REDIS_HOST=redis
             - REDIS_PORT=6379
-            - REDIS_PASSWORD=localdev
+            - REDIS_PASSWORD=${CODEAPI_REDIS_PASSWORD:-localdev}
         depends_on:
             - file_server
             - tool_call_server
@@ -144,7 +144,7 @@ services:
             - TOOL_CALL_SESSION_EXPIRY=600
             - REDIS_HOST=redis
             - REDIS_PORT=6379
-            - REDIS_PASSWORD=localdev
+            - REDIS_PASSWORD=${CODEAPI_REDIS_PASSWORD:-localdev}
             - CODEAPI_INTERNAL_SERVICE_TOKEN=${CODEAPI_INTERNAL_SERVICE_TOKEN:-localdev-internal-service-token}
         depends_on:
             - redis
@@ -160,7 +160,7 @@ services:
         devices:
             - ${KVM_DEVICE_PATH:-/dev/kvm}:/dev/kvm
         ports:
-            - 2000:2000
+            - 127.0.0.1:2000:2000
         volumes:
             - ${SANDBOX_PACKAGES_PATH:-./data/pkgs}:/host-packages:ro
         environment:
@@ -212,18 +212,18 @@ services:
             target: production
         container_name: file_server
         ports:
-            - ${CODEAPI_FILE_SERVER_PORT:-13000}:3000
+            - 127.0.0.1:${CODEAPI_FILE_SERVER_PORT:-13000}:3000
         environment:
             - MINIO_BUCKET=test-bucket
             - MINIO_ENDPOINT=minio
             - MINIO_PORT=9000
             - MINIO_USE_SSL=false
-            - MINIO_ACCESS_KEY=minioadmin
-            - MINIO_SECRET_KEY=minioadmin
+            - MINIO_ACCESS_KEY=${CODEAPI_MINIO_ROOT_USER:-minioadmin}
+            - MINIO_SECRET_KEY=${CODEAPI_MINIO_ROOT_PASSWORD:-minioadmin}
             - FILE_SERVER_PORT=3000
             - REDIS_HOST=redis
             - REDIS_PORT=6379
-            - REDIS_PASSWORD=localdev
+            - REDIS_PASSWORD=${CODEAPI_REDIS_PASSWORD:-localdev}
             - CODEAPI_INTERNAL_SERVICE_TOKEN=${CODEAPI_INTERNAL_SERVICE_TOKEN:-localdev-internal-service-token}
         depends_on:
             - minio
@@ -232,9 +232,9 @@ services:
     redis:
         image: redis:7-alpine
         container_name: redis
-        command: redis-server --requirepass localdev --appendonly yes
+        command: ["redis-server", "--requirepass", "${CODEAPI_REDIS_PASSWORD:-localdev}", "--appendonly", "yes"]
         ports:
-            - ${CODEAPI_REDIS_PORT:-16379}:6379
+            - 127.0.0.1:${CODEAPI_REDIS_PORT:-16379}:6379
         volumes:
             - redis_data:/data
 
@@ -242,13 +242,13 @@ services:
         image: quay.io/minio/minio
         container_name: minio
         ports:
-            - ${CODEAPI_MINIO_PORT:-19000}:9000
-            - ${CODEAPI_MINIO_CONSOLE_PORT:-19001}:9001
+            - 127.0.0.1:${CODEAPI_MINIO_PORT:-19000}:9000
+            - 127.0.0.1:${CODEAPI_MINIO_CONSOLE_PORT:-19001}:9001
         volumes:
             - minio_data:/data
         environment:
-            - MINIO_ROOT_USER=minioadmin
-            - MINIO_ROOT_PASSWORD=minioadmin
+            - MINIO_ROOT_USER=${CODEAPI_MINIO_ROOT_USER:-minioadmin}
+            - MINIO_ROOT_PASSWORD=${CODEAPI_MINIO_ROOT_PASSWORD:-minioadmin}
         command: server /data --console-address ":9001"
 
 volumes:
