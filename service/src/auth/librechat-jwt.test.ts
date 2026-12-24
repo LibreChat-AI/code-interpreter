@@ -197,6 +197,21 @@ describe('LibreChat JWT auth provider', () => {
     expectJwtReason(signJwt(baseClaims({ iat: now + 31 })), 'future_iat');
   });
 
+  test.each(['', '   '])('keeps the 30 second skew when the variable is %p', value => {
+    process.env.CODEAPI_JWT_CLOCK_SKEW_SECONDS = value;
+    const now = Math.floor(Date.now() / 1000);
+
+    expect(verifyLibreChatJwt(signJwt(baseClaims({ nbf: now + 10 }))).userId).toBe('user_123');
+    expectJwtReason(signJwt(baseClaims({ nbf: now + 31 })), 'not_yet_valid');
+  });
+
+  test('honors an explicit zero clock skew', () => {
+    process.env.CODEAPI_JWT_CLOCK_SKEW_SECONDS = '0';
+    const now = Math.floor(Date.now() / 1000);
+
+    expectJwtReason(signJwt(baseClaims({ nbf: now + 10 })), 'not_yet_valid');
+  });
+
   test('rejects tokens whose lifetime exceeds the CodeAPI maximum', () => {
     const now = Math.floor(Date.now() / 1000);
     expectJwtReason(signJwt(baseClaims({ iat: now, nbf: now, exp: now + 301 })), 'ttl_too_long');
