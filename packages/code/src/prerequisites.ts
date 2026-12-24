@@ -82,7 +82,8 @@ export async function checkCommandTools(
     '--dev', '/dev', '--proc', '/proc', '--', '/bin/bash', '-c', 'exit 0']);
   tools.push({ name: 'sandbox test', purpose: 'starts a contained command', ok: sandbox.code === 0 });
   if (sandbox.code === 0) return { tools };
-  const restricted = await run('sysctl', ['-n', 'kernel.apparmor_restrict_unprivileged_userns']);
+  // Read directly: `sysctl` is in /usr/sbin, which is not on every account's PATH.
+  const restricted = await run('cat', ['/proc/sys/kernel/apparmor_restrict_unprivileged_userns']);
   return {
     tools,
     fix: restricted.output.trim() === '1'

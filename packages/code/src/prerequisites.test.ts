@@ -28,10 +28,10 @@ test('missing Linux tools become one command for the package manager in use', as
 });
 
 test('a machine that refuses the sandbox gets the AppArmor fix only when that is the cause', async () => {
-  const ubuntu = await checkCommandTools('linux', machine(['bwrap --unshare-user'], { sysctl: '1\n' }));
+  const ubuntu = await checkCommandTools('linux', machine(['bwrap --unshare-user'], { cat: '1\n' }));
   assert.match(ubuntu.fix ?? '', /apparmor_parser/);
   assert.equal(ubuntu.tools.at(-1)?.ok, false);
-  const other = await checkCommandTools('linux', machine(['bwrap --unshare-user'], { sysctl: '0\n', bwrap: 'bwrap: No permissions\n' }));
+  const other = await checkCommandTools('linux', machine(['bwrap --unshare-user'], { cat: '0\n', bwrap: 'bwrap: No permissions\n' }));
   assert.match(other.fix ?? '', /does not let bubblewrap create a sandbox: bwrap: No permissions/);
 });
 
