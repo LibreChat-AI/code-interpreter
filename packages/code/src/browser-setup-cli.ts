@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 import { cancelBrowserSetup, loadBrowserSetupAttempt, setupBrowserWorker, setupInstanceUrl } from './browser-setup.js';
 import { defaultWorkerProfilePath } from './worker-profile.js';
+import { RUNTIME_ARGS } from './runtime-args.js';
 import { setupWorkspaceDirectory } from './setup.js';
 
 /** No shell, token, or inbound callback listener is involved. */
@@ -86,7 +87,7 @@ export async function runBrowserSetupCommand(
     prompts.signal.throwIfAborted();
     process.stdout.write('Starting the saved profile in the foreground. Stop with Ctrl-C.\n');
     await new Promise<void>((resolve, reject) => {
-      const child = spawn(process.execPath, [fileURLToPath(new URL('./cli.js', import.meta.url)), 'run', '--profile', profilePath], { stdio: 'inherit' });
+      const child = spawn(process.execPath, [...RUNTIME_ARGS, fileURLToPath(new URL('./cli.js', import.meta.url)), 'run', '--profile', profilePath], { stdio: 'inherit' });
       const abort = () => child.kill('SIGINT');
       prompts.signal.addEventListener('abort', abort, { once: true });
       child.once('error', reject);

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -625,4 +625,26 @@ test('CLI host-only enterprise configuration sends App JWTs to GHES, never GitHu
   assert.equal(result.status, 1, result.stderr);
   assert.match(result.stderr, /GITHUB_REQUEST:https:\/\/github\.example\.test\/api\/v3\/app/);
   assert.doesNotMatch(result.stderr, /GITHUB_REQUEST:https:\/\/api\.github\.com/);
+});
+
+test('lc-code starts on Node when present and on Bun without project configuration otherwise', {
+  skip: process.platform === 'win32',
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'librechat-code-launch-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
+  const command = join(root, 'lc code');
+  await symlink(cli, command);
+  const start = async (runtimes: string[]) => {
+    const directory = await mkdtemp(join(root, 'bin-'));
+    for (const name of runtimes)
+      await writeFile(join(directory, name), `#!/bin/sh\nprintf '%s\\n' ${name} "$@"\n`, { mode: 0o755 });
+    return spawnSync('/bin/sh', [command, 'run', 'two words'], { encoding: 'utf8', env: { PATH: directory } });
+  };
+  assert.equal((await start(['node', 'bun'])).stdout, `node\n${command}\nrun\ntwo words\n`);
+  assert.equal((await start(['bun'])).stdout,
+    `bun\n--no-env-file\n--config=/dev/null\n${command}\nrun\ntwo words\n`);
+  const missing = await start([]);
+  assert.equal(missing.status, 127);
+  assert.match(missing.stderr, /bun: .*not found/);
 });

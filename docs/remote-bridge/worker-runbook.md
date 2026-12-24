@@ -119,7 +119,7 @@ a separate machine.
 
 Install:
 
--   Node.js 22.21 or newer (Node.js 24 is supported);
+-   Node.js 22.21 or newer (Node.js 24 is supported), or Bun 1.5 or newer;
 -   Git;
 -   `bubblewrap`, `socat`, and `ripgrep` on Linux;
 -   Bash 5.2 or newer and `jq` when Bash Programmatic Tool Calling is enabled;
@@ -140,7 +140,7 @@ brew install bash gh git-lfs jq ripgrep
 ```
 
 Install Node.js through the host's managed package source or version manager.
-Bun is not required by `@librechat/code`.
+`lc-code` runs on Bun when Node.js is not on `PATH`. The source build below needs Node.js.
 
 Keep source, application state, environment definitions, and credentials in
 separate paths. For example:

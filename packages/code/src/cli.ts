@@ -1,4 +1,6 @@
-#!/usr/bin/env node
+#!/bin/sh
+":"; // 2>/dev/null; command -v node >/dev/null 2>&1 && exec node "$0" "$@"; exec bun --no-env-file --config=/dev/null "$0" "$@"
+// The line above is shell and JavaScript at once: start on Node, or on Bun when Node is absent.
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { lstat, readdir, realpath, stat } from 'node:fs/promises';

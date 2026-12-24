@@ -65,6 +65,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "npm run build && node --test dist/*.test.js",
+    "test:bun": "npm run build && bun test --parallel=2 --timeout 120000 ./dist/",
     "prepack": "node scripts/prepare-package.mjs"
   },
   "devDependencies": {
@@ -72,7 +73,8 @@
     "typescript": "^5.5.4"
   },
   "engines": {
-    "node": ">=22.21"
+    "node": ">=22.21",
+    "bun": ">=1.5.0"
   },
   "dependencies": {
     "@anthropic-ai/sandbox-runtime": "0.0.75",

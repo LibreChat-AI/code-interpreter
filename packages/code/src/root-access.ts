@@ -12,6 +12,8 @@ import {
 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { heldDirectoryPath } from './descriptor-path.js';
+import { RUNTIME_ARGS } from './runtime-args.js';
 import type {
     SpawnOptionsWithoutStdio,
     ChildProcessWithoutNullStreams,
@@ -422,9 +424,11 @@ export function spawnWithinWorkspace(
         const env = { ...(options.env ?? process.env) };
         delete env.NODE_OPTIONS;
         delete env.NODE_PATH;
+        delete env.BUN_OPTIONS;
         return spawner(
             process.execPath,
             [
+                ...RUNTIME_ARGS,
                 fileURLToPath(new URL('./root-exec.js', import.meta.url)),
                 command,
                 ...args,
@@ -504,7 +508,7 @@ export const readdir = async (path: string, maxEntries = 200_000): Promise<strin
     const handle = access ? await access.openFile(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW) : undefined;
     try {
         const entries: string[] = [];
-        const directory = await fs.opendir(handle ? descriptorPath(handle.fd) : path);
+        const directory = await fs.opendir(handle ? heldDirectoryPath(handle.fd) : path);
         for await (const entry of directory) {
             if (entries.length >= maxEntries) throw new Error('Dependency directory exceeds maxFiles');
             entries.push(entry.name);

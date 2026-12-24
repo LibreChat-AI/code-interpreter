@@ -4,6 +4,7 @@ import type { FileHandle } from 'node:fs/promises';
 
 import koffi from 'koffi';
 
+import { heldDirectoryPath } from './descriptor-path.js';
 import { removePrivateStorageAcl } from './private-storage.js';
 
 const POSIX_PLATFORMS = new Set<NodeJS.Platform>(['darwin', 'linux']);
@@ -32,10 +33,6 @@ const IGNORED_ENTRY_ERRNOS = new Set([
 export interface ScratchTraversalHooks {
   /** Test seam for deterministic replacement-race coverage. */
   afterEntryInspected?(directoryFd: number, name: string): Promise<void>;
-}
-
-function descriptorPath(fd: number): string {
-  return process.platform === 'linux' ? `/proc/self/fd/${fd}` : `/dev/fd/${fd}`;
 }
 
 function requirePosixBindings(): void {
@@ -150,7 +147,7 @@ export async function restoreScratchTraversal(
         );
     if (directoryFd === undefined) continue;
     try {
-      const directory = await opendir(descriptorPath(directoryFd));
+      const directory = await opendir(heldDirectoryPath(directoryFd));
       try {
         while (true) {
           const entry = await directory.read();

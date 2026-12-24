@@ -3,6 +3,7 @@ import { mkdir, open, opendir, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { heldDirectoryPath } from './descriptor-path.js';
 import { captureWorkspaceRootIdentity } from './root-identity.js';
 import type { WorkspaceRootIdentity } from './root-identity.js';
 
@@ -131,7 +132,7 @@ async function copyEntry(
     const metadata = await statFd(fd);
     if (metadata.isDirectory()) {
       await mkdir(destination, { recursive: true, mode: 0o700 });
-      const directory = await opendir(`/dev/fd/${fd}`);
+      const directory = await opendir(heldDirectoryPath(fd));
       for await (const entry of directory) {
         await copyEntry(
           fd,
@@ -318,7 +319,7 @@ export class GitSourceSnapshot {
     });
     for (const entry of [...this.objects].reverse()) {
       await withDirectory(entry.identity, async (fd) => {
-        const directory = await opendir(`/dev/fd/${fd}`);
+        const directory = await opendir(heldDirectoryPath(fd));
         for await (const child of directory) {
           // Object info (notably alternates) never crosses into private staging.
           if (child.name === 'pack' || /^[a-f0-9]{2}$/.test(child.name)) {

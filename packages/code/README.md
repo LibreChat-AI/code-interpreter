@@ -3,8 +3,13 @@
 Provider-neutral protocol and worker CLI for attaching a stateful, sandboxed
 code environment to LibreChat Code API.
 
-Requires Node.js 22.21 or newer. CI tests Node.js 22 and 24; Node.js 20 is
-unsupported.
+Requires Node.js 22.21 or newer, or Bun 1.5 or newer. CI tests Node.js 22 and 24
+and Bun 1.5; Node.js 20 is unsupported. `lc-code` starts on Node.js when it is on
+`PATH` and on Bun otherwise.
+
+On Bun, start the worker with `lc-code`, not `bun dist/cli.js`: the command turns
+off the `bunfig.toml` and `.env` files Bun would otherwise load from the working
+directory, which may be a project that commands can write.
 
 For a complete machine setup and operations guide, see the
 [self-hosted worker runbook](../../docs/remote-bridge/worker-runbook.md).
@@ -211,9 +216,9 @@ native workspaces need separate worker processes, not multiple instances of
 the default manager in one process. This lifecycle guard does not enable
 parallel assignments on a single bridge worker.
 
-The CLI hosts the native manager in a persistent, dedicated Node executor
-process. It does not inherit the bridge credential, arbitrary host environment,
-or Node loader/debugger options. Workspace policy and per-command masked
+The CLI hosts the native manager in a persistent, dedicated executor process
+on the same runtime. It does not inherit the bridge credential, arbitrary host
+environment, or runtime loader/debugger options. Workspace policy and per-command masked
 credentials travel over private parent/child IPC, never command-line arguments.
 The bridge retains pairing and GitHub App identity management. Cancellation is
 addressed to the active command; executor loss after dispatch is treated as an
