@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -59,11 +59,36 @@ test('a launch agent escapes its values and is valid', async t => {
   assert.equal(spawnSync('plutil', ['-lint', path]).status, 0);
 });
 
-test('the service keeps the person\'s PATH without entries a command could write', () => {
-  assert.equal(
-    servicePath('/home/p/.bun/bin:node_modules/.bin:/work/app/node_modules/.bin:/work/app:/work/app2/bin:/usr/bin', '/work/app'),
-    '/home/p/.bun/bin:/work/app2/bin:/usr/bin:/usr/local/bin:/bin:/usr/sbin:/sbin',
-  );
+test('the service keeps the person\'s PATH without entries that lead where a command could write', async t => {
+  const { value } = await host(t, 'linux');
+  const home = await realpath(value.home);
+  const at = (...parts: string[]) => join(home, ...parts);
+  await Promise.all(['tools', 'app/bin', 'app2/bin', 'links'].map(path => mkdir(at(path), { recursive: true })));
+  await Promise.all([
+    symlink(at('app', 'bin'), at('linked')),
+    symlink(at('tools'), at('app', 'back')),
+    symlink(at('app', 'back'), at('through')),
+    symlink(at('app', 'bin', 'rg'), at('links', 'rg')),
+    writeFile(at('app', 'bin', 'rg'), ''),
+  ]);
+  const entries = ['node_modules/.bin', at('app', 'bin'), at('app'), at('linked'), at('through'), at('links'), at('absent'), at('app2', 'bin')];
+  const saved = (await servicePath(entries.join(':'), at('app'))).split(':');
+  assert.deepEqual(saved, [at('tools'), at('app2', 'bin'), '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin']);
+});
+
+test('the service file is only written where other accounts cannot replace it', async t => {
+  const { value, profilePath } = await host(t, 'linux', () => ({ stdout: 'Linger=yes' }));
+  const umask = process.umask(0o002);
+  try {
+    await installService(profilePath, undefined, value);
+  } finally {
+    process.umask(umask);
+  }
+  const folder = join(value.home, '.config', 'systemd');
+  assert.equal((await stat(folder)).mode & 0o777, 0o700);
+  assert.equal((await stat(join(folder, 'user'))).mode & 0o777, 0o700);
+  await chmod(folder, 0o775);
+  await assert.rejects(installService(profilePath, undefined, value), /writable by other accounts/);
 });
 
 test('each profile has its own service', async t => {

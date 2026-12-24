@@ -7,11 +7,16 @@ import { assertPrivateStorageAncestors } from './private-storage.js';
 /** Where the worker keeps its key, settings, files and the markers that stop it after a lost command. */
 const STATE_FOLDERS = ['.config/librechat', '.local/state/librechat', '.local/share/librechat'];
 
+/** Whoever can write to these can start programs as this person at login. */
+const SERVICE_FOLDER = process.platform === 'darwin' ? 'Library/LaunchAgents' : '.config/systemd/user';
+
+const FOLDERS = [...STATE_FOLDERS, SERVICE_FOLDER];
+
 const shellWord = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 
 async function sharedFolders(home: string): Promise<string[]> {
   const candidates = new Set([home]);
-  for (const folder of STATE_FOLDERS) {
+  for (const folder of FOLDERS) {
     for (let path = join(home, folder); relative(home, path) !== ''; path = dirname(path)) candidates.add(path);
   }
   const shared = await Promise.all([...candidates].map(async path => {
@@ -27,7 +32,7 @@ async function sharedFolders(home: string): Promise<string[]> {
  */
 export async function privateFolderFix(home: string = homedir()): Promise<string | undefined> {
   try {
-    for (const folder of STATE_FOLDERS) await assertPrivateStorageAncestors(join(home, folder), true);
+    for (const folder of FOLDERS) await assertPrivateStorageAncestors(join(home, folder), true);
     return undefined;
   } catch (error) {
     const shared = await sharedFolders(home);

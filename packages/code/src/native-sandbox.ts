@@ -509,6 +509,8 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
   private canonicalCommonGitDir?: string;
   private runtimeConfig?: SandboxRuntimeConfig;
     private denyReadPaths: string[] = [];
+    /** Set when commands can read the host, so its credential locations must stay hidden. */
+    private credentialHome?: string;
   private privatePackageCaches = false;
     private denyWritePaths: string[] = [];
     /** Worker-owned write denies that precede each command's live Git metadata denies. */
@@ -645,16 +647,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     const hostReadable = commandPolicy.filesystem?.read === 'host';
     // A linked location is hidden where it really is: bubblewrap cannot mount over a link.
     // People link their shell history to /dev/null, which commands still need.
-    const hiddenPaths = hostReadable
-      ? [...new Set(await Promise.all(hostCredentialPaths(home, this.platform).map(canonicalPath)))]
-        .filter(path => !isWithin('/dev', path))
-      : [home];
-    if (hostReadable && hiddenPaths.some(path => isWithin(path, root) || isWithin(root, path))) {
-      throw new WorkspaceToolError(
-        'Native sandbox workspace overlaps a location that keeps saved credentials',
-        'REGISTRATION_INVALID',
-      );
-    }
+    const hiddenPaths = hostReadable ? await this.credentialTargets(home, root) : [home];
     if (this.platform === 'linux' && commandPolicy.preset !== 'trusted-vm') {
       hiddenPaths.push(...await windowsUserDirectories());
     }
@@ -886,6 +879,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     this.canonicalCommonGitDir = commonGitDir;
     this.runtimeConfig = config;
     this.privatePackageCaches = hostReadable;
+    this.credentialHome = hostReadable ? home : undefined;
         this.denyReadPaths = [
             ...hiddenPaths,
             ...sharedScratchPaths.filter(path =>
@@ -1099,6 +1093,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         'INVALID_PATH',
       );
     }
+        await this.refreshHiddenCredentials();
         const execute = () => this.executeExclusive(
             request,
             signal,
@@ -1231,6 +1226,36 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
    * initialization snapshot, because `srt-win` rejects the per-command
    * `allowRead`/`allowWrite` a full filesystem override carries.
    */
+  /** Where the credential locations really are now. */
+  private async credentialTargets(home: string, root: string): Promise<string[]> {
+    const targets = [...new Set(await Promise.all(hostCredentialPaths(home, this.platform).map(canonicalPath)))]
+      .filter(path => !isWithin('/dev', path));
+    if (targets.some(path => isWithin(path, root) || isWithin(root, path))) {
+      throw new WorkspaceToolError(
+        'Native sandbox workspace overlaps a location that keeps saved credentials',
+        'REGISTRATION_INVALID',
+      );
+    }
+    return targets;
+  }
+
+  /**
+   * A linked credential location can be pointed elsewhere while the worker runs. New targets
+   * are hidden too, and earlier ones stay hidden.
+   */
+  private async refreshHiddenCredentials(): Promise<void> {
+    const config = this.runtimeConfig;
+    if (!this.credentialHome || !this.canonicalRoot || !config) return;
+    const hidden = new Set(this.denyReadPaths);
+    const added = (await this.credentialTargets(this.credentialHome, this.canonicalRoot)).filter(path => !hidden.has(path));
+    if (added.length === 0) return;
+    this.denyReadPaths = [...this.denyReadPaths, ...added];
+    this.runtimeConfig = {
+      ...config,
+      filesystem: { ...config.filesystem, denyRead: [...config.filesystem.denyRead, ...added] },
+    };
+  }
+
   private async rootCommandConfig(): Promise<
     Partial<SandboxRuntimeConfig> | undefined
   > {
@@ -1239,11 +1264,12 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     if (
       !config ||
       !root ||
-      this.options.linkedWorktree ||
       this.platform === 'win32'
     ) {
       return undefined;
     }
+    // A lane keeps the write rules it started with.
+    if (this.options.linkedWorktree) return this.credentialHome ? { filesystem: config.filesystem } : undefined;
     return {
       filesystem: {
         ...config.filesystem,
@@ -1287,6 +1313,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     await assertEnvironmentResourcesStable(this.options.resources ?? []).catch(() => {
       throw new WorkspaceToolError('Environment resource changed before command dispatch', 'REGISTRATION_INVALID');
     });
+    await this.refreshHiddenCredentials();
     const root = workspaceRoot ?? this.canonicalRoot!;
     let cwd: string;
     try {

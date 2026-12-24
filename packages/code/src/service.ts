@@ -7,6 +7,7 @@ import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'no
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
+import { assertPrivateStorageAncestors } from './private-storage.js';
 import { RUNTIME_ARGS } from './runtime-args.js';
 import { defaultWorkerProfilePath } from './worker-profile.js';
 
@@ -75,19 +76,35 @@ export function serviceDefinition(profilePath: string, host: ServiceHost): Servi
   return undefined;
 }
 
+/** Programs the worker starts by name, outside the sandbox. */
+const HOST_PROGRAMS = ['rg', 'git', 'bwrap', 'socat', 'bash', 'sh'];
+
+function isInside(root: string, path: string): boolean {
+  const inside = relative(root, path);
+  return inside !== '..' && !inside.startsWith(`..${sep}`) && !isAbsolute(inside);
+}
+
 /**
  * A login service starts with a bare PATH, so commands would not find the person's tools.
- * Entries inside the workspace are left out: commands can write there, and the worker
- * itself starts programs by name.
+ * Entries that lead into the workspace are left out: commands can write there, and the worker
+ * itself starts programs by name. Entries are saved where they really are, so a link that a
+ * command could change is never followed later.
  */
-export function servicePath(value: string, workspace?: string): string {
-  const entries = value.split(delimiter).filter(entry => {
-    if (!isAbsolute(entry) || /[\x00-\x1f\x7f]/.test(entry)) return false;
-    if (workspace === undefined) return true;
-    const inside = relative(workspace, resolve(entry));
-    return inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside);
-  });
-  return [...new Set([...entries, '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'])].join(delimiter);
+export async function servicePath(value: string, workspace?: string): Promise<string> {
+  const root = workspace === undefined ? undefined : await realpath(workspace).catch(() => resolve(workspace));
+  const entries = await Promise.all(value.split(delimiter).map(async entry => {
+    if (!isAbsolute(entry)) return undefined;
+    // An entry that does not exist would need its links checked again whenever it appears.
+    const path = await realpath(entry).catch(() => undefined);
+    if (path === undefined || /[\x00-\x1f\x7f]/.test(path)) return undefined;
+    if (root === undefined) return path;
+    const programs = await Promise.all(HOST_PROGRAMS.map(name => realpath(join(path, name)).catch(() => path)));
+    return [path, ...programs].some(target => isInside(root, target)) ? undefined : path;
+  }));
+  return [...new Set([
+    ...entries.filter(entry => entry !== undefined),
+    '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin',
+  ])].join(delimiter);
 }
 
 export interface ServiceProgram {
@@ -101,7 +118,7 @@ export async function serviceProgram(profilePath: string, workspace?: string): P
   return {
     arguments: [process.execPath, ...RUNTIME_ARGS, cli, 'run', '--profile', resolve(profilePath)],
     environment: {
-      PATH: servicePath(process.env.PATH ?? '', workspace),
+      PATH: await servicePath(process.env.PATH ?? '', workspace),
       LANG: process.env.LANG?.trim() || 'C.UTF-8',
       NODE_ENV: 'production',
     },
@@ -231,8 +248,10 @@ export async function installService(
   const content = definition.logPath === undefined
     ? systemdUnit(program)
     : launchAgent(definition.name, definition.logPath, program);
-  if (definition.logPath !== undefined) await mkdir(dirname(definition.logPath), { recursive: true });
-  await mkdir(dirname(definition.path), { recursive: true });
+  if (definition.logPath !== undefined) await mkdir(dirname(definition.logPath), { recursive: true, mode: 0o700 });
+  // Whoever can replace this file runs code as this person at the next login.
+  await assertPrivateStorageAncestors(dirname(definition.path), true);
+  await mkdir(dirname(definition.path), { recursive: true, mode: 0o700 });
   const temporary = `${definition.path}.${process.pid}.tmp`;
   try {
     await writeFile(temporary, content, { mode: 0o600, flag: 'wx' });

@@ -56,6 +56,14 @@ test('real SRT: full access reads the disk, hides credentials, and writes only t
     for (const path of ['.ssh/id_test', '.npmrc', '.config/librechat/code/machine.json', '.aws/credentials', 'vault/credentials', '.kube/config'])
         assert.doesNotMatch((await run(`cat '${home}/${path}'`)).stdout, /SECRET/, path);
 
+    // A link that is pointed elsewhere takes the hiding with it, and its old target stays hidden.
+    await mkdir(join(home, 'rotated'));
+    await writeFile(join(home, 'rotated', 'credentials'), 'SECRET\n');
+    await rm(join(home, '.aws'));
+    await symlink(join(home, 'rotated'), join(home, '.aws'));
+    for (const path of ['.aws/credentials', 'rotated/credentials', 'vault/credentials'])
+        assert.doesNotMatch((await run(`cat '${home}/${path}'`)).stdout, /SECRET/, path);
+
     assert.equal((await run('echo made > made.txt && echo discarded > /dev/null')).exitCode, 0);
     assert.equal(await readFile(join(root, 'made.txt'), 'utf8'), 'made\n');
     for (const change of [
