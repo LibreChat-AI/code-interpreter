@@ -144,7 +144,8 @@ services:
 
   # MinIO (S3-compatible storage) - Shared file storage
   minio:
-    image: quay.io/minio/minio
+    # Silo, a maintained fork of MinIO. See "Object storage" in README.md.
+    image: pgsty/silo:RELEASE.2026-12-16T00-00-00Z@sha256:e4c99e238f95c277084ff4ea3d1767cda5cd53739d1405d86f5bb6cfa5022d8f
     container_name: minio
     ports:
       - 127.0.0.1:9000:9000

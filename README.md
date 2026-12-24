@@ -277,6 +277,19 @@ the resolver handoff and rootfs assembly without requiring KVM.
 Setting `KVM_ENABLED=false` still selects the directory-root target and the
 host package mount automatically for direct NsJail development.
 
+**Object storage:** MinIO no longer publishes container images, so the Compose
+files run [Silo](https://github.com/pgsty/silo), a maintained fork of the MinIO
+server. The service is still called `minio` and keeps the same settings, ports
+and `minio_data` volume.
+
+Files stored with the earlier MinIO image stay available. To upgrade, back up the
+volume, then run `docker compose up -d`. Do not run `docker compose down -v`,
+which deletes the volume.
+
+The image is pinned to a release and its digest. To update it, change both in all
+Compose files, `service/src/README.md` and
+`helm/codeapi/templates/minio-simple.yaml`.
+
 Local Docker Compose files set `CODEAPI_INTERNAL_SERVICE_TOKEN` to a shared
 development value by default. Production deployments must override it with a
 strong secret; when it is unset, file object routes and Tool Call Server

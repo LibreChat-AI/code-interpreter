@@ -510,13 +510,14 @@ kubectl port-forward svc/codeapi-api 3112:3112
 
 ### MinIO `ImagePullBackOff` (production values)
 ```bash
-# The Bitnami MinIO chart may reference unavailable image tags.
-# For local dev, values-local.yaml uses minio.useSimple=true which
-# deploys the official minio/minio:latest image instead.
+# Bitnami no longer publishes the image of its MinIO chart (minio.enabled=true).
 #
-# If you see this in production, either:
-# 1. Use minio.useSimple=true
-# 2. Or specify a valid Bitnami image tag in values.yaml
+# In production, use external S3-compatible storage:
+#   minio.enabled=false and fileServer.s3.enabled=true
+#
+# For local dev, values-local.yaml uses minio.useSimple=true, which deploys
+# Silo, a maintained fork of MinIO. It has no persistent volume: stored files
+# are lost when the pod is replaced.
 ```
 
 ---
