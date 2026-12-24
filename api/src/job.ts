@@ -288,6 +288,7 @@ const MIME_TYPE_BY_EXTENSION: ReadonlyMap<string, string> = new Map([
   ['.log', 'text/plain'],
   ['.md', 'text/markdown'],
   ['.rst', 'text/x-rst'],
+  ['.typ', 'text/plain'], // Typst source
   ['.csv', 'text/csv'],
   ['.tsv', 'text/tab-separated-values'],
   ['.html', 'text/html'],
@@ -536,7 +537,7 @@ const SUPPORTED_EXTENSIONS = new Set([
   '.php', '.pl', '.ps1', '.py', '.r', '.rb', '.rs', '.scala', '.sh',
   '.sql', '.swift', '.ts', '.jsx', '.tsx', '.groovy',
   '.css', '.htm', '.html', '.less', '.sass', '.scss', '.svg', '.svelte', '.vue',
-  '.adoc', '.asciidoc', '.md', '.rst', '.tex', '.txt', '.wiki',
+  '.adoc', '.asciidoc', '.md', '.rst', '.tex', '.typ', '.txt', '.wiki',
   '.csv', '.json', '.bson', '.json5', '.jsonl', '.parquet', '.tsv',
   '.xml', '.yaml', '.yml',
   '.ics', '.ical', '.ifb', '.icalendar',
