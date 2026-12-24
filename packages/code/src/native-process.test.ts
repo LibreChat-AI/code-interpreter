@@ -11,6 +11,7 @@ import {
   nativeExecutorEnvironment,
   trustedProgrammaticExecutable,
 } from './native-process.js';
+import { RUNTIME_ARGS } from './runtime-args.js';
 import { WorkspaceToolError } from './workspace.js';
 import { BRIDGE_WORKSPACE_COMMAND_MAX_TIMEOUT_MS } from './protocol.js';
 
@@ -148,7 +149,7 @@ test('executor bootstrap excludes bridge credentials and Node injection variable
     fake.fork,
   );
   await sandbox.prepare();
-  assert.deepEqual(fake.options?.execArgv, []);
+  assert.deepEqual(fake.options?.execArgv, RUNTIME_ARGS);
   assert.deepEqual(fake.options?.env, { PATH: '/bin' });
   assert.equal(JSON.stringify(fake.messages).includes('secret'), false);
   assert.equal('gitSharedObjectDirectory' in fake.messages[0].options, false);

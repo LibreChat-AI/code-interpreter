@@ -2,6 +2,8 @@ import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 
+import { callWithErrno } from './native-errno.js';
+
 const LOCK_EX = 2;
 const LOCK_NB = 4;
 const LOCK_UN = 8;
@@ -24,8 +26,9 @@ async function lockBinding() {
 }
 
 function tryLock(native: Awaited<ReturnType<typeof lockBinding>>, fd: number): boolean {
-  if (native.flock(fd, LOCK_EX | LOCK_NB) === 0) return true;
-  const errno = native.errno();
+  const { result, errno } = callWithErrno(
+    () => native.flock(fd, LOCK_EX | LOCK_NB), value => value !== 0, native.errno);
+  if (result === 0) return true;
   if (errno === native.eagain) return false;
   throw new Error(`Conversation worktree lock failed with errno ${errno}`);
 }

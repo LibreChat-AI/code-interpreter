@@ -6,7 +6,7 @@ on:
             - '.github/workflows/code-package.yml'
             - 'packages/code/**'
             - 'scripts/code-package-release*'
-            - 'scripts/smoke-code-package.mjs'
+            - 'scripts/smoke-code-package*'
             - 'LICENSE'
             - 'NOTICE'
     push:
@@ -124,6 +124,13 @@ jobs:
               env:
                   PACKAGE_FILENAME: ${{ needs.pack.outputs.filename }}
               run: node scripts/smoke-code-package.mjs "$RUNNER_TEMP/code-package/$PACKAGE_FILENAME"
+            - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+              with:
+                  bun-version: 1.5.0
+            - name: Install with Bun and start without Node
+              env:
+                  PACKAGE_FILENAME: ${{ needs.pack.outputs.filename }}
+              run: bash scripts/smoke-code-package-bun.sh "$RUNNER_TEMP/code-package/$PACKAGE_FILENAME"
 
     publish:
         name: Publish Verified Worker

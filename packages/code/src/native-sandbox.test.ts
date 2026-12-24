@@ -19,7 +19,7 @@ import {
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import test from 'node:test';
+import test, { afterEach } from 'node:test';
 
 import type {
   SandboxAskCallback,
@@ -29,7 +29,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 
 import {
   CopyOnWriteCloneUnavailableError,
-  NativeSrtWorkspaceCommandSandbox,
+  NativeSrtWorkspaceCommandSandbox as WorkspaceCommandSandbox,
   oomScoredSpawn,
 } from './native-sandbox.js';
 import {
@@ -45,6 +45,18 @@ import {
   gitHubCommandCredentialEnvironment,
   gitHubMaskedCredentialVariables,
 } from './github.js';
+
+const opened: WorkspaceCommandSandbox[] = [];
+class NativeSrtWorkspaceCommandSandbox extends WorkspaceCommandSandbox {
+  constructor(...args: ConstructorParameters<typeof WorkspaceCommandSandbox>) {
+    super(...args);
+    opened.push(this);
+  }
+}
+// A sandbox holds a scratch descriptor until it closes. Runtimes treat one left to garbage collection as an error.
+afterEach(async () => {
+  await Promise.all(opened.splice(0).map(sandbox => sandbox.close()));
+});
 
 const request = {
   protocolVersion: 1 as const,
@@ -610,6 +622,8 @@ test('initializes SRT with a default-deny network and scrubbed worker credential
   assert.equal(fake.askCallback, undefined);
   assert.deepEqual(fake.config?.filesystem.allowRead, [
     canonicalRoot,
+    // Only where this checkout itself lies in the home directory.
+    ...(fake.config?.seccomp?.applyPath ? [fake.config.seccomp.applyPath] : []),
     scratchDirectory,
   ]);
   assert.deepEqual(fake.config?.filesystem.allowWrite, [
@@ -2048,7 +2062,7 @@ test('lane commands put the read-only Git guard ahead of the ordinary PATH', asy
 
 test('linked worktree Git guard is removed when sandbox initialization fails', async t => {
   if (process.platform === 'win32') return t.skip('lane Git guard requires POSIX');
-  const checkoutRoot = await mkdtemp(join(tmpdir(), 'librechat-code-failed-guard-'));
+  const checkoutRoot = await realpath(await mkdtemp(join(tmpdir(), 'librechat-code-failed-guard-')));
   t.after(() => rm(checkoutRoot, { recursive: true, force: true }));
   const commonGitDir = join(checkoutRoot, '.git');
   const lane = join(checkoutRoot, '.worktrees', 'task-a');

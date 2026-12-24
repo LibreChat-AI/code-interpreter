@@ -13,6 +13,7 @@ import {
 import type { CommandFailureReason, CommandSetupStage } from './command-diagnostics.js';
 import { NATIVE_PROGRAMMATIC_COMMAND } from './native-programmatic.js';
 import { stopProcessTree } from './process-tree.js';
+import { RUNTIME_ARGS } from './runtime-args.js';
 import {
     BRIDGE_WORKSPACE_COMMAND_MAX_TIMEOUT_MS,
     BRIDGE_WORKSPACE_PROGRAMMATIC_MAX_FILES,
@@ -292,7 +293,7 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
       new URL('./native-process-child.js', import.meta.url),
       [],
       {
-        execArgv: [],
+        execArgv: [...RUNTIME_ARGS],
                 env: nativeExecutorEnvironment(
                     this.options.environment ?? process.env,
                 ),

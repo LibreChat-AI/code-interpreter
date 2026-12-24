@@ -12,6 +12,9 @@ import {
 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { heldDirectoryPath } from './descriptor-path.js';
+import { callWithErrno } from './native-errno.js';
+import { RUNTIME_ARGS } from './runtime-args.js';
 import type {
     SpawnOptionsWithoutStdio,
     ChildProcessWithoutNullStreams,
@@ -36,13 +39,18 @@ function runtime(): NativeRuntime {
         'koffi',
     ) as NativeRuntime);
 }
+/** Left by the most recent bound call. Every caller reads it before another call or await. */
+let lastErrno = 0;
 function bind(signature: string): NativeCall | undefined {
     if (!['darwin', 'linux'].includes(process.platform)) return undefined;
     let call: NativeCall | undefined;
     return (...args) => {
         library ??= runtime().load(null);
-        call ??= library.func(signature);
-        return call(...args);
+        const bound = (call ??= library.func(signature));
+        const { result, errno } = callWithErrno(
+            () => bound(...args), value => value < 0, () => runtime().errno());
+        lastErrno = errno;
+        return result;
     };
 }
 const nativeOpenAt = bind(
@@ -78,7 +86,7 @@ const getPath =
         : undefined;
 
 function nativeError(): NodeJS.ErrnoException {
-    const errno = runtime().errno();
+    const errno = lastErrno;
     const code =
         Object.entries(runtime().os.errno).find(
             ([, value]) => value === errno,
@@ -422,9 +430,11 @@ export function spawnWithinWorkspace(
         const env = { ...(options.env ?? process.env) };
         delete env.NODE_OPTIONS;
         delete env.NODE_PATH;
+        delete env.BUN_OPTIONS;
         return spawner(
             process.execPath,
             [
+                ...RUNTIME_ARGS,
                 fileURLToPath(new URL('./root-exec.js', import.meta.url)),
                 command,
                 ...args,
@@ -504,7 +514,7 @@ export const readdir = async (path: string, maxEntries = 200_000): Promise<strin
     const handle = access ? await access.openFile(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW) : undefined;
     try {
         const entries: string[] = [];
-        const directory = await fs.opendir(handle ? descriptorPath(handle.fd) : path);
+        const directory = await fs.opendir(handle ? heldDirectoryPath(handle.fd) : path);
         for await (const entry of directory) {
             if (entries.length >= maxEntries) throw new Error('Dependency directory exceeds maxFiles');
             entries.push(entry.name);

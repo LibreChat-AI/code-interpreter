@@ -1,4 +1,5 @@
 import koffi from 'koffi';
+import { callWithErrno } from './native-errno.js';
 import { BridgeProtocolError } from './protocol.js';
 
 // Darwin sys/acl.h. Use the held descriptor, never /dev/fd path metadata.
@@ -27,18 +28,21 @@ function unavailable(): never {
 }
 
 export function verifyMacOsAcl(fd: number, path: string, directory = false, empty = false): void {
-  const acl = getAcl(fd, ACL_TYPE_EXTENDED);
+  const { result: acl, errno } = callWithErrno(
+    () => getAcl(fd, ACL_TYPE_EXTENDED), result => result == null, () => koffi.errno());
   if (acl == null) {
     // On a valid descriptor Darwin reports ENOENT when no extended ACL exists.
-    if (koffi.errno() === koffi.os.errno.ENOENT) return;
+    if (errno === koffi.os.errno.ENOENT) return;
     unavailable();
   }
   try {
     for (let index = 0; ; index = ACL_NEXT_ENTRY) {
       const entry = [null];
-      if (getEntry(acl, index, entry) !== 0) {
+      const next = callWithErrno(
+        () => getEntry(acl, index, entry), result => result !== 0, () => koffi.errno());
+      if (next.result !== 0) {
         // Darwin uses EINVAL at end of the ACL (unlike Linux's zero result).
-        if (koffi.errno() === koffi.os.errno.EINVAL) return;
+        if (next.errno === koffi.os.errno.EINVAL) return;
         unavailable();
       }
       const tag = [0];
