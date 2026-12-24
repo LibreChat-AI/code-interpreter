@@ -622,6 +622,8 @@ test('initializes SRT with a default-deny network and scrubbed worker credential
   assert.equal(fake.askCallback, undefined);
   assert.deepEqual(fake.config?.filesystem.allowRead, [
     canonicalRoot,
+    // Only where this checkout itself lies in the home directory.
+    ...(fake.config?.seccomp?.applyPath ? [fake.config.seccomp.applyPath] : []),
     scratchDirectory,
   ]);
   assert.deepEqual(fake.config?.filesystem.allowWrite, [

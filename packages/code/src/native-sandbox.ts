@@ -39,6 +39,7 @@ import { OutputBuffer, renderCommandOutput } from './output.js';
 import { meterCommand } from './command-resources.js';
 import { restoreScratchTraversal } from './native-scratch.js';
 import { writeLinkedWorktreeGitGuard } from './linked-worktree-git-guard.js';
+import { sandboxHelperPath } from './sandbox-helper.js';
 
 import type {
   ChildProcessWithoutNullStreams,
@@ -516,6 +517,8 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
   private scratchHandle?: FileHandle;
   /** A private sibling of scratch, readable but never writable by lane commands. */
   private gitGuardDirectory?: string;
+  /** Revealed read-only when the hidden home directory contains it. */
+  private sandboxHelper?: string;
   private execution?: Promise<WorkspaceExecuteCommandResult>;
   private closing?: Promise<void>;
   private resetFailed = false;
@@ -755,8 +758,15 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
             : {}),
         ...(this.options.maskedEnvironment ? { tlsTerminate: {} } : {}),
     };
+    if (this.platform === 'linux' && !commandPolicy.network.allowAllUnixSockets) {
+      const helper = await sandboxHelperPath();
+      this.sandboxHelper = helper && isWithin(home, helper) ? helper : undefined;
+    }
+    const helperPaths = this.sandboxHelper ? [this.sandboxHelper] : [];
     const config: SandboxRuntimeConfig = {
       network,
+      // Start exactly the file that is revealed.
+      ...(this.sandboxHelper ? { seccomp: { applyPath: this.sandboxHelper } } : {}),
       filesystem: {
         denyRead: [
           home,
@@ -767,6 +777,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         ],
         allowRead: [
           root,
+          ...helperPaths,
           ...resources.map(resource => resource.path),
           ...laneGitPaths,
           ...(gitGuardDirectory ? [gitGuardDirectory] : []),
@@ -784,6 +795,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         ],
         denyWrite: [
           ...protectedPaths,
+          ...helperPaths,
           ...resources.filter(resource => resource.access === 'read-only').map(resource => resource.path),
           ...deniedInheritedWritablePaths,
           ...rootGitMetadataDenies,
@@ -856,11 +868,13 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         ];
         this.baseDenyWritePaths = [
             ...protectedPaths,
+            ...helperPaths,
             ...resources.filter(resource => resource.access === 'read-only').map(resource => resource.path),
             ...deniedInheritedWritablePaths,
         ];
         this.denyWritePaths = [
             ...protectedPaths,
+            ...helperPaths,
             ...resources.filter(resource => resource.access === 'read-only').map(resource => resource.path),
             ...deniedInheritedWritablePaths,
             ...rootGitMetadataDenies,
@@ -1086,6 +1100,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
                 ? {
                       filesystem: {
                           allowRead: [
+                              ...(this.sandboxHelper ? [this.sandboxHelper] : []),
                               ...(this.options.resources ?? []).map(resource => resource.path),
                               canonicalWorkspaceRoot ?? this.canonicalRoot!,
                               canonicalDataDirectory,
