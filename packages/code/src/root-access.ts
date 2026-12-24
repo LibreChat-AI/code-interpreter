@@ -13,6 +13,7 @@ import {
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { heldDirectoryPath } from './descriptor-path.js';
+import { callWithErrno } from './native-errno.js';
 import { RUNTIME_ARGS } from './runtime-args.js';
 import type {
     SpawnOptionsWithoutStdio,
@@ -38,13 +39,18 @@ function runtime(): NativeRuntime {
         'koffi',
     ) as NativeRuntime);
 }
+/** Left by the most recent bound call. Every caller reads it before another call or await. */
+let lastErrno = 0;
 function bind(signature: string): NativeCall | undefined {
     if (!['darwin', 'linux'].includes(process.platform)) return undefined;
     let call: NativeCall | undefined;
     return (...args) => {
         library ??= runtime().load(null);
-        call ??= library.func(signature);
-        return call(...args);
+        const bound = (call ??= library.func(signature));
+        const { result, errno } = callWithErrno(
+            () => bound(...args), value => value < 0, () => runtime().errno());
+        lastErrno = errno;
+        return result;
     };
 }
 const nativeOpenAt = bind(
@@ -80,7 +86,7 @@ const getPath =
         : undefined;
 
 function nativeError(): NodeJS.ErrnoException {
-    const errno = runtime().errno();
+    const errno = lastErrno;
     const code =
         Object.entries(runtime().os.errno).find(
             ([, value]) => value === errno,

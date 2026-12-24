@@ -5,6 +5,7 @@ import type { FileHandle } from 'node:fs/promises';
 import koffi from 'koffi';
 
 import { heldDirectoryPath } from './descriptor-path.js';
+import { callWithErrno } from './native-errno.js';
 import { removePrivateStorageAcl } from './private-storage.js';
 
 const POSIX_PLATFORMS = new Set<NodeJS.Platform>(['darwin', 'linux']);
@@ -41,15 +42,16 @@ function requirePosixBindings(): void {
   }
 }
 
-function ignoredEntryError(): boolean {
-  return IGNORED_ENTRY_ERRNOS.has(koffi.errno());
-}
-
 function restoreEntryMode(directoryFd: number, name: string): boolean {
   requirePosixBindings();
-  if (fchmodat!(directoryFd, name, 0o700, AT_SYMLINK_NOFOLLOW) === 0) return true;
-  if (ignoredEntryError()) return false;
-  throw new Error(`Descriptor-relative scratch chmod failed with errno ${koffi.errno()}`);
+  const { result, errno } = callWithErrno(
+    () => fchmodat!(directoryFd, name, 0o700, AT_SYMLINK_NOFOLLOW),
+    value => value !== 0,
+    () => koffi.errno(),
+  );
+  if (result === 0) return true;
+  if (IGNORED_ENTRY_ERRNOS.has(errno)) return false;
+  throw new Error(`Descriptor-relative scratch chmod failed with errno ${errno}`);
 }
 
 function openDirectoryAt(directoryFd: number, name: string): number | undefined {
@@ -58,10 +60,11 @@ function openDirectoryAt(directoryFd: number, name: string): number | undefined 
   const repairFlags = process.platform === 'darwin'
     ? commonFlags | O_EVTONLY
     : commonFlags | fsConstants.O_RDONLY;
-  const fd = openat!(directoryFd, name, repairFlags, 0);
+  const { result: fd, errno } = callWithErrno(
+    () => openat!(directoryFd, name, repairFlags, 0), value => value < 0, () => koffi.errno());
   if (fd >= 0) return fd;
-  if (ignoredEntryError()) return undefined;
-  throw new Error(`Descriptor-relative scratch open failed with errno ${koffi.errno()}`);
+  if (IGNORED_ENTRY_ERRNOS.has(errno)) return undefined;
+  throw new Error(`Descriptor-relative scratch open failed with errno ${errno}`);
 }
 
 function closeDirectory(fd: number): void {

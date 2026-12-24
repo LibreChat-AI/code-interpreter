@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { heldDirectoryPath } from './descriptor-path.js';
+import { callWithErrno } from './native-errno.js';
 import { captureWorkspaceRootIdentity } from './root-identity.js';
 import type { WorkspaceRootIdentity } from './root-identity.js';
 
@@ -35,16 +36,18 @@ async function childFd(
   if (process.platform !== 'darwin' && process.platform !== 'linux')
     throw new Error('Git snapshots require a POSIX host');
   const closeOnExec = process.platform === 'darwin' ? 0x1000000 : 0x80000;
-  const fd = native.openat(
-    parent,
-    name,
+  const flags =
     constants.O_RDONLY |
-      constants.O_NOFOLLOW |
-      constants.O_NONBLOCK |
-      closeOnExec
+    constants.O_NOFOLLOW |
+    constants.O_NONBLOCK |
+    closeOnExec;
+  const { result: fd, errno } = callWithErrno(
+    () => native.openat(parent, name, flags),
+    (result) => result < 0,
+    native.errno
   );
   if (fd >= 0) return fd;
-  if (native.errno() === 2) return undefined; // ENOENT on supported POSIX hosts
+  if (errno === 2) return undefined; // ENOENT on supported POSIX hosts
   throw new Error('Git metadata entry is unavailable or is a symbolic link');
 }
 
