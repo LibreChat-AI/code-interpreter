@@ -310,6 +310,7 @@ function decodeContinuationToken(
 function waitForExecutionState(
     execution_id: string,
     timeout: number,
+    signal?: AbortSignal,
 ): ReturnType<typeof pollBlockingExecution> {
   return pollBlockingExecution(execution_id, timeout, {
     getExecutionState,
@@ -329,7 +330,7 @@ function waitForExecutionState(
             axios.isAxiosError(error) && error.response?.status === 404,
     sleep: () => new Promise(resolve => setTimeout(resolve, POLL_INTERVAL)),
     now: Date.now,
-  });
+  }, signal);
 }
 
 // ---------------------------------------------------------------------------
@@ -1457,7 +1458,7 @@ router.post(
           tool_results,
         }, cancellation);
       }
-      return await handleBlocking(req, res, { apiKeyId, userId });
+      return await handleBlocking(req, res, { apiKeyId, userId }, cancellation.signal);
     }
 
     /** Initial requests use the process-level default. `language: bash`
@@ -1487,7 +1488,7 @@ router.post(
                 apiKeyId,
                 userId,
                 bridgeWorkerId,
-            });
+            }, cancellation.signal);
   } catch (err) {
     logger.error(`[${INSTANCE_ID}] Programmatic routing error:`, err);
     if (!res.headersSent) {
@@ -1521,6 +1522,7 @@ async function handleBlocking(
   req: t.AuthenticatedRequest,
   res: Response,
   params: { apiKeyId: string; userId: string; bridgeWorkerId?: string },
+  signal: AbortSignal,
 ): Promise<void | ReturnType<typeof res.status>> {
   const { apiKeyId, userId, bridgeWorkerId } = params;
     const { code, tools, user_id, files, continuation_token, tool_results } =
@@ -1838,6 +1840,14 @@ async function handleBlocking(
       payload: rawPayload,
     });
 
+    if (signal.aborted) {
+      logger.warn(`Client disconnected for execution ${execution_id}`);
+      await cleanupExecution(execution_id, 'blocking');
+      return;
+    }
+
+    const submittedAtMs = Date.now();
+    const deadlineAtMs = submittedAtMs + env.JOB_TIMEOUT;
         const job = await pyQueue.add(
             Jobs.execute,
             {
@@ -1857,6 +1867,9 @@ async function handleBlocking(
         env.EXECUTION_PROFILE_SOURCE,
       ),
       ...(bridgeWorkerId != null ? { bridgeWorkerId } : {}),
+      cancellable: true,
+      deadlineAtMs,
+      cancellationTtlSeconds: PROGRAMMATIC_CANCELLATION_TTL_SECONDS,
       runtimeSessionMode: 'stateless',
       runtimeSessionExemption: PROGRAMMATIC_RUNTIME_SESSION_EXEMPTION,
                 executionManifestClaims:
@@ -1869,6 +1882,7 @@ async function handleBlocking(
       removeOnFail: { age: 180, count: 1 },
       attempts: 1,
       jobId: session_id,
+      timestamp: submittedAtMs,
             },
         );
     jobsSubmitted.inc({ language: 'python' });
@@ -1878,36 +1892,35 @@ async function handleBlocking(
             session_id,
         });
 
-    let clientDisconnected = false;
-    req.on('close', async () => {
-      if (clientDisconnected) return;
-      clientDisconnected = true;
-      logger.warn(`Client disconnected for execution ${execution_id}`);
-      try {
-        await job.remove();
-        await cleanupExecution(execution_id, 'blocking');
-      } catch (error) {
-                logger.error(
-                    'Error cleaning up after client disconnect:',
-                    error,
-                );
-      }
-    });
-
-    job.waitUntilFinished(pyQueueEvents, JOB_COMPLETION_WAIT_TIMEOUT_MS)
-            .then(async result => {
-        if (clientDisconnected) return;
-        await setExecutionResult(execution_id, result);
-      })
-            .catch(async error => {
-        if (clientDisconnected) return;
+    const settled = waitForJobWithCancellation<t.ExecuteResult>({
+      commands: connection,
+      registry: jobCancellationRegistry,
+      job,
+      events: pyQueueEvents,
+      timeoutMs: JOB_COMPLETION_WAIT_TIMEOUT_MS,
+      cancellationTtlSeconds: PROGRAMMATIC_CANCELLATION_TTL_SECONDS,
+      deadlineAtMs,
+      signal,
+    })
+      .then(result => setExecutionResult(execution_id, result))
+      .catch(async error => {
+        if (signal.aborted) return;
         await setExecutionError(execution_id, error);
       });
 
-        const state = await waitForExecutionState(
-            execution_id,
-            Math.min(timeout, MAX_POLL_TIME),
-        );
+    const state = await waitForExecutionState(
+      execution_id,
+      Math.min(timeout, MAX_POLL_TIME),
+      signal,
+    );
+
+    if (signal.aborted) {
+      logger.warn(`Client disconnected for execution ${execution_id}`);
+      // Tear down state only once the job is cancelled or has finished.
+      await settled;
+      await cleanupExecution(execution_id, 'blocking');
+      return;
+    }
 
     if (state.status === 'waiting' && state.pending_calls) {
       return res.status(200).json({

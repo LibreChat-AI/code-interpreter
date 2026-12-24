@@ -303,7 +303,7 @@ export type JobData = {
   bridgeWorkerId?: string;
   /** Trusted selected workspace for native replay-mode PTC. */
   workspaceId?: string;
-  /** Opts replay jobs into durable client-disconnect cancellation. */
+  /** Lets a client disconnect stop the job after a worker has started it. */
   cancellable?: boolean;
   /** Absolute producer budget; queue-worker configuration may only tighten it. */
   deadlineAtMs?: number;
