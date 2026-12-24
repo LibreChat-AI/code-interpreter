@@ -4,12 +4,17 @@ Provider-neutral protocol and worker CLI for attaching a stateful, sandboxed
 code environment to LibreChat Code API.
 
 Requires Node.js 22.21 or newer, or Bun 1.5 or newer. CI tests Node.js 22 and 24
-and Bun 1.5; Node.js 20 is unsupported. `lc-code` starts on Node.js when it is on
-`PATH` and on Bun otherwise.
+and Bun 1.5; Node.js 20 is unsupported. `lc-code` starts on Node.js when a
+supported version is on `PATH`, and on Bun otherwise.
 
 On Bun, start the worker with `lc-code`, not `bun dist/cli.js`: the command turns
 off the `bunfig.toml` and `.env` files Bun would otherwise load from the working
 directory, which may be a project that commands can write.
+
+Bun on Linux, and pnpm, hard link installed packages to a shared cache, so a project
+that uses the same version of a dependency holds the same file as the worker.
+`lc-code` replaces such files with private copies each time it starts. After you
+upgrade the package, restart the worker before it runs more commands.
 
 For a complete machine setup and operations guide, see the
 [self-hosted worker runbook](../../docs/remote-bridge/worker-runbook.md).

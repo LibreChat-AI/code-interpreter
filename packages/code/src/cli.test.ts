@@ -627,7 +627,7 @@ test('CLI host-only enterprise configuration sends App JWTs to GHES, never GitHu
   assert.doesNotMatch(result.stderr, /GITHUB_REQUEST:https:\/\/api\.github\.com/);
 });
 
-test('lc-code starts on Node when present and on Bun without project configuration otherwise', {
+test('lc-code starts on a supported Node, and otherwise on Bun without project configuration', {
   skip: process.platform === 'win32',
 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'librechat-code-launch-'));
@@ -635,16 +635,25 @@ test('lc-code starts on Node when present and on Bun without project configurati
   const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
   const command = join(root, 'lc code');
   await symlink(cli, command);
-  const start = async (runtimes: string[]) => {
+  /** The fake Node answers the version check by running it on this version. */
+  const start = async (runtimes: { node?: string; bun?: boolean }) => {
     const directory = await mkdtemp(join(root, 'bin-'));
-    for (const name of runtimes)
-      await writeFile(join(directory, name), `#!/bin/sh\nprintf '%s\\n' ${name} "$@"\n`, { mode: 0o755 });
+    const print = (name: string) => `printf '%s\\n' ${name} "$@"\n`;
+    if (runtimes.node) {
+      const check = `Object.defineProperty(process.versions, "node", { value: "${runtimes.node}" }); `;
+      await writeFile(join(directory, 'node'),
+        `#!/bin/sh\n[ "$1" = -e ] && exec '${process.execPath}' -e '${check}'"$2"\n${print('node')}`, { mode: 0o755 });
+    }
+    if (runtimes.bun) await writeFile(join(directory, 'bun'), `#!/bin/sh\n${print('bun')}`, { mode: 0o755 });
     return spawnSync('/bin/sh', [command, 'run', 'two words'], { encoding: 'utf8', env: { PATH: directory } });
   };
-  assert.equal((await start(['node', 'bun'])).stdout, `node\n${command}\nrun\ntwo words\n`);
-  assert.equal((await start(['bun'])).stdout,
-    `bun\n--no-env-file\n--config=/dev/null\n${command}\nrun\ntwo words\n`);
-  const missing = await start([]);
+  const node = `node\n${command}\nrun\ntwo words\n`;
+  const bun = `bun\n--no-env-file\n--config=/dev/null\n${command}\nrun\ntwo words\n`;
+  for (const version of ['22.21.0', '24.0.0']) assert.equal((await start({ node: version, bun: true })).stdout, node);
+  for (const version of ['18.20.4', '22.20.0']) assert.equal((await start({ node: version, bun: true })).stdout, bun);
+  assert.equal((await start({ bun: true })).stdout, bun);
+  assert.equal((await start({ node: '20.19.0' })).stdout, node);
+  const missing = await start({});
   assert.equal(missing.status, 127);
   assert.match(missing.stderr, /bun: .*not found/);
 });

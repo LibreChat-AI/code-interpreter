@@ -6,7 +6,7 @@ import { fstatSync } from 'node:fs';
  * directory by device and inode. The open descriptor keeps that inode from being reused.
  */
 export function heldDirectoryPath(fd: number): string {
-    if (process.platform !== 'darwin') return `/dev/fd/${fd}`;
+    if (process.platform !== 'darwin') return `/proc/self/fd/${fd}`;
     const { dev, ino } = fstatSync(fd, { bigint: true });
     return `/.vol/${dev}/${ino}`;
 }

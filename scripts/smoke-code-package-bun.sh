@@ -30,4 +30,7 @@ for name in lc-code librechat-code; do
   if clean "$name" unknown-command 2> "$work/error"; then fail "$name accepted an unknown command"; fi
   grep -q 'Unknown command: unknown-command' "$work/error" || fail "$name lost its error output"
 done
+# Bun on Linux links installed files to its cache, which other projects share.
+shared="$(find "$work/home/.bun/install/global/node_modules" -type f -links +1 | head -5)"
+[[ -z "$shared" ]] || fail "the started worker still shares files with the package cache: $shared"
 echo "ok: lc-code and librechat-code start on Bun $(clean bun --version) without Node"

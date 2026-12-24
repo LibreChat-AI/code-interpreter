@@ -140,7 +140,7 @@ brew install bash gh git-lfs jq ripgrep
 ```
 
 Install Node.js through the host's managed package source or version manager.
-`lc-code` runs on Bun when Node.js is not on `PATH`. The source build below needs Node.js.
+`lc-code` runs on Bun when no supported Node.js is on `PATH`. The source build below needs Node.js.
 
 Keep source, application state, environment definitions, and credentials in
 separate paths. For example:
