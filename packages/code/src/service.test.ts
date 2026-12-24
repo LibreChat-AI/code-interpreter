@@ -63,15 +63,19 @@ test('the service keeps the person\'s PATH without entries that lead where a com
   const { value } = await host(t, 'linux');
   const home = await realpath(value.home);
   const at = (...parts: string[]) => join(home, ...parts);
-  await Promise.all(['tools', 'app/bin', 'app2/bin', 'links'].map(path => mkdir(at(path), { recursive: true })));
+  await Promise.all(['tools', 'app/bin', 'app2/bin', 'links', 'dangling', 'chained'].map(path => mkdir(at(path), { recursive: true })));
   await Promise.all([
     symlink(at('app', 'bin'), at('linked')),
     symlink(at('tools'), at('app', 'back')),
     symlink(at('app', 'back'), at('through')),
     symlink(at('app', 'bin', 'rg'), at('links', 'rg')),
     writeFile(at('app', 'bin', 'rg'), ''),
+    // Nothing there yet, but a command could put it there.
+    symlink(at('app', 'later', 'git'), at('dangling', 'git')),
+    symlink(join('..', 'app', 'shell'), at('chained', 'sh')),
+    symlink('/bin/sh', at('app', 'shell')),
   ]);
-  const entries = ['node_modules/.bin', at('app', 'bin'), at('app'), at('linked'), at('through'), at('links'), at('absent'), at('app2', 'bin')];
+  const entries = ['node_modules/.bin', at('app', 'bin'), at('app'), at('linked'), at('through'), at('links'), at('dangling'), at('chained'), at('absent'), at('app2', 'bin')];
   const saved = (await servicePath(entries.join(':'), at('app'))).split(':');
   assert.deepEqual(saved, [at('tools'), at('app2', 'bin'), '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin']);
 });

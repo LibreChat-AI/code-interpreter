@@ -6,6 +6,8 @@ import { readPrivateJson, savePrivateJson } from './storage.js';
 /** What a running worker last knew about its connection, for `lc-code status`. */
 export interface WorkerStatus {
   version: 1;
+  /** What this worker may do. The saved profile can already say something else. */
+  access?: string;
   connectedAt?: string;
   problem?: { at: string; message: string };
 }
@@ -16,6 +18,7 @@ export function workerStatusPath(profilePath: string): string {
 
 function isStatus(value: unknown): value is WorkerStatus {
   return typeof value === 'object' && value !== null && 'version' in value && value.version === 1 &&
+    (!('access' in value) || typeof value.access === 'string') &&
     (!('connectedAt' in value) || typeof value.connectedAt === 'string') &&
     (!('problem' in value) || (typeof value.problem === 'object' && value.problem !== null &&
       'at' in value.problem && typeof value.problem.at === 'string' &&
@@ -64,15 +67,18 @@ export async function removeWorkerStatus(profilePath: string): Promise<void> {
 
 /** Best effort and in order: a status that cannot be saved never affects the worker. */
 export class WorkerStatusFile {
-  private status: WorkerStatus = { version: 1 };
+  private status: WorkerStatus;
   private writes: Promise<void> = Promise.resolve();
 
-  constructor(private readonly profilePath: string) {}
+  constructor(private readonly profilePath: string, access: string) {
+    this.status = { version: 1, access };
+    this.save();
+  }
 
   /** Every renewed registration reports this; only a change is written. */
   connected(): void {
     if (this.status.connectedAt && !this.status.problem) return;
-    this.status = { version: 1, connectedAt: new Date().toISOString() };
+    this.status = { version: 1, access: this.status.access, connectedAt: new Date().toISOString() };
     this.save();
   }
 

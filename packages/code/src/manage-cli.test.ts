@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { accessGrants, describeAccess } from './access.js';
 import { browserSetupAttemptPath } from './browser-setup.js';
 import { createBridgeIdentity } from './identity.js';
 import { saveBridgeIdentity, savePrivateJson } from './storage.js';
@@ -57,7 +58,7 @@ test('status explains each state without showing the key', async t => {
   assert.doesNotMatch(stopped.stdout, /credential-that|PRIVATE KEY/);
   const stop = await holdWorker(f.profilePath);
   assert.match(f.run('status').stdout, /Running, not connected/);
-  const file = new WorkerStatusFile(f.profilePath);
+  const file = new WorkerStatusFile(f.profilePath, describeAccess(accessGrants('read')));
   file.connected();
   file.problem('network\nis unreachable');
   while (!(await readWorkerStatus(f.profilePath))?.problem) await new Promise(resolve => setTimeout(resolve, 5));
@@ -87,6 +88,19 @@ test('a second worker is refused for the same profile', { timeout: 20_000 }, asy
   const stop = await holdWorker(f.profilePath);
   assert.match(f.run('run').stderr, /already uses this profile/);
   await stop();
+});
+
+test('status shows what the running worker may do, not a change it has not taken up', async t => {
+  const f = await fixture(t);
+  await f.pair();
+  const stop = await holdWorker(f.profilePath);
+  const file = new WorkerStatusFile(f.profilePath, describeAccess(accessGrants('full')));
+  file.connected();
+  while (!(await readWorkerStatus(f.profilePath))?.connectedAt) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.match(f.run('status').stdout, /Access: {3}Full access.*\nSaved: {4}Look/);
+  await file.close();
+  await stop();
+  assert.match(f.run('status').stdout, /Access: {3}Look/);
 });
 
 test('access changes the saved level and never raises it to full by accident', async t => {

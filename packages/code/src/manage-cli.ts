@@ -95,12 +95,15 @@ async function status(profilePath: string): Promise<void> {
   if (connected) state = `Connected since ${worker.connectedAt}`;
   else if (worker) state = 'Running, not connected';
   else if (service?.running) state = 'Starting';
+  const saved = describeAccess(profile);
+  const active = worker?.access ?? saved;
   const lines = [
     `Status:   ${state}`,
     ...(worker?.problem ? [`Problem:  ${worker.problem.message} (${worker.problem.at})`] : []),
     `Server:   ${identity?.codeApiUrl ?? 'unknown: the key file cannot be read'}`,
     `Folder:   ${workspaceOf(profile) ?? 'its own, made at setup'}`,
-    `Access:   ${describeAccess(profile)}`,
+    `Access:   ${active}`,
+    ...(active === saved ? [] : [`Saved:    ${saved}`, '          The running worker uses this after you stop it and start it again']),
     `At login: ${service?.installed ? 'starts by itself' : `off; start it with lc-code run${profileFlag(profilePath)}`}`,
     ...(!connected && service?.installed ? [`Log:      ${serviceLogCommand(service.definition)}`] : []),
   ];

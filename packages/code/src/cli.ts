@@ -11,6 +11,7 @@ import { pairBridgeWorker } from './pairing.js';
 import { commandFailureLogLine } from './command-diagnostics.js';
 import { runSetupCommand } from './setup-cli.js';
 import { isManageCommand, runManageCommand } from './manage-cli.js';
+import { describeAccess } from './access.js';
 import { asOnlyWorker, WorkerStatusFile } from './worker-status.js';
 import { browserSetupProtectedPaths } from './browser-setup.js';
 import { assertPrivateStorageAncestors } from './private-storage.js';
@@ -378,7 +379,7 @@ async function relay(): Promise<void> {
 async function run(
   runtimeSessionId?: string,
   args: string[] = [],
-  savedProfile?: { path: string; config: WorkerProfile },
+  savedProfile?: { path: string; config: WorkerProfile; status: WorkerStatusFile },
 ): Promise<void> {
     const projectArgs = projectRootArguments(args);
     if (
@@ -1615,9 +1616,7 @@ async function run(
   }
   worktreeRetirementScheduler?.start();
   let readinessReported = false;
-  const statusFile = savedProfile && runtimeSessionId === undefined
-    ? new WorkerStatusFile(savedProfile.path)
-    : undefined;
+  const statusFile = savedProfile?.status;
   try {
     const worker = new BridgeWorker({
       onCommandFailure: event => {
@@ -2032,7 +2031,8 @@ other legacy settings or run options is unsupported.
     // Read again: it may have changed while an earlier worker was stopping.
     const current = await profileRunConfiguration(args.slice(1));
     if (!current.profile || !current.profilePath) throw new Error('This computer is not set up any more; run lc-code setup');
-    await run(undefined, current.args, { path: current.profilePath, config: current.profile });
+    const status = new WorkerStatusFile(current.profilePath, describeAccess(current.profile));
+    await run(undefined, current.args, { path: current.profilePath, config: current.profile, status });
   });
 }
 main().catch((error: Error) => {

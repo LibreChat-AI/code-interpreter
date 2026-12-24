@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir, userInfo } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -76,12 +76,34 @@ export function serviceDefinition(profilePath: string, host: ServiceHost): Servi
   return undefined;
 }
 
-/** Programs the worker starts by name, outside the sandbox. */
-const HOST_PROGRAMS = ['rg', 'git', 'bwrap', 'socat', 'bash', 'sh'];
+/** Programs started by name outside the sandbox: by the worker, its sandbox library, and Git or npm for them. */
+const HOST_PROGRAMS = ['rg', 'git', 'git-lfs', 'ssh', 'bwrap', 'socat', 'which', 'log', 'npm', 'node', 'bun', 'env', 'bash', 'sh', 'jq'];
 
 function isInside(root: string, path: string): boolean {
   const inside = relative(root, path);
   return inside !== '..' && !inside.startsWith(`..${sep}`) && !isAbsolute(inside);
+}
+
+/** Whether a path goes through `root` at any step, also by a link whose target does not exist yet. */
+async function passesThrough(root: string, path: string): Promise<boolean> {
+  const pending = path.split(sep);
+  let current: string = sep;
+  let links = 0;
+  while (pending.length > 0) {
+    const part = pending.shift();
+    if (!part || part === '.') continue;
+    const next = part === '..' ? dirname(current) : join(current, part);
+    if (isInside(root, next)) return true;
+    const target = await readlink(next).catch(() => undefined);
+    if (target === undefined) {
+      current = next;
+      continue;
+    }
+    if (++links > 40) return true;
+    if (isAbsolute(target)) current = sep;
+    pending.unshift(...target.split(sep));
+  }
+  return false;
 }
 
 /**
@@ -98,8 +120,8 @@ export async function servicePath(value: string, workspace?: string): Promise<st
     const path = await realpath(entry).catch(() => undefined);
     if (path === undefined || /[\x00-\x1f\x7f]/.test(path)) return undefined;
     if (root === undefined) return path;
-    const programs = await Promise.all(HOST_PROGRAMS.map(name => realpath(join(path, name)).catch(() => path)));
-    return [path, ...programs].some(target => isInside(root, target)) ? undefined : path;
+    const unsafe = await Promise.all(HOST_PROGRAMS.map(name => passesThrough(root, join(path, name))));
+    return unsafe.includes(true) ? undefined : path;
   }));
   return [...new Set([
     ...entries.filter(entry => entry !== undefined),
