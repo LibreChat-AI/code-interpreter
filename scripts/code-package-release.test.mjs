@@ -417,7 +417,7 @@ test('workflow keeps publication opt-in, serialized, main-gated and separate fro
     assert.equal(workflow.permissions['id-token'], undefined);
     assert.equal(workflow.jobs.pack.permissions['id-token'], undefined);
     assert.equal(workflow.jobs.verify.permissions, undefined);
-    assert.deepEqual(workflow.jobs.publish.needs, ['pack', 'verify']);
+    assert.deepEqual(workflow.jobs.publish.needs, ['pack', 'verify', 'setup']);
     assert.equal(workflow.jobs.publish.permissions['id-token'], 'write');
     assert.equal(workflow.jobs.publish.environment, 'npm');
     assert.match(workflow.jobs.publish.if, /inputs.publish == true/);
