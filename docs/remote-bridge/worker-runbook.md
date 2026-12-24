@@ -325,6 +325,9 @@ terminal, use `--command-policy-preset full`:
 -   Outbound network is open, except cloud metadata addresses and services on the
     host's own loopback asked for through the proxy. On macOS commands reach
     loopback directly.
+    Names are checked before the proxy resolves them again, so a DNS server that
+    changes its answer in between can still reach those addresses. On a cloud VM,
+    also limit the metadata service itself.
 -   Unix sockets stay blocked, except the workspace's own on macOS, so the Docker
     socket and SSH agent are out of reach.
 -   A workspace that overlaps a credential location is refused.

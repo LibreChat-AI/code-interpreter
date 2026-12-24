@@ -11,7 +11,7 @@ import { pairBridgeWorker } from './pairing.js';
 import { commandFailureLogLine } from './command-diagnostics.js';
 import { runSetupCommand } from './setup-cli.js';
 import { isManageCommand, runManageCommand } from './manage-cli.js';
-import { WorkerStatusFile } from './worker-status.js';
+import { asOnlyWorker, WorkerStatusFile } from './worker-status.js';
 import { browserSetupProtectedPaths } from './browser-setup.js';
 import { assertPrivateStorageAncestors } from './private-storage.js';
 import { profileRunConfiguration } from './setup.js';
@@ -2027,9 +2027,13 @@ other legacy settings or run options is unsupported.
     throw new Error(`Unknown command: ${args[0]}`);
   }
   const configuration = await profileRunConfiguration(args.slice(1));
-  await run(undefined, configuration.args, configuration.profile && configuration.profilePath
-    ? { path: configuration.profilePath, config: configuration.profile }
-    : undefined);
+  if (!configuration.profile || !configuration.profilePath) return run(undefined, configuration.args);
+  await asOnlyWorker(configuration.profilePath, async () => {
+    // Read again: it may have changed while an earlier worker was stopping.
+    const current = await profileRunConfiguration(args.slice(1));
+    if (!current.profile || !current.profilePath) throw new Error('This computer is not set up any more; run lc-code setup');
+    await run(undefined, current.args, { path: current.profilePath, config: current.profile });
+  });
 }
 main().catch((error: Error) => {
   process.stderr.write(`librechat-code: ${error.message}\n`);

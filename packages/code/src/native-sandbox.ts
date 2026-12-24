@@ -509,6 +509,8 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
   private canonicalCommonGitDir?: string;
   private runtimeConfig?: SandboxRuntimeConfig;
     private denyReadPaths: string[] = [];
+    /** Decides hosts outside the allowlist. Every start of the manager must pass this same one. */
+    private allowHost?: SandboxAskCallback;
     /** Set when commands can read the host, so its credential locations must stay hidden. */
     private credentialHome?: string;
   private privatePackageCaches = false;
@@ -869,12 +871,10 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
       enableWeakerNetworkIsolation: false,
       git: { safeDirectories: checkoutRoot ? [root, checkoutRoot] : [root] },
     };
-    await this.manager.initialize(
-      config,
-      unrestrictedNetwork
-        ? async ({ host }) => !hostReadable || await isAllowedOutboundHost(host)
-        : undefined,
-    );
+    this.allowHost = unrestrictedNetwork
+      ? async ({ host }) => !hostReadable || await isAllowedOutboundHost(host)
+      : undefined;
+    await this.manager.initialize(config, this.allowHost);
     this.canonicalRoot = root;
     this.canonicalCommonGitDir = commonGitDir;
     this.runtimeConfig = config;
@@ -1188,7 +1188,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         // network access. A lingering probe must never inherit the commit's
         // permissive proxy session through a live updateConfig.
         await this.manager.reset();
-        await this.manager.initialize(config, config.network.strictAllowlist ? undefined : async () => true);
+        await this.manager.initialize(config, this.allowHost);
       } catch (error) {
         this.resetFailed = true;
         throw new WorkspaceToolError('Native probe network cleanup failed', 'COMMAND_UNAVAILABLE', false, false,

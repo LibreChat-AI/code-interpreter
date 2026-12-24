@@ -8,7 +8,7 @@ import { requireTools } from './setup-steps.js';
 import { installService, serviceHost, serviceLogCommand, serviceState, uninstallService } from './service.js';
 import { loadBridgeIdentity } from './storage.js';
 import { defaultWorkerProfilePath, loadWorkerProfile, profileFlag, saveWorkerProfile } from './worker-profile.js';
-import { readWorkerStatus, removeWorkerStatus } from './worker-status.js';
+import { readWorkerStatus, removeWorkerStatus, whileWorkerStopped, workerLockPath } from './worker-status.js';
 import type { AccessLevel, AccessPrompts } from './access.js';
 import type { WorkerProfile } from './worker-profile.js';
 
@@ -147,11 +147,17 @@ async function uninstall({ profilePath, yes }: ManageArguments): Promise<void> {
   }
   if (service?.installed || service?.running) write('Stopping. Work that is running now finishes first.\n');
   await uninstallService(profilePath);
-  if (await readWorkerStatus(profilePath)) throw new Error('A worker is still running in a terminal. Stop it with Ctrl-C, then run this again');
-  if (profile) await rm(profile.identityPath, { force: true });
-  await rm(dirname(browserSetupAttemptPath(profilePath)), { recursive: true, force: true });
-  await removeWorkerStatus(profilePath);
-  await rm(profilePath, { force: true });
+  if (profile) {
+    // The lock file goes too: a worker that was waiting for it finds no key.
+    const removed = await whileWorkerStopped(profilePath, async () => {
+      await rm(profile.identityPath, { force: true });
+      await rm(dirname(browserSetupAttemptPath(profilePath)), { recursive: true, force: true });
+      await removeWorkerStatus(profilePath);
+      await rm(profilePath, { force: true });
+      await rm(workerLockPath(profilePath), { force: true });
+    });
+    if (!removed) throw new Error('A worker is still running in a terminal. Stop it with Ctrl-C, then run this again');
+  }
   write(`Removed the login service, the key and the settings.
 Still there:
   - this computer's entry in LibreChat, under

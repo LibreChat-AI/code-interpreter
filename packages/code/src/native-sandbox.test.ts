@@ -273,6 +273,8 @@ for (const preset of NATIVE_SRT_COMMAND_POLICY_PRESETS) test(`programmatic probe
     assert.deepEqual(fake.networkSeenDuringWrap, fake.customConfigSeenDuringWrap?.network);
     assert.equal(fake.config?.network.strictAllowlist, resolveNativeSrtCommandPolicy(preset).network.outbound === 'allowlist');
     assert.equal(fake.reset, true, 'probe proxy session must be revoked before restoring policy');
+    const metadata = await fake.askCallback?.({ host: '169.254.169.254', port: 80 });
+    assert.equal(metadata, { 'trusted-vm': true, full: false }[preset as string], 'the host filter must survive a probe');
     assert.deepEqual(fake.customConfigSeenDuringWrap?.filesystem?.allowWrite, [
         await realpath(dataDirectory),
     ]);

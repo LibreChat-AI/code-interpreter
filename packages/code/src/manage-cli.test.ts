@@ -10,9 +10,21 @@ import { browserSetupAttemptPath } from './browser-setup.js';
 import { createBridgeIdentity } from './identity.js';
 import { saveBridgeIdentity, savePrivateJson } from './storage.js';
 import { loadWorkerProfile, saveWorkerProfile } from './worker-profile.js';
-import { readWorkerStatus, WorkerStatusFile, workerStatusPath } from './worker-status.js';
+import { asOnlyWorker, readWorkerStatus, WorkerStatusFile, workerStatusPath } from './worker-status.js';
 
 const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
+
+/** Stands in for the process of a running worker. */
+async function holdWorker(profilePath: string): Promise<() => Promise<void>> {
+  let release = (): void => undefined;
+  const released = new Promise<void>(resolve => { release = resolve; });
+  let worker = Promise.resolve();
+  await new Promise<void>((resolve, reject) => {
+    worker = asOnlyWorker(profilePath, () => { resolve(); return released; });
+    worker.catch(reject);
+  });
+  return () => { release(); return worker; };
+}
 
 async function fixture(t: test.TestContext) {
   const home = await mkdtemp(join(tmpdir(), 'manage-cli-'));
@@ -43,6 +55,8 @@ test('status explains each state without showing the key', async t => {
   assert.match(stopped.stdout, /Not running/);
   assert.match(stopped.stdout, /https:\/\/code\.example\/v1/);
   assert.doesNotMatch(stopped.stdout, /credential-that|PRIVATE KEY/);
+  const stop = await holdWorker(f.profilePath);
+  assert.match(f.run('status').stdout, /Running, not connected/);
   const file = new WorkerStatusFile(f.profilePath);
   file.connected();
   file.problem('network\nis unreachable');
@@ -53,17 +67,26 @@ test('status explains each state without showing the key', async t => {
   const connected = f.run('status');
   assert.equal(connected.status, 0, connected.stderr);
   assert.match(connected.stdout, /Connected since/);
+  await stop();
+  assert.match(f.run('status').stdout, /Not running/, 'the status file alone does not count');
   await file.close();
-  assert.match(f.run('status').stdout, /Not running/);
 });
 
-test('a status left by a killed worker does not count as running', async t => {
+test('a new worker does not show the status a killed one left', async t => {
   const f = await fixture(t);
-  const ended = spawnSync(process.execPath, ['--version']);
-  await savePrivateJson(workerStatusPath(f.profilePath), { version: 1, pid: ended.pid, connectedAt: new Date().toISOString() });
+  await savePrivateJson(workerStatusPath(f.profilePath), { version: 1, connectedAt: new Date().toISOString() });
   assert.equal(await readWorkerStatus(f.profilePath), undefined);
-  await savePrivateJson(workerStatusPath(f.profilePath), { version: 1, pid: -1 });
-  assert.equal(await readWorkerStatus(f.profilePath), undefined);
+  const stop = await holdWorker(f.profilePath);
+  assert.deepEqual(await readWorkerStatus(f.profilePath), { version: 1 });
+  await stop();
+});
+
+test('a second worker is refused for the same profile', { timeout: 20_000 }, async t => {
+  const f = await fixture(t);
+  await f.pair();
+  const stop = await holdWorker(f.profilePath);
+  assert.match(f.run('run').stderr, /already uses this profile/);
+  await stop();
 });
 
 test('access changes the saved level and never raises it to full by accident', async t => {
@@ -99,7 +122,11 @@ test('uninstall asks first, then leaves no key, journal, status, or settings', a
 test('uninstall keeps the key while a worker still runs in a terminal', async t => {
   const f = await fixture(t);
   await f.pair();
-  await savePrivateJson(workerStatusPath(f.profilePath), { version: 1, pid: process.pid });
+  // Not registered yet, so it has saved no status.
+  const stop = await holdWorker(f.profilePath);
   assert.match(f.run('uninstall', '--yes').stderr, /still running in a terminal/);
   assert.ok(await loadWorkerProfile(f.profilePath));
+  await stop();
+  assert.equal(f.run('uninstall', '--yes').status, 0);
+  assert.deepEqual(await readdir(f.directory), []);
 });
