@@ -1,6 +1,6 @@
 import { lstat, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 import { assertPrivateStorageAncestors } from './private-storage.js';
 import { BridgeProtocolError } from './protocol.js';
@@ -15,6 +15,8 @@ export interface WorkerProfile {
   workspace: { type: 'private' } | { type: 'directory'; path: string };
   allowWorkspaceWrites: boolean;
   allowWorkspaceCommands: boolean;
+  /** Absent means the default `restricted` command policy. */
+  commandPolicy?: 'full';
 }
 
 function hasExactKeys(
@@ -44,14 +46,18 @@ function assertProfilePath(value: unknown): asserts value is string {
 }
 
 function parseWorkerProfile(value: unknown): WorkerProfile {
+  const keys = [
+    'version',
+    'identityPath',
+    'workspace',
+    'allowWorkspaceWrites',
+    'allowWorkspaceCommands',
+  ];
   if (
-    !hasExactKeys(value, [
-      'version',
-      'identityPath',
-      'workspace',
-      'allowWorkspaceWrites',
-      'allowWorkspaceCommands',
-    ]) ||
+    (!hasExactKeys(value, keys) &&
+      !(hasExactKeys(value, [...keys, 'commandPolicy']) &&
+        value.commandPolicy === 'full' &&
+        value.allowWorkspaceCommands === true)) ||
     value.version !== 1 ||
     typeof value.allowWorkspaceWrites !== 'boolean' ||
     typeof value.allowWorkspaceCommands !== 'boolean'
@@ -82,6 +88,7 @@ function parseWorkerProfile(value: unknown): WorkerProfile {
     workspace,
     allowWorkspaceWrites: value.allowWorkspaceWrites,
     allowWorkspaceCommands: value.allowWorkspaceCommands,
+    ...(value.commandPolicy === 'full' ? { commandPolicy: value.commandPolicy } : {}),
   };
 }
 
@@ -94,6 +101,13 @@ export function defaultWorkerProfilePath(): string {
     'profiles',
     'default.json',
   );
+}
+
+/** What to add to a command shown to the person; the default profile needs nothing. */
+export function profileFlag(path: string): string {
+  return resolve(path) === resolve(defaultWorkerProfilePath())
+    ? ''
+    : ` --profile '${resolve(path).replace(/'/g, "'\\''")}'`;
 }
 
 export async function loadWorkerProfile(
@@ -139,6 +153,7 @@ export function workerProfileArguments(profile: WorkerProfile): string[] {
       : ['--worker-dir', value.workspace.path];
   if (value.allowWorkspaceWrites) args.push('--allow-workspace-writes');
   if (value.allowWorkspaceCommands) args.push('--allow-workspace-commands');
+  if (value.commandPolicy) args.push('--command-policy-preset', value.commandPolicy);
   return args;
 }
 

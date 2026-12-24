@@ -49,6 +49,12 @@ import type {
   SandboxAskCallback,
   SandboxRuntimeConfig,
 } from '@anthropic-ai/sandbox-runtime';
+import {
+  hostCredentialPaths,
+  isAllowedOutboundHost,
+  packageCacheVariables,
+  windowsUserDirectories,
+} from './host-access.js';
 import { normalizeNativeSrtCommandPolicy } from './native-policy.js';
 import type { NativeSrtCommandPolicy } from './native-policy.js';
 import type {
@@ -503,6 +509,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
   private canonicalCommonGitDir?: string;
   private runtimeConfig?: SandboxRuntimeConfig;
     private denyReadPaths: string[] = [];
+  private privatePackageCaches = false;
     private denyWritePaths: string[] = [];
     /** Worker-owned write denies that precede each command's live Git metadata denies. */
     private baseDenyWritePaths: string[] = [];
@@ -635,6 +642,22 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     const commandPolicy = normalizeNativeSrtCommandPolicy(
       this.options.commandPolicy,
     );
+    const hostReadable = commandPolicy.filesystem?.read === 'host';
+    // A linked location is hidden where it really is: bubblewrap cannot mount over a link.
+    // People link their shell history to /dev/null, which commands still need.
+    const hiddenPaths = hostReadable
+      ? [...new Set(await Promise.all(hostCredentialPaths(home, this.platform).map(canonicalPath)))]
+        .filter(path => !isWithin('/dev', path))
+      : [home];
+    if (hostReadable && hiddenPaths.some(path => isWithin(path, root) || isWithin(root, path))) {
+      throw new WorkspaceToolError(
+        'Native sandbox workspace overlaps a location that keeps saved credentials',
+        'REGISTRATION_INVALID',
+      );
+    }
+    if (this.platform === 'linux' && commandPolicy.preset !== 'trusted-vm') {
+      hiddenPaths.push(...await windowsUserDirectories());
+    }
     const dependencies = await this.manager.checkDependenciesAsync();
     if (dependencies.errors.length > 0) {
       throw new WorkspaceToolError(
@@ -769,7 +792,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
       ...(this.sandboxHelper ? { seccomp: { applyPath: this.sandboxHelper } } : {}),
       filesystem: {
         denyRead: [
-          home,
+          ...hiddenPaths,
                     ...sharedScratchPaths.filter(path =>
             deniedInheritedWritablePaths.includes(path),
           ),
@@ -855,13 +878,16 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     };
     await this.manager.initialize(
       config,
-      unrestrictedNetwork ? async () => true : undefined,
+      unrestrictedNetwork
+        ? async ({ host }) => !hostReadable || await isAllowedOutboundHost(host)
+        : undefined,
     );
     this.canonicalRoot = root;
     this.canonicalCommonGitDir = commonGitDir;
     this.runtimeConfig = config;
+    this.privatePackageCaches = hostReadable;
         this.denyReadPaths = [
-            home,
+            ...hiddenPaths,
             ...sharedScratchPaths.filter(path =>
                 deniedInheritedWritablePaths.includes(path),
             ),
@@ -1293,6 +1319,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         : request.command;
       wrapped = await this.withTemporaryHostEnvironment(
         {
+          ...this.packageCacheEnvironment(),
           ...environmentResourceVariables(this.options.resources ?? []),
           ...this.gitEnvironment,
           ...(credentialEnvironment ?? {}),
@@ -1407,6 +1434,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
             cwd,
             env: {
               ...wrapped.env,
+              ...this.packageCacheEnvironment(),
               ...environmentResourceVariables(this.options.resources ?? []),
               ...this.scratchEnvironment(),
               ...trustedEnvironment,
@@ -1614,6 +1642,12 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
           TMP: scratchDirectory,
         }
       : { TMPDIR: scratchDirectory };
+  }
+
+  private packageCacheEnvironment(): NodeJS.ProcessEnv {
+    return this.privatePackageCaches && this.scratchDirectory
+      ? packageCacheVariables(this.scratchDirectory)
+      : {};
   }
 
   private scratchSelectorEnvironment(

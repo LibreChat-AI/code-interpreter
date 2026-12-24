@@ -271,7 +271,7 @@ for (const preset of NATIVE_SRT_COMMAND_POLICY_PRESETS) test(`programmatic probe
         allowLocalBinding: false,
     });
     assert.deepEqual(fake.networkSeenDuringWrap, fake.customConfigSeenDuringWrap?.network);
-    assert.equal(fake.config?.network.strictAllowlist, preset !== 'trusted-vm');
+    assert.equal(fake.config?.network.strictAllowlist, resolveNativeSrtCommandPolicy(preset).network.outbound === 'allowlist');
     assert.equal(fake.reset, true, 'probe proxy session must be revoked before restoring policy');
     assert.deepEqual(fake.customConfigSeenDuringWrap?.filesystem?.allowWrite, [
         await realpath(dataDirectory),
@@ -683,6 +683,32 @@ test('trusted-vm permits unmatched egress and local development sockets', async 
   assert.deepEqual(fake.config?.filesystem.allowWrite.slice(0, 1), [
     await realpath(root),
   ]);
+});
+
+test('full hides credential locations instead of the home directory, and refuses a workspace that overlaps one', async t => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'librechat-code-native-')));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const open = async (path: string) => {
+    const workspaceRoot = join(home, path);
+    await mkdir(workspaceRoot, { recursive: true });
+    const fake = fakeManager();
+    const sandbox = new NativeSrtWorkspaceCommandSandbox({
+      workspaceRoot, homeDirectory: home, commandPolicy: resolveNativeSrtCommandPolicy('full'), manager: fake.manager,
+    });
+    t.after(() => sandbox.close());
+    return { fake, sandbox };
+  };
+  const { fake, sandbox } = await open('project');
+  await sandbox.prepare();
+  const { denyRead = [], allowWrite = [] } = fake.config?.filesystem ?? {};
+  assert.ok(!denyRead.includes(home));
+  assert.ok(denyRead.includes(join(home, '.ssh')));
+  assert.equal(allowWrite[0], join(home, 'project'));
+  assert.ok(!allowWrite.slice(1).some(path => path.startsWith(home)));
+  assert.equal(fake.config?.network.allowAllUnixSockets, false);
+  assert.equal(await fake.askCallback?.({ host: '169.254.169.254', port: 80 }), false);
+  for (const path of ['.aws/project', '.config'])
+    await assert.rejects((await open(path)).sandbox.prepare(), /overlaps a location that keeps saved credentials/);
 });
 
 test('restricted-local scopes sockets to owned paths and keeps the outbound allowlist', async t => {

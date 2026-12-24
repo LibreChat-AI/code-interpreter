@@ -6,7 +6,8 @@ on:
             - '.github/workflows/code-package.yml'
             - 'packages/code/**'
             - 'scripts/code-package-release*'
-            - 'scripts/smoke-code-package*'
+            - 'scripts/smoke-code-*'
+            - 'scripts/mock-code-api.mjs'
             - 'LICENSE'
             - 'NOTICE'
     push:
@@ -132,9 +133,52 @@ jobs:
                   PACKAGE_FILENAME: ${{ needs.pack.outputs.filename }}
               run: bash scripts/smoke-code-package-bun.sh "$RUNNER_TEMP/code-package/$PACKAGE_FILENAME"
 
+    setup:
+        name: Setup On A Fresh Account (${{ matrix.runner }}, ${{ matrix.runtime }})
+        needs: pack
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - runner: ubuntu-24.04
+                      runtime: bun
+                    - runner: ubuntu-24.04
+                      runtime: node
+                    - runner: macos-15
+                      runtime: bun
+        runs-on: ${{ matrix.runner }}
+        timeout-minutes: 10
+        env:
+            TARBALL: ${{ runner.temp }}/code-package/${{ needs.pack.outputs.filename }}
+            RUNTIME: ${{ matrix.runtime }}
+        steps:
+            - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+              with:
+                  persist-credentials: false
+            - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+              with:
+                  node-version: 24.22.1
+            - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+              with:
+                  bun-version: 1.5.0
+            - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+              with:
+                  name: code-package
+                  path: ${{ runner.temp }}/code-package
+            - name: Set up, connect, change access, and uninstall on a new Linux account
+              if: runner.os == 'Linux'
+              run: bash scripts/smoke-code-setup-account.sh "$TARBALL" "$RUNTIME"
+            - name: Set up, connect, change access, and uninstall on macOS
+              if: runner.os == 'macOS'
+              run: |
+                  bun add -g "$TARBALL"
+                  node scripts/mock-code-api.mjs "$RUNNER_TEMP/port" "$RUNNER_TEMP/registered" &
+                  sleep 2
+                  bash scripts/smoke-code-setup.sh "$HOME/.bun/bin/lc-code" "$RUNNER_TEMP/port" "$RUNNER_TEMP/registered"
+
     publish:
         name: Publish Verified Worker
-        needs: [pack, verify]
+        needs: [pack, verify, setup]
         if: >-
             github.repository == 'LibreChat-AI/code-interpreter' &&
             (github.event_name == 'push' ||

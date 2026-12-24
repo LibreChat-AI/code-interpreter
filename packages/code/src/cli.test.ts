@@ -127,7 +127,7 @@ test('CLI rejects an unknown native SRT command policy preset', () => {
   );
 
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /must be restricted, restricted-local, or trusted-vm/);
+  assert.match(result.stderr, /must be restricted, restricted-local, trusted-vm, or full/);
 });
 
 test('CLI refuses a permissive policy when native commands are unavailable', () => {

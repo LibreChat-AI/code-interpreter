@@ -263,7 +263,6 @@ test('cancellation after enrollment saves the profile but prevents requested for
   ]), {
     interactive: false, signal: controller.signal,
     ask: async () => { assert.fail('no prompt expected'); },
-    yesNo: async () => { assert.fail('no prompt expected'); },
   }), /owner cancelled startup/);
   assert.ok(await loadWorkerProfile(f.options.profilePath!));
 });

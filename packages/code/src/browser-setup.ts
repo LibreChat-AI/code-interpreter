@@ -57,6 +57,7 @@ export interface BrowserSetupOptions {
   workspaceDirectory?: string;
   allowWorkspaceWrites: boolean;
   allowWorkspaceCommands: boolean;
+  commandPolicy?: WorkerProfile['commandPolicy'];
   signal?: AbortSignal;
 }
 
@@ -258,6 +259,7 @@ export async function setupBrowserWorker(options: BrowserSetupOptions, dependenc
       workspace: workspaceDirectory ? { type: 'directory', path: workspaceDirectory } : { type: 'private' },
       allowWorkspaceWrites: options.allowWorkspaceWrites,
       allowWorkspaceCommands: options.allowWorkspaceCommands,
+      ...(options.commandPolicy ? { commandPolicy: options.commandPolicy } : {}),
     };
     workerProfileArguments(profile);
     if (attempt && (attempt.request.instance !== instance || attempt.request.machineName !== options.machineName || JSON.stringify(attempt.profile) !== JSON.stringify(profile)))

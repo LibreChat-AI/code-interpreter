@@ -338,6 +338,8 @@ test('setup CLI parsing rejects ambiguity and requires explicit non-interactive 
     ['--worker-dir', '/project', '--default-workspace'],
     ['--non-interactive'],
     ['--code-stdin'],
+    ['--access', 'run', '--allow-workspace-writes'],
+    ['--service', '--no-service'],
   ]) {
     assert.throws(() => parseSetupArguments(args));
   }

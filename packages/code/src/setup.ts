@@ -29,6 +29,7 @@ export interface SetupWorkerOptions {
   workspaceDirectory?: string;
   allowWorkspaceWrites: boolean;
   allowWorkspaceCommands: boolean;
+  commandPolicy?: WorkerProfile['commandPolicy'];
   signal?: AbortSignal;
 }
 
@@ -149,6 +150,7 @@ export async function setupWorker(
         : { type: 'directory', path: workspaceDirectory },
     allowWorkspaceWrites: options.allowWorkspaceWrites,
     allowWorkspaceCommands: options.allowWorkspaceCommands,
+    ...(options.commandPolicy ? { commandPolicy: options.commandPolicy } : {}),
   };
   if (profile.allowWorkspaceCommands)
     await (dependencies.checkCommands ?? checkSetupCommands)();

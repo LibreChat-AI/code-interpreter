@@ -48,7 +48,7 @@ test('trusted-vm resolves to explicit permissive network controls', () => {
 test('unknown and forged native policies fail closed', () => {
   assert.throws(
     () => resolveNativeSrtCommandPolicy('host-shell'),
-    /must be restricted, restricted-local, or trusted-vm/,
+    /must be restricted, restricted-local, trusted-vm, or full/,
   );
   assert.throws(
     () =>
@@ -69,6 +69,8 @@ test('unknown and forged native policies fail closed', () => {
     { ...local, network: { ...network, outbound: 'unrestricted' as const } },
     { ...local, network: { ...network, allowAllUnixSockets: true } },
     { ...local, preset: 'restricted' as const, network },
+    { ...resolveNativeSrtCommandPolicy('full'), filesystem: undefined },
+    { ...resolveNativeSrtCommandPolicy('trusted-vm'), filesystem: { read: 'host' as const } },
   ];
   for (const policy of forged) {
     assert.throws(
@@ -87,6 +89,7 @@ test('existing presets keep their serialized form and every preset has its own',
     '{"version":1,"preset":"restricted","network":{"outbound":"allowlist","allowLocalBinding":false,"allowAllUnixSockets":false}}',
     '{"version":1,"preset":"restricted-local","network":{"outbound":"allowlist","allowLocalBinding":true,"allowAllUnixSockets":false,"allowOwnedUnixSockets":true}}',
     '{"version":1,"preset":"trusted-vm","network":{"outbound":"unrestricted","allowLocalBinding":true,"allowAllUnixSockets":true}}',
+    '{"version":1,"preset":"full","network":{"outbound":"unrestricted","allowLocalBinding":true,"allowAllUnixSockets":false,"allowOwnedUnixSockets":true},"filesystem":{"read":"host"}}',
   ]);
 });
 

@@ -59,7 +59,7 @@ test('CLI help explains the pairing prerequisite and setup does not silently rea
   });
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /^Usage: lc-code setup/);
-  assert.match(help.stdout, /lc-code setup --instance/);
+  assert.match(help.stdout, /lc-code setup https:\/\/chat\.example\.com/);
   assert.match(help.stdout, /librechat-code remains available as a compatibility alias/);
   assert.match(help.stdout, /Settings > Code Environments/);
   assert.match(help.stdout, /does not\nsign in to LibreChat/);
@@ -142,7 +142,7 @@ test(
     );
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /lc-code run\n/);
-    assert.match(result.stdout, /still needs to start/);
+    assert.match(result.stdout, /This computer is paired/);
     assert.ok(!result.stdout.includes(code));
     assert.ok(!result.stderr.includes(code));
     const profile = JSON.parse(await readFile(profilePath, 'utf8'));
@@ -213,17 +213,26 @@ for (const [name, secretEditing] of [
   ['kill word', '\x17\x19'],
 ])
   test(
-    `terminal ${name} never recalls a hidden pairing code at confirmation`,
+    `terminal ${name} never shows a hidden pairing code`,
     { timeout: 10_000 },
     async t => {
       const { env } = await fixture(t);
       const secret = 'SyntheticPairingSecret0123456789';
+      const server = createServer((request, response) => {
+        request.resume();
+        response.writeHead(410, { 'Content-Type': 'application/json' });
+        response.end('{}');
+      });
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+      t.after(() => { server.closeAllConnections(); server.close(); });
+      const address = server.address();
+      assert.ok(address && typeof address !== 'string');
       // Real readline terminal editing over pipes avoids an OS-specific PTY dependency.
       const bootstrap = `
     Object.defineProperty(process.stdin, 'isTTY', { value: true });
     Object.defineProperty(process.stdout, 'isTTY', { value: true });
-    process.argv = [process.execPath, ${JSON.stringify(cli)}, 'setup', '--url',
-      'https://code.example/v1', '--worker-id', 'history-vm', '--default-workspace'];
+    process.argv = [process.execPath, ${JSON.stringify(cli)}, 'setup', '--no-service', '--url',
+      'http://127.0.0.1:${address.port}/v1', '--worker-id', 'history-vm'];
     await import(${JSON.stringify(new URL('./cli.js', import.meta.url).href)});
   `;
       const child = spawn(
@@ -236,17 +245,10 @@ for (const [name, secretEditing] of [
       let stderr = '';
       let step = 0;
       const inputs = [
-        { prompt: 'Allow file writes', input: '\n' },
-        { prompt: 'Allow sandboxed commands', input: '\n' },
-        {
-          prompt: 'One-time pairing code (hidden): ',
-          input: `${secret}${secretEditing}\n`,
-        },
-        // History and yank must not reveal secret editing state before redemption.
-        {
-          prompt: 'Pair this machine and save these choices?',
-          input: '\x1b[A\x10\x19\x15n\n',
-        },
+        { prompt: 'Folder LibreChat may work in', input: `${env.HOME}\n` },
+        { prompt: 'Do not expose your home directory', input: '\n' },
+        { prompt: 'Choose 1-4 [3]: ', input: '1\n' },
+        { prompt: 'One-time pairing code (hidden', input: `${secret}${secretEditing}\n` },
       ];
       child.stderr.on('data', chunk => {
         stderr += String(chunk);
@@ -259,11 +261,10 @@ for (const [name, secretEditing] of [
       });
       const [status] = await once(child, 'exit');
       assert.equal(step, inputs.length, stderr);
-      assert.equal(status, 0, stderr);
-      assert.ok(
-        !transcript.includes(secret),
-        'hidden pairing code was recalled visibly from history',
-      );
-      assert.match(transcript, /No pairing was redeemed/);
+      assert.equal(status, 1, stderr);
+      assert.ok(!transcript.includes(secret), 'hidden pairing code was shown');
+      assert.ok(!stderr.includes(secret));
+      assert.match(transcript, /Access: {2}Look/);
+      await assert.rejects(readFile(join(env.HOME, '.config', 'librechat', 'code', 'profiles', 'default.json')), { code: 'ENOENT' });
     },
   );
