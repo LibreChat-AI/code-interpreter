@@ -39,17 +39,22 @@ for other in node bun; do
   if [[ "$other" != "$2" ]] && as_account sh -c "command -v $other"; then fail "$other must be absent here"; fi
 done
 
+# An Ubuntu login leaves folders like this one writable by the account's own group.
+as_account mkdir -p "$home/.local"
+as_account chmod 775 "$home/.local"
+
 # Before the tools are there, setup must stop without pairing and say what to run.
 setup() {
   printf 'one-time-code-0123456789' | as_account "$lc" setup --non-interactive --code-stdin --access run \
     --url http://127.0.0.1:9/v1 --worker-id absent --default-workspace 2>&1 || true
 }
-for attempt in 1 2 3; do
+for attempt in 1 2 3 4; do
   output="$(setup)"
-  fix="$(grep -E '^  (sudo|printf) ' <<< "$output" || true)"
+  fix="$(grep -E '^  (sudo|printf|chmod) ' <<< "$output" || true)"
   [[ -n "$fix" ]] || break
   echo "setup asked for: $fix"
-  [[ "$attempt" != 3 ]] || fail 'the printed fixes did not help'
+  [[ "$attempt" != 4 ]] || fail 'the printed fixes did not help'
+  if [[ "$fix" == *chmod* ]]; then as_account bash -c "$fix"; continue; fi
   bash -c "${fix/apt-get install -y/apt-get install -y -qq}"
 done
 grep -q 'ok       sandbox test' <<< "$output" || fail "the tool check never passed: $output"

@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { accessGrants, askAccess, describeAccess, isAccessLevel, confirmFullAccess } from './access.js';
+import { privateFolderFix } from './private-folders.js';
 import { checkCommandTools, formatToolReport } from './prerequisites.js';
 import { installService, serviceHost, serviceLogCommand, serviceUnavailable } from './service.js';
 import { setupWorkspaceDirectory } from './setup.js';
@@ -53,6 +54,10 @@ export async function chooseAccess(options: SetupOptions, prompts: SetupPrompts)
 
 /** Runs before anything is paired, so a missing tool costs no approval or pairing code. */
 export async function requireTools(grants: AccessGrants): Promise<void> {
+  const folders = await privateFolderFix();
+  if (folders) {
+    throw new Error(`other accounts can write to folders LibreChat uses. Fix this first, then run setup again:\n\n  ${folders}\n`);
+  }
   if (!grants.allowWorkspaceCommands) return;
   write('\nChecking the tools commands need:\n');
   const report = await checkCommandTools();

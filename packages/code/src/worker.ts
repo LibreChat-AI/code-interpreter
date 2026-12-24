@@ -794,7 +794,8 @@ export class BridgeWorker {
           throw error;
         }
         throw new BridgeProtocolError(
-          'Workspace mutation quarantine state could not be verified',
+          'Workspace mutation quarantine state could not be verified' +
+            (error instanceof BridgeProtocolError ? `: ${error.message}` : ''),
           undefined,
           'WORKER_QUARANTINED',
         );
