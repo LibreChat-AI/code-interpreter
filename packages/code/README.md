@@ -29,7 +29,8 @@ lc-code uninstall   # disconnect; removes the service, the key and the settings
 ```
 
 LibreChat must have browser setup switched on for the one-command form. Without
-it, add the machine under Settings > Code Environments and use the pairing code
+it, add the machine under
+Settings > Data controls > Code execution > Code environments and use the pairing code
 it shows: `lc-code setup --url <url> --worker-id <id>`.
 
 This package is also the provider-neutral protocol and worker for attaching a

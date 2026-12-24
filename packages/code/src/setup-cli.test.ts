@@ -61,7 +61,7 @@ test('CLI help explains the pairing prerequisite and setup does not silently rea
   assert.match(help.stdout, /^Usage: lc-code setup/);
   assert.match(help.stdout, /lc-code setup https:\/\/chat\.example\.com/);
   assert.match(help.stdout, /librechat-code remains available as a compatibility alias/);
-  assert.match(help.stdout, /Settings > Code Environments/);
+  assert.match(help.stdout, /Settings > Data controls > Code execution > Code environments/);
   assert.match(help.stdout, /does not\nsign in to LibreChat/);
   const guided = await execute(['setup'], env, code);
   assert.notEqual(guided.status, 0);

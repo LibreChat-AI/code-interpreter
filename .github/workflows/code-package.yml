@@ -149,7 +149,7 @@ jobs:
         runs-on: ${{ matrix.runner }}
         timeout-minutes: 10
         env:
-            TARBALL: ${{ runner.temp }}/code-package/${{ needs.pack.outputs.filename }}
+            PACKAGE_FILENAME: ${{ needs.pack.outputs.filename }}
             RUNTIME: ${{ matrix.runtime }}
         steps:
             - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
@@ -167,11 +167,11 @@ jobs:
                   path: ${{ runner.temp }}/code-package
             - name: Set up, connect, change access, and uninstall on a new Linux account
               if: runner.os == 'Linux'
-              run: bash scripts/smoke-code-setup-account.sh "$TARBALL" "$RUNTIME"
+              run: bash scripts/smoke-code-setup-account.sh "$RUNNER_TEMP/code-package/$PACKAGE_FILENAME" "$RUNTIME"
             - name: Set up, connect, change access, and uninstall on macOS
               if: runner.os == 'macOS'
               run: |
-                  bun add -g "$TARBALL"
+                  bun add -g "$RUNNER_TEMP/code-package/$PACKAGE_FILENAME"
                   node scripts/mock-code-api.mjs "$RUNNER_TEMP/port" "$RUNNER_TEMP/registered" &
                   sleep 2
                   bash scripts/smoke-code-setup.sh "$HOME/.bun/bin/lc-code" "$RUNNER_TEMP/port" "$RUNNER_TEMP/registered"

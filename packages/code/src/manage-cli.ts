@@ -154,7 +154,8 @@ async function uninstall({ profilePath, yes }: ManageArguments): Promise<void> {
   await rm(profilePath, { force: true });
   write(`Removed the login service, the key and the settings.
 Still there:
-  - this computer's entry in LibreChat, under Settings > Code Environments
+  - this computer's entry in LibreChat, under
+    Settings > Data controls > Code execution > Code environments
   - files LibreChat made in its own folder, under ~/.local/share/librechat/code
   - the lc-code program: npm uninstall -g @librechat/code, or bun remove -g @librechat/code
 `);

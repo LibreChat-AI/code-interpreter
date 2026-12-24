@@ -31,8 +31,9 @@ it continues with the same key.
   --cancel                  Cancel a setup that is waiting for approval
 
 With a pairing code instead of browser approval:
-Add the machine in LibreChat under Settings > Code Environments first. It gives
-you the address, worker ID, and code. This command does not
+Add the machine in LibreChat first, under
+Settings > Data controls > Code execution > Code environments.
+It gives you the address, worker ID, and code. This command does not
 sign in to LibreChat or bypass its enrollment policy.
 
   --url <url>               Code API URL, including its /v1 prefix
