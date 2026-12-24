@@ -191,6 +191,9 @@ service-path change instead of a rebuild.
 
 ## 6. Pair the machine
 
+On a personal computer, `lc-code setup <LibreChat address>` pairs, saves the
+choices, and installs the service. The steps below are for a manual setup.
+
 Create a pairing in LibreChat's Code environments UI when available. The
 pairing must be bound to the intended deployment, tenant, user, role, or group.
 The code is single-use and expires after ten minutes.
@@ -285,6 +288,10 @@ Do not combine `--environment` with `--worker-dir`, `--default-workspace`,
 
 ## 8. Choose a command policy
 
+`lc-code setup` and `lc-code access` choose this for a personal computer: their
+`run` level is `restricted`, and `full` is the `full` policy below. The rest of
+this section is for workers configured with flags.
+
 For a personal machine, use the default `restricted` policy and explicitly
 allow only required network destinations.
 
@@ -303,6 +310,30 @@ the worker may use:
 --allow-workspace-commands
 --command-policy-preset trusted-vm
 ```
+
+For a personal computer whose owner wants commands to work as they do in a
+terminal, use `--command-policy-preset full`:
+
+-   Commands read the whole disk except the credential locations listed in
+    `packages/code/src/host-access.ts`: SSH and GPG keys, cloud, registry and Git
+    sign-ins, browser and messaging profiles, keychains, shell histories, other
+    coding agents' state, and the worker's own key and settings. A secret kept
+    anywhere else, such as a `.env` file in another project, is readable.
+-   Commands write only to the workspace and a private temporary directory.
+    Package managers get caches there, because the owner's real caches are used
+    outside the sandbox. They are deleted when the worker stops.
+-   Outbound network is open, except cloud metadata addresses and services on the
+    host's own loopback asked for through the proxy. On macOS commands reach
+    loopback directly.
+    Names are checked before the proxy resolves them again, so a DNS server that
+    changes its answer in between can still reach those addresses. On a cloud VM,
+    also limit the metadata service itself.
+-   Unix sockets stay blocked, except the workspace's own on macOS, so the Docker
+    socket and SSH agent are out of reach.
+-   A workspace that overlaps a credential location is refused.
+
+Under WSL, every policy except `trusted-vm` also hides the Windows home
+directories (`/mnt/<drive>/Users`). A workspace inside one keeps working.
 
 `trusted-vm` is a policy preset, not an unsandboxed execution mode. SRT still
 protects the bridge identity, GitHub credentials, worker configuration, and
@@ -366,6 +397,10 @@ configuration. Git commits receive the App bot's canonical no-reply identity so
 GitHub renders the bot profile and avatar.
 
 ## 10. Run under systemd
+
+`lc-code setup` installs a user service on Linux and a launch agent on macOS with
+the settings below, so a personal computer needs neither this section nor the
+next. Use them for a dedicated service account or a flag-based configuration.
 
 Use a dedicated service account in a multi-user deployment. This example keeps
 the paired identity in its default location:
@@ -554,10 +589,11 @@ it still advertises named environments.
 A running worker refreshes its short-lived credential automatically. With
 Code API durable enrollment enabled, a worker that still has its enrolled
 private key can request a short-lived challenge and recover a new access
-credential without manual re-pairing. The current CLI does **not** yet invoke
-that endpoint automatically; update it when worker reconnect support ships.
-Until then, or if enrollment is missing or revoked, use the one-time operator
-pairing fallback. A new pairing replaces the Code API worker identity and may
+credential without manual re-pairing. The CLI does this when it starts, so a
+worker that was offline past its credential's lifetime recovers once its service
+restarts it. Durable enrollment needs Code API's public HTTPS origin in
+`CODEAPI_BRIDGE_RECOVERY_SERVER_ID`. Without it, or if enrollment is missing or
+revoked, use the one-time operator pairing fallback. A new pairing replaces the Code API worker identity and may
 require LibreChat environment reauthorization; reusing a worker ID alone does
 not guarantee preservation of its LibreChat environment or agent assignments.
 Never clear quarantine or workspace fences as part of credential recovery.

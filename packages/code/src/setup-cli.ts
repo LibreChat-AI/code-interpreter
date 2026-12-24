@@ -2,52 +2,57 @@ import { createInterface } from 'node:readline/promises';
 import { Writable } from 'node:stream';
 import { resolve } from 'node:path';
 
-import {
-  setupCodeApiUrl,
-  setupWorker,
-  setupWorkspaceDirectory,
-} from './setup.js';
-import { defaultWorkerProfilePath } from './worker-profile.js';
+import { describeAccess } from './access.js';
+import { setupCodeApiUrl, setupWorker } from './setup.js';
+import { chooseAccess, chooseWorkspace, describeChoices, finishSetup, requireTools } from './setup-steps.js';
+import { defaultWorkerProfilePath, loadWorkerProfile } from './worker-profile.js';
 import { isValidBridgeWorkerId } from './protocol.js';
 import { runBrowserSetupCommand } from './browser-setup-cli.js';
+import type { SetupPrompts } from './setup-steps.js';
 
-export const SETUP_HELP = `Usage: lc-code setup [options]
+export const SETUP_HELP = `Usage: lc-code setup [<LibreChat address>] [options]
 
-Enroll with browser approval:
-  lc-code setup --instance https://chat.example.com
+Connect this computer to LibreChat:
+  lc-code setup https://chat.example.com
 
-The browser uses LibreChat's normal login, including configured OAuth/OIDC.
-SSH/headless machines display a URL and matching verification code. No inbound
-listener or CLI identity-provider integration is needed. Interrupted setup
-resumes the same saved key and attempt. Never delete it to retry an enrollment.
+Asks which folder LibreChat may work in and what it may do there, checks the
+tools it needs, and opens LibreChat for your approval. Then it starts by itself
+whenever you log in. On a machine without a browser, open the address it shows
+on another device and compare the code. If it is interrupted, run it again:
+it continues with the same key.
 
-Existing manual pairing:
-Create a private worker profile using a one-time pairing from LibreChat.
-Open Settings > Code Environments in LibreChat to add the machine first.
-Use its Code API URL, worker ID, and pairing code. This command does not
+  --access <level>          read, edit, run, or full; asked when left out
+  --worker-dir <directory>  The folder LibreChat may work in
+  --default-workspace       Use a new empty folder
+  --machine-name <name>     Name shown in LibreChat (default: host name)
+  --no-service              Do not start by itself; use lc-code run
+  --no-browser              Show the address without opening a browser
+  --start                   Run here in the terminal instead of as a service
+  --cancel                  Cancel a setup that is waiting for approval
+
+With a pairing code instead of browser approval:
+Add the machine in LibreChat first, under
+Settings > Data controls > Code execution > Code environments.
+It gives you the address, worker ID, and code. This command does not
 sign in to LibreChat or bypass its enrollment policy.
 
-  --instance <url>          LibreChat instance URL for browser approval
-  --machine-name <name>     Display name (default: host name)
-  --no-browser             Display approval instructions without opening a browser
-  --start                  Start the saved worker in the foreground after setup
-  --cancel                 Cancel this profile's pending browser setup
-  --url <url>               Manual Code API URL, including its /v1 prefix
-  --worker-id <id>          Worker ID supplied by LibreChat
-  --worker-dir <directory>  Expose one existing project directory
-  --default-workspace      Create a private workspace when the worker starts
-  --allow-workspace-writes  Explicitly enable file writes (default: off)
-  --allow-workspace-commands Explicitly enable sandboxed commands (default: off)
-  --profile <file>          Profile destination (default: profiles/default.json)
-  --identity <file>         Separate private identity destination
-  --non-interactive        Require explicit inputs instead of prompting
-  --code-stdin             Read the pairing code from stdin, never an argument
-  --help                   Show this help
+  --url <url>               Code API URL, including its /v1 prefix
+  --worker-id <id>          Worker ID
+
+For scripts:
+
+  --non-interactive         Ask nothing; without --access, read-only
+  --service                 Start by itself (on by default when asking questions)
+  --code-stdin              Read the pairing code from stdin, never an argument
+  --instance <url>          The LibreChat address, as an option
+  --allow-workspace-writes  Allow file changes; prefer --access
+  --allow-workspace-commands Allow sandboxed commands; prefer --access
+  --profile <file>          Settings file, for a second connection
+  --identity <file>         Key file, for a second connection
+  --help                    Show this help
 
 librechat-code remains available as a compatibility alias.
-Existing profiles and identities are never replaced. Choose another profile
-and identity for a second machine. Setup does not install OS dependencies,
-start a background service, or change the restricted command policy.
+Afterwards: lc-code status, lc-code access, lc-code uninstall.
 `;
 
 const VALUE_FLAGS = new Set([
@@ -58,6 +63,7 @@ const VALUE_FLAGS = new Set([
   '--worker-dir',
   '--profile',
   '--identity',
+  '--access',
 ]);
 const BOOLEAN_FLAGS = new Set([
   '--no-browser',
@@ -68,12 +74,15 @@ const BOOLEAN_FLAGS = new Set([
   '--allow-workspace-commands',
   '--non-interactive',
   '--code-stdin',
+  '--service',
+  '--no-service',
 ]);
 
 export function parseSetupArguments(
   args: string[],
 ): Map<string, string | true> {
   const options = new Map<string, string | true>();
+  if (args[0] && !args[0].startsWith('-')) args = ['--instance', ...args];
   for (let i = 0; i < args.length; i++) {
     const [flag, ...inline] = args[i].split('=');
     if (
@@ -107,6 +116,10 @@ export function parseSetupArguments(
   if (options.has('--worker-dir') && options.has('--default-workspace')) {
     throw new Error('Choose --worker-dir or --default-workspace, not both');
   }
+  if (options.has('--access') && ['--allow-workspace-writes', '--allow-workspace-commands'].some(flag => options.has(flag)))
+    throw new Error('Choose --access or the separate --allow switches, not both');
+  if (options.has('--service') && ['--no-service', '--start'].some(flag => options.has(flag)))
+    throw new Error('Choose one of --service, --no-service, and --start');
   if (options.has('--instance') && ['--url', '--worker-id', '--code-stdin'].some(flag => options.has(flag)))
     throw new Error('Browser approval cannot be combined with manual pairing options');
   if (!options.has('--instance') && ['--machine-name', '--no-browser', '--start', '--cancel'].some(flag => options.has(flag)))
@@ -196,23 +209,27 @@ export async function runSetupCommand(args: string[]): Promise<void> {
       if (secret) process.stdout.write('\n');
     }
   };
-  const yesNo = async (message: string): Promise<boolean> => {
-    for (;;) {
-      const value = (await ask(`${message} [y/N]: `)).toLowerCase();
-      if (value === '' || value === 'n' || value === 'no') return false;
-      if (value === 'y' || value === 'yes') return true;
-      process.stdout.write('Enter yes or no.\n');
-    }
-  };
+  const prompts: SetupPrompts = { interactive, ask, signal: controller.signal };
   try {
+    const profilePath = resolve(
+      String(options.get('--profile') ?? defaultWorkerProfilePath()),
+    );
+    if (interactive && !options.has('--cancel') && !options.has('--start')) {
+      const existing = await loadWorkerProfile(profilePath);
+      if (existing) {
+        process.stdout.write(`This computer is already paired. Access: ${describeAccess(existing)}\n`);
+        await finishSetup(profilePath, options, prompts);
+        return;
+      }
+    }
+    if (interactive && !['--instance', '--url', '--worker-id'].some(flag => options.has(flag))) {
+      const address = await ask('LibreChat address (Enter to use a pairing code instead): ');
+      if (address) options.set('--instance', address);
+    }
     if (options.has('--instance')) {
-      await runBrowserSetupCommand(options, { interactive, ask, yesNo, signal: controller.signal });
+      await runBrowserSetupCommand(options, prompts);
       return;
     }
-    if (interactive)
-      process.stdout.write(
-        'Connect a machine using the pairing supplied by LibreChat.\nOnly selected folders and permissions will be exposed.\n\n',
-      );
     const codeApiUrl = setupCodeApiUrl(
       String(
         options.get('--url') ?? (await ask('Code API URL (including /v1): ')),
@@ -223,45 +240,15 @@ export async function runSetupCommand(args: string[]): Promise<void> {
     );
     if (!isValidBridgeWorkerId(workerId))
       throw new Error('Enter the worker ID supplied by LibreChat');
-    let workspaceDirectory = options.get('--worker-dir') as string | undefined;
-    if (
-      interactive &&
-      !workspaceDirectory &&
-      !options.has('--default-workspace')
-    ) {
-      workspaceDirectory =
-        (await ask(
-          'Project directory (Enter for a new private workspace): ',
-        )) || undefined;
-    }
-    if (workspaceDirectory != null)
-      workspaceDirectory = await setupWorkspaceDirectory(workspaceDirectory);
-    const allowWorkspaceWrites =
-      options.has('--allow-workspace-writes') ||
-      (interactive &&
-        (await yesNo('Allow file writes within this workspace?')));
-    const allowWorkspaceCommands =
-      options.has('--allow-workspace-commands') ||
-      (interactive &&
-        (await yesNo(
-          'Allow sandboxed commands within this workspace? Commands can modify workspace files',
-        )));
-    const profilePath = resolve(
-      String(options.get('--profile') ?? defaultWorkerProfilePath()),
+    const workspaceDirectory = await chooseWorkspace(options, prompts);
+    const grants = await chooseAccess(options, prompts);
+    await requireTools(grants);
+    process.stdout.write(
+      `\nServer:  ${codeApiUrl}\nWorker:  ${workerId}\n${describeChoices(workspaceDirectory, grants)}\n`,
     );
     const code = interactive
-      ? await ask('One-time pairing code (hidden): ', true)
+      ? await ask('One-time pairing code (hidden, Ctrl-C to stop): ', true)
       : await pairingCodeFromStdin(controller.signal);
-    process.stdout.write(
-      `\nCode API: ${codeApiUrl}\nWorker: ${workerId}\nWorkspace: ${workspaceDirectory ?? 'new private workspace'}\nFile writes: ${allowWorkspaceWrites ? 'enabled' : 'disabled'}\nCommands: ${allowWorkspaceCommands ? 'enabled, restricted sandbox policy' : 'disabled'}\nProfile: ${profilePath}\n`,
-    );
-    if (
-      interactive &&
-      !(await yesNo('Pair this machine and save these choices?'))
-    ) {
-      process.stdout.write('Setup cancelled. No pairing was redeemed.\n');
-      return;
-    }
     await setupWorker({
       codeApiUrl,
       workerId,
@@ -269,15 +256,10 @@ export async function runSetupCommand(args: string[]): Promise<void> {
       profilePath,
       identityPath: options.get('--identity') as string | undefined,
       workspaceDirectory,
-      allowWorkspaceWrites,
-      allowWorkspaceCommands,
+      ...grants,
       signal: controller.signal,
     });
-    const defaultProfile = profilePath === resolve(defaultWorkerProfilePath());
-    const quotedProfile = `'${profilePath.replace(/'/g, "'\\''")}'`;
-    process.stdout.write(
-      `\nSetup saved. Start the worker with:\n  lc-code run${defaultProfile ? '' : ` --profile ${quotedProfile}`}\n\nPairing is complete. The worker still needs to start, prepare its sandbox,\nand register before LibreChat can report it ready.\n`,
-    );
+    await finishSetup(profilePath, options, prompts);
   } finally {
     process.off('SIGINT', abort);
     output.destroy();

@@ -2,6 +2,7 @@ export const NATIVE_SRT_COMMAND_POLICY_PRESETS = [
   'restricted',
   'restricted-local',
   'trusted-vm',
+  'full',
 ] as const;
 
 export type NativeSrtCommandPolicyPreset =
@@ -22,6 +23,12 @@ export interface NativeSrtCommandPolicy {
      */
     allowOwnedUnixSockets?: true;
   };
+  /**
+   * `host`: commands read the whole disk except the credential locations in
+   * `host-access.ts`, instead of having the home directory hidden. Writes stay
+   * confined to the workspace and private scratch. Absent on other presets.
+   */
+  filesystem?: { read: 'host' };
 }
 
 const PRESETS: Record<NativeSrtCommandPolicyPreset, NativeSrtCommandPolicy> = {
@@ -53,6 +60,17 @@ const PRESETS: Record<NativeSrtCommandPolicyPreset, NativeSrtCommandPolicy> = {
       allowAllUnixSockets: true,
     },
   },
+  full: {
+    version: 1,
+    preset: 'full',
+    network: {
+      outbound: 'unrestricted',
+      allowLocalBinding: true,
+      allowAllUnixSockets: false,
+      allowOwnedUnixSockets: true,
+    },
+    filesystem: { read: 'host' },
+  },
 };
 
 function isPreset(value: unknown): value is NativeSrtCommandPolicyPreset {
@@ -68,11 +86,15 @@ export function resolveNativeSrtCommandPolicy(
 ): NativeSrtCommandPolicy {
   if (!isPreset(preset)) {
     throw new Error(
-      'Native SRT command policy preset must be restricted, restricted-local, or trusted-vm',
+      'Native SRT command policy preset must be restricted, restricted-local, trusted-vm, or full',
     );
   }
   const policy = PRESETS[preset];
-  return { ...policy, network: { ...policy.network } };
+  return {
+    ...policy,
+    network: { ...policy.network },
+    ...(policy.filesystem ? { filesystem: { ...policy.filesystem } } : {}),
+  };
 }
 
 /** Validate a programmatic policy and return canonical preset-owned values. */
@@ -91,7 +113,8 @@ export function normalizeNativeSrtCommandPolicy(
       policy.network?.allowAllUnixSockets !==
         normalized.network.allowAllUnixSockets ||
       policy.network?.allowOwnedUnixSockets !==
-        normalized.network.allowOwnedUnixSockets)
+        normalized.network.allowOwnedUnixSockets ||
+      policy.filesystem?.read !== normalized.filesystem?.read)
   ) {
     throw new Error('Native SRT command policy does not match its preset');
   }

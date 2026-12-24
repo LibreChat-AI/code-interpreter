@@ -10,6 +10,9 @@ import { basename, dirname, join, resolve, relative, isAbsolute, sep } from 'nod
 import { pairBridgeWorker } from './pairing.js';
 import { commandFailureLogLine } from './command-diagnostics.js';
 import { runSetupCommand } from './setup-cli.js';
+import { isManageCommand, runManageCommand } from './manage-cli.js';
+import { describeAccess } from './access.js';
+import { asOnlyWorker, WorkerStatusFile } from './worker-status.js';
 import { browserSetupProtectedPaths } from './browser-setup.js';
 import { assertPrivateStorageAncestors } from './private-storage.js';
 import { profileRunConfiguration } from './setup.js';
@@ -376,7 +379,7 @@ async function relay(): Promise<void> {
 async function run(
   runtimeSessionId?: string,
   args: string[] = [],
-  savedProfile?: { path: string; config: WorkerProfile },
+  savedProfile?: { path: string; config: WorkerProfile; status: WorkerStatusFile },
 ): Promise<void> {
     const projectArgs = projectRootArguments(args);
     if (
@@ -595,7 +598,7 @@ async function run(
     );
   }
   if (
-    commandPolicy.network.allowOwnedUnixSockets &&
+    commandPolicy.preset === 'restricted-local' &&
     process.platform !== 'darwin'
   ) {
     process.stderr.write(
@@ -1613,6 +1616,7 @@ async function run(
   }
   worktreeRetirementScheduler?.start();
   let readinessReported = false;
+  const statusFile = savedProfile?.status;
   try {
     const worker = new BridgeWorker({
       onCommandFailure: event => {
@@ -1642,6 +1646,7 @@ async function run(
         );
       },
       onReady: () => {
+        statusFile?.connected();
         if (readinessReported) return;
         readinessReported = true;
         process.stdout.write('librechat-code: connected and ready\n');
@@ -1812,6 +1817,7 @@ async function run(
                     error instanceof Error
                         ? error.message
                         : 'unknown bridge error';
+        statusFile?.problem(message);
                 process.stderr.write(
                     `librechat-code: reconnecting after ${message}\n`,
                 );
@@ -1856,6 +1862,7 @@ async function run(
     // A finished drain releases everything else bound to this run, as a stop does.
     controller.abort();
   } finally {
+    await statusFile?.close();
     try {
       await worktreeRetirementScheduler?.stop();
       await nativeCommandSandbox?.close();
@@ -1934,7 +1941,11 @@ async function main(): Promise<void> {
   if (args.length === 1 && (args[0] === '--help' || args[0] === 'help')) {
     process.stdout.write(`Usage: lc-code <command>
 
-  setup --instance <url>  Browser-approved enrollment and private profile setup
+  setup <LibreChat address>  Connect this computer
+  status                     Show whether it is connected
+  access                     Change what LibreChat may do here
+  uninstall                  Disconnect and remove the service and key
+
   run [--profile <file>]  Start a saved profile or existing worker configuration
   pair <url> <code> --worker-id <id>  Existing one-time pairing flow
   projects --root <directory>       Inspect local Git projects
@@ -1951,6 +1962,10 @@ other legacy settings or run options is unsupported.
   }
   if (args[0] === 'setup') {
     await runSetupCommand(args.slice(1));
+    return;
+  }
+  if (isManageCommand(args[0])) {
+    await runManageCommand(args[0], args.slice(1));
     return;
   }
   if (args[0] === 'prune-environment-storage') {
@@ -2011,9 +2026,14 @@ other legacy settings or run options is unsupported.
     throw new Error(`Unknown command: ${args[0]}`);
   }
   const configuration = await profileRunConfiguration(args.slice(1));
-  await run(undefined, configuration.args, configuration.profile && configuration.profilePath
-    ? { path: configuration.profilePath, config: configuration.profile }
-    : undefined);
+  if (!configuration.profile || !configuration.profilePath) return run(undefined, configuration.args);
+  await asOnlyWorker(configuration.profilePath, async () => {
+    // Read again: it may have changed while an earlier worker was stopping.
+    const current = await profileRunConfiguration(args.slice(1));
+    if (!current.profile || !current.profilePath) throw new Error('This computer is not set up any more; run lc-code setup');
+    const status = new WorkerStatusFile(current.profilePath, describeAccess(current.profile));
+    await run(undefined, current.args, { path: current.profilePath, config: current.profile, status });
+  });
 }
 main().catch((error: Error) => {
   process.stderr.write(`librechat-code: ${error.message}\n`);

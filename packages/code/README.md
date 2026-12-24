@@ -1,7 +1,40 @@
 # `@librechat/code`
 
-Provider-neutral protocol and worker CLI for attaching a stateful, sandboxed
-code environment to LibreChat Code API.
+Lets LibreChat work on your own computer, inside a sandbox.
+
+```bash
+npm install -g @librechat/code        # or: bun add -g @librechat/code
+lc-code setup https://chat.example.com
+```
+
+Setup asks which folder LibreChat may work in and what it may do there, then
+opens LibreChat for your approval. After that it starts by itself at login. The
+computer needs no open port. It runs on macOS and Linux; on Windows, use WSL2.
+
+| Access | Files | Commands |
+| --- | --- | --- |
+| Look (`read`) | Read the folder | None |
+| Edit (`edit`) | Read and change the folder | None |
+| Edit and run (`run`) | Read and change the folder | Sandboxed: no internet, and your home directory is hidden |
+| Full access (`full`) | Read and change the folder | Sandboxed: internet, and read access to the rest of the disk except [known credential locations](src/host-access.ts). They still write only to the folder |
+
+With `full`, a command can read a file outside the folder and send it over the
+internet. A password in an ordinary file, such as another project's `.env`, is
+not hidden.
+
+```bash
+lc-code status      # is it connected, and what may it do
+lc-code access run  # change the access level, without a new approval
+lc-code uninstall   # disconnect; removes the service, the key and the settings
+```
+
+LibreChat must have browser setup switched on for the one-command form. Without
+it, add the machine under
+Settings > Data controls > Code execution > Code environments and use the pairing code
+it shows: `lc-code setup --url <url> --worker-id <id>`.
+
+This package is also the provider-neutral protocol and worker for attaching a
+stateful, sandboxed code environment to LibreChat Code API.
 
 Requires Node.js 22.21 or newer, or Bun 1.5 or newer. CI tests Node.js 22 and 24
 and Bun 1.5; Node.js 20 is unsupported. `lc-code` starts on Node.js when a
@@ -464,19 +497,21 @@ The operator picks one preset per worker with `--command-policy-preset` or
 commands must run a local server or a tool that talks to itself over a socket.
 Choose `restricted-local` for that on a personal or shared Mac: outbound traffic
 stays on the allowlist. Choose `trusted-vm` only when the machine itself is the
-security boundary.
+security boundary. `full` is the "Full access" level of `lc-code setup`, for a
+personal computer whose owner wants commands to work as they do in a terminal.
 
-| | `restricted` | `restricted-local` | `trusted-vm` |
-|---|---|---|---|
-| Outbound | allowlist | allowlist | any destination |
-| Listen on a TCP or UDP port (macOS) | no | yes, on any interface | yes |
-| Connect to loopback services of the host (macOS) | no | yes | yes |
-| Unix sockets (macOS) | none | workspace and scratch directory | all |
-| Unix sockets (Linux) | none | none | all |
+| | `restricted` | `restricted-local` | `full` | `trusted-vm` |
+|---|---|---|---|---|
+| Read outside the workspace | home directory hidden | home directory hidden | all but [credential locations](src/host-access.ts) | home directory hidden |
+| Outbound | allowlist | allowlist | any, except cloud metadata and the host's own loopback through the proxy | any destination |
+| Listen on a TCP or UDP port (macOS) | no | yes, on any interface | yes, on any interface | yes |
+| Connect to loopback services of the host (macOS) | no | yes | yes | yes |
+| Unix sockets (macOS) | none | workspace and scratch directory | workspace and scratch directory | all |
+| Unix sockets (Linux) | none | none | none | all |
 
 A worker that does not know a preset name refuses to start. The preset is part of
 the worker policy digest, and the worker advertises
-`anthropic-srt:restricted-local` or `anthropic-srt:trusted-vm` unless an operator
+`anthropic-srt:<preset>` for every preset but `restricted` unless an operator
 supplied a custom sandbox profile label.
 
 ### Local development on a personal Mac

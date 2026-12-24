@@ -448,14 +448,14 @@ jobs:
       - name: Native command policy containment tests
         env:
           LIBRECHAT_CODE_LIVE_SRT_TESTS: '1'
-        run: node --test dist/restricted-local-live.test.js
+        run: node --test dist/restricted-local-live.test.js dist/full-access-live.test.js dist/service.test.js
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.5.0
       - name: Native environment and command policy containment tests on Bun
         env:
           LIBRECHAT_CODE_LIVE_SRT_TESTS: '1'
-        run: bun test --timeout 120000 ./dist/environment-live.test.js ./dist/restricted-local-live.test.js
+        run: bun test --timeout 120000 ./dist/environment-live.test.js ./dist/restricted-local-live.test.js ./dist/full-access-live.test.js
 
   linux-native-sandbox-tests:
     name: Linux Native Sandbox Tests
@@ -486,6 +486,7 @@ jobs:
           dist/checkpoint-isolation-live.test.js
           dist/restricted-local-live.test.js
           dist/sandbox-helper-live.test.js
+          dist/full-access-live.test.js
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.5.0
@@ -499,6 +500,7 @@ jobs:
           ./dist/checkpoint-isolation-live.test.js
           ./dist/restricted-local-live.test.js
           ./dist/sandbox-helper-live.test.js
+          ./dist/full-access-live.test.js
 
   lambda-microvm-provisioning:
     name: Lambda MicroVM Provisioning
