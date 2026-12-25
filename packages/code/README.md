@@ -39,6 +39,36 @@ it shows: `lc-code setup --url <url> --worker-id <id>`.
 This package is also the provider-neutral protocol and worker for attaching a
 stateful, sandboxed code environment to LibreChat Code API.
 
+## Usage data
+
+When `lc-code setup` has finished, it sends one request to Reo.dev, through
+`telemetry.librechat.ai`, so we can count how many computers get connected. These
+are all the fields:
+
+| Field | Example |
+| --- | --- |
+| `activity_type` | `lc_code_setup` |
+| `version` | `0.1.0` |
+| `os` | `linux` |
+| `arch` | `x64` |
+
+Reo.dev also sees the IP address the request comes from, as with any request, and
+adds the time and an identifier of its own. The LibreChat address, the folder, the
+access level, the name of the computer and anything about you or your Git
+repositories are not sent.
+
+Nothing is sent when you install, update or run `lc-code`, when a setup fails, or in
+CI. Setup says so before it sends, and a request that fails or takes longer than two
+seconds is dropped. Turn it off with any one of:
+
+```bash
+lc-code setup https://chat.example.com --no-telemetry
+export DO_NOT_TRACK=1
+export LIBRECHAT_CODE_TELEMETRY=false
+```
+
+## Requirements
+
 Requires Node.js 22.21 or newer, or Bun 1.5 or newer. CI tests Node.js 22 and 24
 and Bun 1.5; Node.js 20 is unsupported. `lc-code` starts on Node.js when a
 supported version is on `PATH`, and on Bun otherwise.

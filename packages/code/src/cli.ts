@@ -4,7 +4,7 @@
 import './private-install-run.js';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { lstat, readdir, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve, relative, isAbsolute, sep } from 'node:path';
 
 import { pairBridgeWorker } from './pairing.js';
@@ -16,6 +16,7 @@ import { asOnlyWorker, WorkerStatusFile } from './worker-status.js';
 import { browserSetupProtectedPaths } from './browser-setup.js';
 import { assertPrivateStorageAncestors } from './private-storage.js';
 import { profileRunConfiguration } from './setup.js';
+import { packageVersion } from './version.js';
 import { assertWorkerProfileIsolation } from './worker-profile.js';
 import type { WorkerProfile } from './worker-profile.js';
 import { discoverProjects } from './projects.js';
@@ -1939,9 +1940,7 @@ async function clearMutationQuarantine(args: string[]): Promise<void> {
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   if (args.length === 1 && (args[0] === '--version' || args[0] === '-v')) {
-    const manifest: unknown = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
-    if (typeof manifest !== 'object' || manifest === null || !('version' in manifest)) throw new Error('The version is missing from package.json');
-    process.stdout.write(`${String(manifest.version)}\n`);
+    process.stdout.write(`${await packageVersion()}\n`);
     return;
   }
   if (args.length === 1 && (args[0] === '--help' || args[0] === 'help')) {

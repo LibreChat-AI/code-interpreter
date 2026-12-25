@@ -29,7 +29,7 @@ registers() {
   fail "never registered with $1"
 }
 
-printf 'one-time-code-0123456789' | "$lc" setup --non-interactive --code-stdin --service --access run \
+printf 'one-time-code-0123456789' | "$lc" setup --no-telemetry --non-interactive --code-stdin --service --access run \
   --url "http://127.0.0.1:$port/v1" --worker-id "smoke-$$" --worker-dir "$folder" \
   --profile "$profile" --identity "$settings/key.json" | tee "$settings/setup.log" || fail 'setup failed'
 grep -q '^Connected\.' "$settings/setup.log" || fail 'setup did not report a connection'

@@ -8,6 +8,7 @@ import { chooseAccess, chooseWorkspace, describeChoices, finishSetup, requireToo
 import { defaultWorkerProfilePath, loadWorkerProfile } from './worker-profile.js';
 import { isValidBridgeWorkerId } from './protocol.js';
 import { runBrowserSetupCommand } from './browser-setup-cli.js';
+import { setupUsage } from './usage.js';
 import type { SetupPrompts } from './setup-steps.js';
 
 export const SETUP_HELP = `Usage: lc-code setup [<LibreChat address>] [options]
@@ -29,6 +30,7 @@ it continues with the same key, or starts over once the approval has expired.
   --no-browser              Show the address without opening a browser
   --start                   Run here in the terminal instead of as a service
   --cancel                  Cancel a setup that is waiting for approval
+  --no-telemetry            Do not count this setup; see Usage data in the README
 
 With a pairing code instead of browser approval:
 Add the machine in LibreChat first, under
@@ -76,6 +78,7 @@ const BOOLEAN_FLAGS = new Set([
   '--code-stdin',
   '--service',
   '--no-service',
+  '--no-telemetry',
 ]);
 
 export function parseSetupArguments(
@@ -162,13 +165,14 @@ async function pairingCodeFromStdin(signal: AbortSignal): Promise<string> {
   }
 }
 
-export async function runSetupCommand(args: string[]): Promise<void> {
+export async function runSetupCommand(args: string[], usageUrl?: string): Promise<void> {
   if (args.length === 1 && args[0] === '--help') {
     process.stdout.write(SETUP_HELP);
     return;
   }
   const options = parseSetupArguments(args);
   const interactive = !options.has('--non-interactive');
+  const usage = setupUsage(options.has('--no-telemetry'), usageUrl);
   if (interactive && (!process.stdin.isTTY || !process.stdout.isTTY)) {
     throw new Error(
       'Guided setup requires a terminal. For automation use --non-interactive and --code-stdin; see setup --help',
@@ -227,7 +231,7 @@ export async function runSetupCommand(args: string[]): Promise<void> {
       if (address) options.set('--instance', address);
     }
     if (options.has('--instance')) {
-      await runBrowserSetupCommand(options, prompts);
+      await runBrowserSetupCommand(options, prompts, usage);
       return;
     }
     const codeApiUrl = setupCodeApiUrl(
@@ -246,6 +250,7 @@ export async function runSetupCommand(args: string[]): Promise<void> {
     process.stdout.write(
       `\nServer:  ${codeApiUrl}\nWorker:  ${workerId}\n${describeChoices(workspaceDirectory, grants)}\n`,
     );
+    usage.announce();
     const code = interactive
       ? await ask('One-time pairing code (hidden, Ctrl-C to stop): ', true)
       : await pairingCodeFromStdin(controller.signal);
@@ -260,6 +265,7 @@ export async function runSetupCommand(args: string[]): Promise<void> {
       signal: controller.signal,
     });
     await finishSetup(profilePath, options, prompts);
+    await usage.send();
   } finally {
     process.off('SIGINT', abort);
     output.destroy();
