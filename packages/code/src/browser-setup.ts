@@ -1,5 +1,5 @@
 import { createPrivateKey, createPublicKey, randomBytes } from 'node:crypto';
-import { lstat } from 'node:fs/promises';
+import { lstat, rm } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -17,7 +17,7 @@ import type {
   EnrollmentRedemption,
 } from './browser-enrollment-protocol.js';
 import { assertPrivateStorageSupported } from './private-storage.js';
-import { withProcessLock } from './process-lock.js';
+import { tryWithProcessLock } from './process-lock.js';
 import {
   assertIdentityPathIsPrivate,
   loadBridgeIdentity,
@@ -45,7 +45,14 @@ export interface BrowserSetupAttempt {
   approval?: BrowserSetupApproval;
   identity?: PairedBridgeWorkerIdentity;
   completed?: true;
+  /** LibreChat's final answer to a setup it did not approve. */
+  ended?: SetupEnd;
 }
+
+const SETUP_ENDS = ['denied', 'cancelled', 'expired'] as const;
+export type SetupEnd = typeof SETUP_ENDS[number];
+/** LibreChat accepts a request for ten minutes after it was made. */
+const SETUP_LIFETIME_MS = 10 * 60_000;
 
 export type BrowserSetupApproval = EnrollmentRedemption & { codeApiUrl: string };
 
@@ -75,6 +82,8 @@ interface BrowserSetupDependencies {
   fetchImpl?: typeof fetch;
   checkCommands?: typeof checkSetupCommands;
   onVerification?: (status: Pick<SetupStatus, 'verificationUrl' | 'verificationCode' | 'expiresAt'>) => void | Promise<void>;
+  /** An earlier setup was over, so a new one with a new key takes its place. */
+  onReplaced?: (end: SetupEnd) => void;
   pollIntervalMs?: number;
   saveProfile?: typeof saveWorkerProfile;
   saveIdentity?: typeof saveBridgeIdentity;
@@ -91,6 +100,22 @@ export function setupInstanceUrl(value: string): string {
 
 export function browserSetupAttemptPath(profilePath: string): string {
   return join(`${resolve(profilePath)}.setup`, 'attempt.json');
+}
+
+function setupEnd(value: unknown): SetupEnd | undefined {
+  return SETUP_ENDS.find(end => end === value);
+}
+
+/** A key LibreChat has not approved gives no access. An approved one may already be enrolled. */
+function isUnapproved(attempt: BrowserSetupAttempt): boolean {
+  return !attempt.approval && !attempt.identity && !attempt.completed;
+}
+
+/** Why this setup can never finish, so a new one may replace it. Undefined while it still can. */
+export function browserSetupEnd(attempt: BrowserSetupAttempt): SetupEnd | undefined {
+  if (!isUnapproved(attempt)) return undefined;
+  return setupEnd(attempt.ended) ??
+    (Date.now() >= Date.parse(attempt.request.createdAt) + SETUP_LIFETIME_MS ? 'expired' : undefined);
 }
 
 export function browserSetupProtectedPaths(attemptPath: string | undefined): string[] {
@@ -162,6 +187,8 @@ async function boundedJson(response: Response): Promise<unknown> {
   } finally { await reader.cancel().catch(() => undefined); reader.releaseLock(); }
 }
 
+class SetupExpiredError extends Error {}
+
 async function requestJson(instance: string, path: string, body: unknown, signal: AbortSignal | undefined, fetchImpl: typeof fetch): Promise<unknown> {
   const response = await fetchImpl(`${instance}/api/code-environments/setup/${path}`, {
     method: body === undefined ? 'GET' : 'POST',
@@ -174,6 +201,7 @@ async function requestJson(instance: string, path: string, body: unknown, signal
     await response.body?.cancel();
     if ([404, 405, 501].includes(response.status))
       throw new Error('This LibreChat instance does not support browser-approved machine setup. Update compatible servers first, or explicitly use the existing manual pairing flow');
+    if (response.status === 410) throw new SetupExpiredError('LibreChat says this setup has expired. If you have just started it, check the clock of this computer');
     throw new Error(`LibreChat setup request failed (HTTP ${response.status}). Your saved key and attempt are unchanged; rerun the same setup command to resume`);
   }
   return boundedJson(response);
@@ -235,6 +263,15 @@ async function assertEmptyOrMatching(path: string, expected: unknown, load: (pat
   return true;
 }
 
+/** Placeholders of a setup that was killed are empty; anything else belongs to a finished one. */
+async function isEmptyOrAbsent(path: string): Promise<boolean> {
+  const metadata = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return undefined;
+    throw error;
+  });
+  return !metadata || (metadata.isFile() && metadata.size === 0);
+}
+
 function sameEnrolledKey(left: unknown, right: unknown): boolean {
   return record(left) && record(right) && ['protocolVersion', 'workerId', 'codeApiUrl', 'publicKey', 'privateKey', 'setupAttemptPath']
     .every(key => left[key] === right[key]);
@@ -250,8 +287,10 @@ export async function setupBrowserWorker(options: BrowserSetupOptions, dependenc
   await ensurePrivateWorkspaceDirectory(dirname(attemptPath));
   // This stable inode is deliberately retained. Removing an advisory lock can split its holders.
   await assertIdentityPathIsPrivate(`${attemptPath}.lock`);
-  return withProcessLock(`${attemptPath}.lock`, async () => {
-    let attempt = await loadBrowserSetupAttempt(profilePath);
+  const setup = await tryWithProcessLock(`${attemptPath}.lock`, async () => {
+    const saved = await loadBrowserSetupAttempt(profilePath);
+    const savedEnd = saved && browserSetupEnd(saved);
+    let attempt = savedEnd ? undefined : saved;
     const workspaceDirectory = options.workspaceDirectory === undefined ? undefined : await setupWorkspaceDirectory(options.workspaceDirectory);
     const profile: WorkerProfile = {
       version: 1,
@@ -263,19 +302,21 @@ export async function setupBrowserWorker(options: BrowserSetupOptions, dependenc
     };
     workerProfileArguments(profile);
     if (attempt && (attempt.request.instance !== instance || attempt.request.machineName !== options.machineName || JSON.stringify(attempt.profile) !== JSON.stringify(profile)))
-      throw new Error('Setup choices differ from the saved attempt. Resume its original instance and permissions, or explicitly select another profile');
+      throw new Error('Setup choices differ from the setup that is still open. Resume its original instance and permissions, remove it with lc-code uninstall, or explicitly select another profile');
     if (profile.allowWorkspaceCommands) await (dependencies.checkCommands ?? checkSetupCommands)();
     const reservations = [];
     try {
-      reservations.push(await assertIdentityPathIsPrivate(profilePath, !attempt));
-      reservations.push(await assertIdentityPathIsPrivate(profile.identityPath, !attempt));
-      reservations.push(await assertIdentityPathIsPrivate(attemptPath, !attempt));
+      reservations.push(await assertIdentityPathIsPrivate(profilePath, !saved));
+      reservations.push(await assertIdentityPathIsPrivate(profile.identityPath, !saved));
+      reservations.push(await assertIdentityPathIsPrivate(attemptPath, !saved));
       await assertWorkerProfileIsolation(profilePath, profile.identityPath, workspaceDirectory);
       await assertWorkerProfileIsolation(attemptPath, profilePath, workspaceDirectory);
       await assertWorkerProfileIsolation(attemptPath, profile.identityPath, workspaceDirectory);
-      if (!attempt) {
+      if (saved && isUnapproved(saved) && !(await isEmptyOrAbsent(profilePath) && await isEmptyOrAbsent(profile.identityPath)))
+        throw new Error('This computer is already set up. Disconnect it with lc-code uninstall first, or choose another profile');
+      const create = async (): Promise<BrowserSetupAttempt> => {
         const key = createBridgeIdentity();
-        attempt = {
+        const created: BrowserSetupAttempt = {
           version: 1,
           request: {
             version: 1, instance, attemptId: randomBytes(32).toString('base64url'),
@@ -285,9 +326,12 @@ export async function setupBrowserWorker(options: BrowserSetupOptions, dependenc
           },
           privateKey: key.privateKey, profile,
         };
-        browserSetupRequestHash(attempt.request);
-        await savePrivateJson(attemptPath, attempt);
-      }
+        browserSetupRequestHash(created.request);
+        await savePrivateJson(attemptPath, created);
+        return created;
+      };
+      if (savedEnd) dependencies.onReplaced?.(savedEnd);
+      attempt ??= await create();
       const persist = () => savePrivateJson(attemptPath, attempt);
       const publish = async () => {
         if (!await assertEmptyOrMatching(profile.identityPath, attempt!.identity, loadBridgeIdentity, sameEnrolledKey))
@@ -318,11 +362,31 @@ export async function setupBrowserWorker(options: BrowserSetupOptions, dependenc
       const capabilities = await requestJson(instance, 'capabilities', undefined, options.signal, fetchImpl);
       if (!record(capabilities) || capabilities.browserEnrollmentVersion !== 1)
         throw new Error('This instance lacks compatible key-bound browser enrollment. Update compatible servers first; setup will not downgrade to manual pairing');
-      let status = parseStatus(await requestJson(instance, 'start', machineBody(attempt, 'setup.start'), options.signal, fetchImpl), attempt);
+      const start = async (current: BrowserSetupAttempt) =>
+        parseStatus(await requestJson(instance, 'start', machineBody(current, 'setup.start'), options.signal, fetchImpl), current);
+      let status: SetupStatus;
+      if (attempt === saved && isUnapproved(attempt)) {
+        const resumed = await start(attempt).catch((error: unknown) => {
+          if (error instanceof SetupExpiredError) return undefined;
+          throw error;
+        });
+        const end = resumed ? setupEnd(resumed.status) : 'expired';
+        if (end) {
+          dependencies.onReplaced?.(end);
+          attempt = await create();
+        }
+        status = resumed && !end ? resumed : await start(attempt);
+      } else status = await start(attempt);
       await dependencies.onVerification?.(status);
       for (;;) {
         options.signal?.throwIfAborted();
-        if (['denied', 'cancelled', 'expired'].includes(status.status)) throw new Error(`Machine setup ${status.status}. The original key and attempt were preserved; choose another profile only for an intentional new enrollment`);
+        const end = setupEnd(status.status) ?? (status.status === 'pending' && Date.now() >= Date.parse(status.expiresAt) ? 'expired' : undefined);
+        if (end) {
+          if (!isUnapproved(attempt)) throw new Error(`Machine setup ${end} after it was approved. Its key was kept; to start over, run lc-code uninstall first`);
+          attempt.ended = end;
+          await persist();
+          throw new Error(`Machine setup ${end}. Run the same setup command again to start a new one`);
+        }
         if (status.approval) { attempt.approval = status.approval; await persist(); }
         if (status.status === 'approved' || status.status === 'completed') {
           if (!attempt.approval) throw new Error('LibreChat did not supply the key-bound approval contract');
@@ -338,12 +402,34 @@ export async function setupBrowserWorker(options: BrowserSetupOptions, dependenc
           await persist();
           return await publish();
         }
-        if (Date.now() >= Date.parse(status.expiresAt)) throw new Error('Machine setup expired; the saved key and attempt were preserved');
         await delay(dependencies.pollIntervalMs ?? 2000, undefined, { signal: options.signal });
         status = parseStatus(await requestJson(instance, 'poll', machineBody(attempt, 'setup.poll'), options.signal, fetchImpl), attempt);
       }
     } finally { for (const reservation of reservations.reverse()) await reservation.release(); }
-  }, options.signal, false);
+  }, options.signal);
+  if (!setup.acquired) throw new Error('Another setup of this computer is running. Finish it there, or stop it with Ctrl-C');
+  return setup.value;
+}
+
+/** Whether a setup was started and never became a profile. */
+export async function hasBrowserSetupAttempt(profilePath: string): Promise<boolean> {
+  return !await isEmptyOrAbsent(browserSetupAttemptPath(profilePath));
+}
+
+/** Removes a setup that never became a profile, with its key. False while it is still running. */
+export async function removeBrowserSetup(profilePath: string): Promise<boolean> {
+  const attemptPath = browserSetupAttemptPath(profilePath);
+  return (await tryWithProcessLock(`${attemptPath}.lock`, async () => {
+    // An attempt that cannot be read does not say which key file is its own, so that one stays.
+    const attempt = await loadBrowserSetupAttempt(profilePath).catch(() => undefined);
+    const identityPath = attempt?.profile.identityPath;
+    if (identityPath) {
+      const identity = await loadBridgeIdentity(identityPath).catch(() => undefined);
+      if (identity?.publicKey === attempt.request.publicKey || await isEmptyOrAbsent(identityPath)) await rm(identityPath, { force: true });
+    }
+    if (await isEmptyOrAbsent(profilePath)) await rm(profilePath, { force: true });
+    await rm(dirname(attemptPath), { recursive: true, force: true });
+  })).acquired;
 }
 
 export async function cancelBrowserSetup(profilePath: string, signal?: AbortSignal, fetchImpl: typeof fetch = fetch): Promise<void> {
@@ -351,4 +437,11 @@ export async function cancelBrowserSetup(profilePath: string, signal?: AbortSign
   if (!attempt) throw new Error('No saved setup attempt exists for this profile');
   if (attempt.identity) throw new Error('This machine is already enrolled; revoke it through LibreChat instead');
   await requestJson(attempt.request.instance, 'cancel', machineBody(attempt, 'setup.cancel'), signal, fetchImpl);
+  // A setup that is still waiting holds the lock, and records the end itself.
+  const attemptPath = browserSetupAttemptPath(profilePath);
+  await tryWithProcessLock(`${attemptPath}.lock`, async () => {
+    const current = await loadBrowserSetupAttempt(profilePath);
+    if (current && isUnapproved(current) && current.request.attemptId === attempt.request.attemptId)
+      await savePrivateJson(attemptPath, { ...current, ended: 'cancelled' });
+  });
 }

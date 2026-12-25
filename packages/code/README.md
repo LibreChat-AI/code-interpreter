@@ -28,6 +28,9 @@ lc-code access run  # change the access level, without a new approval
 lc-code uninstall   # disconnect; removes the service, the key and the settings
 ```
 
+LibreChat waits ten minutes for your approval. If that time runs out, or the
+setup was denied, run the same setup command again: it starts a new one.
+
 LibreChat must have browser setup switched on for the one-command form. Without
 it, add the machine under
 Settings > Data controls > Code execution > Code environments and use the pairing code

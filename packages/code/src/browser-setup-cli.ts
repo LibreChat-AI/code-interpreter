@@ -4,7 +4,7 @@ import { hostname } from 'node:os';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { cancelBrowserSetup, loadBrowserSetupAttempt, setupBrowserWorker, setupInstanceUrl } from './browser-setup.js';
+import { browserSetupEnd, cancelBrowserSetup, loadBrowserSetupAttempt, setupBrowserWorker, setupInstanceUrl } from './browser-setup.js';
 import { defaultWorkerProfilePath } from './worker-profile.js';
 import { RUNTIME_ARGS } from './runtime-args.js';
 import { setupWorkspaceDirectory } from './setup.js';
@@ -32,7 +32,9 @@ export async function runBrowserSetupCommand(
 ): Promise<void> {
   const profilePath = resolve(String(options.get('--profile') ?? defaultWorkerProfilePath()));
   const instance = setupInstanceUrl(String(options.get('--instance')));
-  const saved = await loadBrowserSetupAttempt(profilePath);
+  const found = await loadBrowserSetupAttempt(profilePath);
+  // A setup that is over binds nobody to its choices.
+  const saved = found && !browserSetupEnd(found) ? found : undefined;
   if (saved && saved.request.instance !== instance) throw new Error('This profile has a setup attempt for another LibreChat instance. Resume the original instance or choose another profile');
   if (options.has('--cancel')) {
     await cancelBrowserSetup(profilePath, prompts.signal);
@@ -61,6 +63,9 @@ export async function runBrowserSetupCommand(
     workspaceDirectory, ...grants,
     signal: prompts.signal,
   }, {
+    onReplaced: end => {
+      process.stdout.write(`The earlier setup ${end === 'expired' ? 'has expired' : `was ${end}`}. Starting a new one with a new key.\n`);
+    },
     onVerification: async status => {
       const attempt = (await loadBrowserSetupAttempt(profilePath))!;
       const fingerprint = createHash('sha256').update(createPublicKey(attempt.request.publicKey).export({ type: 'spki', format: 'der' })).digest('hex');

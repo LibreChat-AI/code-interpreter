@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,6 +18,15 @@ test('CLI help presents lc-code as primary and retains the compatibility alias',
   assert.match(result.stdout, /^Usage: lc-code <command>/);
   assert.match(result.stdout, /Run lc-code setup --help/);
   assert.match(result.stdout, /librechat-code remains available as a compatibility alias/);
+});
+
+test('CLI prints the version of the package', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
+  for (const flag of ['--version', '-v']) {
+    const result = spawnSync(process.execPath, [fileURLToPath(new URL('./cli.js', import.meta.url)), flag], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, `${manifest.version}\n`);
+  }
 });
 
 test('CLI rejects an invalid worker ID before entering the run loop', () => {
