@@ -3,18 +3,19 @@ import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promise
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
 
 import { createBridgeIdentity } from './identity.js';
 import { browserSetupRequestHash, verifyBrowserSetupProof, verifyEnrollmentRedemption } from './browser-enrollment-protocol.js';
 import type { BrowserSetupRequest, BrowserSetupProof } from './browser-enrollment-protocol.js';
-import { browserSetupAttemptPath, browserSetupProtectedPaths, loadBrowserSetupAttempt, setupBrowserWorker, setupInstanceUrl, cancelBrowserSetup } from './browser-setup.js';
+import { browserSetupAttemptPath, browserSetupEnd, browserSetupProtectedPaths, removeBrowserSetup, loadBrowserSetupAttempt, setupBrowserWorker, setupInstanceUrl, cancelBrowserSetup } from './browser-setup.js';
 import type { BrowserSetupOptions } from './browser-setup.js';
 import { loadBridgeIdentity, saveBridgeIdentity, savePrivateJson } from './storage.js';
-import { loadWorkerProfile } from './worker-profile.js';
+import { loadWorkerProfile, saveWorkerProfile } from './worker-profile.js';
 import { parseSetupArguments } from './setup-cli.js';
 import { runBrowserSetupCommand } from './browser-setup-cli.js';
+import { runManageCommand } from './manage-cli.js';
 
 async function fixture(t: test.TestContext) {
   const root = await mkdtemp(join(tmpdir(), 'browser-setup-'));
@@ -26,7 +27,8 @@ async function fixture(t: test.TestContext) {
   };
   let completeCalls = 0;
   let startCalls = 0;
-  let initialRequest: BrowserSetupRequest | undefined;
+  const requests = new Map<string, BrowserSetupRequest>();
+  let startAnswer: 410 | 503 | 'denied' | undefined;
   let lostStart = false;
   let lostComplete = false;
   let status: 'approved' | 'denied' | 'expired' | 'cancelled' = 'approved';
@@ -40,8 +42,8 @@ async function fixture(t: test.TestContext) {
     const saved = await loadBrowserSetupAttempt(options.profilePath!);
     assert.equal(saved?.request.publicKey, body.request.publicKey, 'key saved before remote effect');
     assert.equal(saved?.request.attemptId, body.request.attemptId);
-    initialRequest ??= body.request;
-    assert.deepEqual(body.request, initialRequest, 'retries retain immutable request and key');
+    if (!requests.has(body.request.attemptId)) requests.set(body.request.attemptId, body.request);
+    assert.deepEqual(body.request, requests.get(body.request.attemptId), 'retries retain immutable request and key');
     const expiresAt = new Date(Date.parse(body.request.createdAt) + 600_000).toISOString();
     const approval = { operation: 'enrollment.redeem' as const, serverId: 'https://code.example', instance: body.request.instance,
       attemptId: body.request.attemptId, requestHash: browserSetupRequestHash(body.request), workerId: credential.workerId,
@@ -49,6 +51,10 @@ async function fixture(t: test.TestContext) {
     const base = { version: 1, expiresAt, verificationCode: 'ABCD-EFGH', verificationUrl: `https://chat.example/code/setup/${body.request.attemptId}` };
     if (String(url).endsWith('/start')) {
       startCalls++;
+      const answer = startAnswer;
+      startAnswer = undefined;
+      if (answer === 'denied') return Response.json({ ...base, status: answer });
+      if (answer) return Response.json({ code: 'SETUP' }, { status: answer });
       if (lostStart) { lostStart = false; throw new Error('lost issuance response'); }
       return Response.json({ ...base, status: 'pending' });
     }
@@ -63,6 +69,7 @@ async function fixture(t: test.TestContext) {
     return Response.json({ ...base, status, ...(status === 'approved' ? { approval } : {}) });
   }) as typeof fetch;
   return { root, options, fetchImpl, credential, counts: () => ({ completeCalls, startCalls }),
+    requests, answerStart: (value: typeof startAnswer) => { startAnswer = value; },
     loseStart: () => { lostStart = true; }, loseComplete: () => { lostComplete = true; }, setStatus: (value: typeof status) => { status = value; } };
 }
 
@@ -222,12 +229,130 @@ test('unsupported servers fail closed and never invoke manual redemption', async
   assert.ok(await loadBrowserSetupAttempt(f.options.profilePath!));
 });
 
-for (const status of ['denied', 'expired', 'cancelled'] as const) test(`${status} setup preserves the saved identity and does not complete`, async t => {
+for (const status of ['denied', 'expired', 'cancelled'] as const) test(`a ${status} setup stops, and running it again starts a new one`, async t => {
   const f = await fixture(t);
   f.setStatus(status);
   await assert.rejects(setupBrowserWorker(f.options, { fetchImpl: f.fetchImpl, pollIntervalMs: 0 }), new RegExp(status));
   assert.equal(f.counts().completeCalls, 0);
-  assert.ok(await loadBrowserSetupAttempt(f.options.profilePath!));
+  const before = (await loadBrowserSetupAttempt(f.options.profilePath!))!;
+  f.setStatus('approved');
+  const ends: string[] = [];
+  // The ended setup does not bind the next one to its choices.
+  const saved = await setupBrowserWorker({ ...f.options, allowWorkspaceWrites: true }, { fetchImpl: f.fetchImpl, pollIntervalMs: 0, onReplaced: end => ends.push(end) });
+  assert.deepEqual(ends, [status]);
+  assert.equal(saved.profile.allowWorkspaceWrites, true);
+  const after = (await loadBrowserSetupAttempt(f.options.profilePath!))!;
+  assert.notEqual(after.request.attemptId, before.request.attemptId);
+  assert.notEqual(after.request.publicKey, before.request.publicKey);
+});
+
+test('a setup older than ten minutes is replaced, also when a killed one left empty files', async t => {
+  const f = await fixture(t);
+  f.answerStart(503);
+  await assert.rejects(setupBrowserWorker(f.options, { fetchImpl: f.fetchImpl }), /HTTP 503/);
+  const before = (await loadBrowserSetupAttempt(f.options.profilePath!))!;
+  for (const path of [f.options.profilePath!, before.profile.identityPath]) await writeFile(path, '', { mode: 0o600 });
+  const createdAt = new Date(Date.now() - 11 * 60_000).toISOString();
+  await savePrivateJson(browserSetupAttemptPath(f.options.profilePath!), { ...before, request: { ...before.request, createdAt } });
+  const ends: string[] = [];
+  const saved = await setupBrowserWorker(f.options, { fetchImpl: f.fetchImpl, pollIntervalMs: 0, onReplaced: end => ends.push(end) });
+  assert.deepEqual(ends, ['expired']);
+  assert.notEqual((await loadBridgeIdentity(saved.profile.identityPath)).publicKey, before.request.publicKey);
+});
+
+test('a setup that is still open goes on with its key', async t => {
+  const f = await fixture(t);
+  f.answerStart(503);
+  await assert.rejects(setupBrowserWorker(f.options, { fetchImpl: f.fetchImpl }), /HTTP 503/);
+  await setupBrowserWorker(f.options, { fetchImpl: f.fetchImpl, pollIntervalMs: 0, onReplaced: () => assert.fail('the setup is still open') });
+  assert.equal(f.requests.size, 1);
+});
+
+for (const [answer, end] of [[410, 'expired'], ['denied', 'denied']] as const) test(`a resumed setup LibreChat answers with ${answer} is replaced once`, async t => {
+  const f = await fixture(t);
+  f.loseStart();
+  await assert.rejects(setupBrowserWorker(f.options, { fetchImpl: f.fetchImpl }), /lost/);
+  f.answerStart(answer);
+  const ends: string[] = [];
+  await setupBrowserWorker(f.options, { fetchImpl: f.fetchImpl, pollIntervalMs: 0, onReplaced: value => ends.push(value) });
+  assert.deepEqual(ends, [end]);
+  assert.equal(f.requests.size, 2);
+});
+
+test('a new setup LibreChat calls expired points at the clock and does not loop', async t => {
+  const f = await fixture(t);
+  f.answerStart(410);
+  await assert.rejects(setupBrowserWorker(f.options, { fetchImpl: f.fetchImpl }), /check the clock/);
+  assert.equal(f.requests.size, 1);
+});
+
+test('a second setup at the same time is refused and changes nothing', async t => {
+  const f = await fixture(t);
+  await setupBrowserWorker(f.options, { fetchImpl: f.fetchImpl, pollIntervalMs: 0, onVerification: async () => {
+    const waiting = await loadBrowserSetupAttempt(f.options.profilePath!);
+    await assert.rejects(setupBrowserWorker(f.options, { fetchImpl: async () => { assert.fail('no remote effects'); } }), /Another setup of this computer is running/);
+    assert.equal(await removeBrowserSetup(f.options.profilePath!), 'running');
+    assert.deepEqual(await loadBrowserSetupAttempt(f.options.profilePath!), waiting);
+  } });
+  assert.equal(f.requests.size, 1);
+});
+
+test('an expired setup never replaces a computer that was set up another way', async t => {
+  const f = await fixture(t);
+  f.answerStart(503);
+  await assert.rejects(setupBrowserWorker(f.options, { fetchImpl: f.fetchImpl }), /HTTP 503/);
+  const before = (await loadBrowserSetupAttempt(f.options.profilePath!))!;
+  await saveWorkerProfile(f.options.profilePath!, before.profile);
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now + 11 * 60_000);
+  await assert.rejects(setupBrowserWorker(f.options, { fetchImpl: async () => { assert.fail('no remote effects'); } }), /already set up/);
+  assert.deepEqual(await loadWorkerProfile(f.options.profilePath!), before.profile);
+  assert.deepEqual(await loadBrowserSetupAttempt(f.options.profilePath!), before);
+});
+
+test('an approved setup that ends keeps its key, which may already be enrolled', async t => {
+  const f = await fixture(t);
+  f.loseComplete();
+  await assert.rejects(setupBrowserWorker(f.options, { fetchImpl: f.fetchImpl, pollIntervalMs: 0 }), /lost/);
+  const before = await loadBrowserSetupAttempt(f.options.profilePath!);
+  f.answerStart('denied');
+  await assert.rejects(setupBrowserWorker(f.options, { fetchImpl: f.fetchImpl, pollIntervalMs: 0 }), /after it was approved.*lc-code uninstall/);
+  assert.deepEqual(await loadBrowserSetupAttempt(f.options.profilePath!), before);
+});
+
+test('an unfinished setup is removed with its own key only', async t => {
+  const f = await fixture(t);
+  await assert.rejects(setupBrowserWorker(f.options, { fetchImpl: f.fetchImpl, pollIntervalMs: 0, saveProfile: async () => { throw new Error('disk full'); } }), /persistence failed/);
+  assert.equal(await removeBrowserSetup(f.options.profilePath!), 'removed');
+  assert.deepEqual(await readdir(f.root), []);
+  f.answerStart(503);
+  await assert.rejects(setupBrowserWorker(f.options, { fetchImpl: f.fetchImpl }), /HTTP 503/);
+  const { identityPath } = (await loadBrowserSetupAttempt(f.options.profilePath!))!.profile;
+  await saveBridgeIdentity(identityPath, { ...createBridgeIdentity(), ...f.credential, codeApiUrl: 'https://code.example/v1' });
+  assert.equal(await removeBrowserSetup(f.options.profilePath!), 'removed');
+  assert.deepEqual(await readdir(f.root), [basename(identityPath)]);
+});
+
+test('uninstall keeps a setup that finishes while its question is open', async t => {
+  const f = await fixture(t);
+  const profilePath = f.options.profilePath!;
+  f.answerStart(503);
+  await assert.rejects(setupBrowserWorker(f.options, { fetchImpl: f.fetchImpl }), /HTTP 503/);
+  f.answerStart(undefined);
+  let questions = 0;
+  await assert.rejects(runManageCommand('uninstall', ['--profile', profilePath], {
+    write: () => undefined,
+    ask: async () => {
+      questions++;
+      await setupBrowserWorker(f.options, { fetchImpl: f.fetchImpl, pollIntervalMs: 0 });
+      return 'y';
+    },
+  }), /has just finished, so nothing was removed/);
+  assert.equal(questions, 1);
+  const profile = await loadWorkerProfile(profilePath);
+  assert.ok(profile);
+  assert.equal((await loadBridgeIdentity(profile.identityPath)).workerId, f.credential.workerId);
+  assert.equal((await loadBrowserSetupAttempt(profilePath))?.completed, true);
 });
 
 test('retry cannot widen permissions, rename a machine, switch instances, or replace a key', async t => {
@@ -247,6 +372,7 @@ test('cancellation is signed by the persisted machine key', async t => {
   f.loseStart();
   await assert.rejects(setupBrowserWorker(f.options, { fetchImpl: f.fetchImpl }), /lost/);
   await cancelBrowserSetup(f.options.profilePath!, undefined, f.fetchImpl);
+  assert.equal(browserSetupEnd((await loadBrowserSetupAttempt(f.options.profilePath!))!), 'cancelled');
 });
 
 test('cancellation after enrollment saves the profile but prevents requested foreground startup', { timeout: 5000 }, async t => {

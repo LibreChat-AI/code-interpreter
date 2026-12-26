@@ -133,6 +133,27 @@ test('uninstall asks first, then leaves no key, journal, status, or settings', a
   assert.deepEqual(await readdir(f.directory), ['unrelated.json']);
 });
 
+test('status and uninstall know a setup that never finished', async t => {
+  const f = await fixture(t);
+  const key = createBridgeIdentity();
+  await savePrivateJson(browserSetupAttemptPath(f.profilePath), {
+    version: 1, privateKey: key.privateKey,
+    request: { version: 1, instance: 'https://chat.example', attemptId: 'A'.repeat(43), createdAt: new Date(0).toISOString(), publicKey: key.publicKey,
+      machineName: 'machine', workspace: { type: 'private' }, allowWorkspaceWrites: false, allowWorkspaceCommands: false },
+    profile: { version: 1, identityPath: f.identityPath, workspace: { type: 'private' }, allowWorkspaceWrites: false, allowWorkspaceCommands: false },
+  });
+  // What a killed setup leaves.
+  for (const path of [f.profilePath, f.identityPath]) await writeFile(path, '', { mode: 0o600 });
+  assert.match(f.run('status').stdout, /Setup has not finished/);
+  assert.match(f.run('uninstall').stderr, /needs a terminal/);
+  const removed = f.run('uninstall', '--yes');
+  assert.equal(removed.status, 0, removed.stderr);
+  assert.match(removed.stdout, /Removed the unfinished setup and its key/);
+  assert.doesNotMatch(removed.stdout, /PRIVATE KEY/);
+  assert.deepEqual(await readdir(f.directory), []);
+  assert.match(f.run('uninstall').stdout, /Nothing to remove/);
+});
+
 test('uninstall keeps the key while a worker still runs in a terminal', async t => {
   const f = await fixture(t);
   await f.pair();

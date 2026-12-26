@@ -19,7 +19,7 @@ Asks which folder LibreChat may work in and what it may do there, checks the
 tools it needs, and opens LibreChat for your approval. Then it starts by itself
 whenever you log in. On a machine without a browser, open the address it shows
 on another device and compare the code. If it is interrupted, run it again:
-it continues with the same key.
+it continues with the same key, or starts over once the approval has expired.
 
   --access <level>          read, edit, run, or full; asked when left out
   --worker-dir <directory>  The folder LibreChat may work in

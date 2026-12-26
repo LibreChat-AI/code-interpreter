@@ -4,7 +4,7 @@
 import './private-install-run.js';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { lstat, readdir, realpath, stat } from 'node:fs/promises';
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve, relative, isAbsolute, sep } from 'node:path';
 
 import { pairBridgeWorker } from './pairing.js';
@@ -1938,6 +1938,12 @@ async function clearMutationQuarantine(args: string[]): Promise<void> {
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
+  if (args.length === 1 && (args[0] === '--version' || args[0] === '-v')) {
+    const manifest: unknown = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+    if (typeof manifest !== 'object' || manifest === null || !('version' in manifest)) throw new Error('The version is missing from package.json');
+    process.stdout.write(`${String(manifest.version)}\n`);
+    return;
+  }
   if (args.length === 1 && (args[0] === '--help' || args[0] === 'help')) {
     process.stdout.write(`Usage: lc-code <command>
 
@@ -1952,7 +1958,7 @@ async function main(): Promise<void> {
   reset-workspace <id>              Existing runtime maintenance
   clear-workspace-quarantine       Existing workspace maintenance
 
-Run lc-code setup --help for setup options.
+Run lc-code setup --help for setup options, and lc-code --version for the version.
 librechat-code remains available as a compatibility alias.
 Legacy LIBRECHAT_CODE_* configuration takes precedence over the default profile.
 Saved profiles accept repository instruction settings. Mixing a profile with

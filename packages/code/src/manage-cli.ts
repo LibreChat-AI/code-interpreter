@@ -1,9 +1,9 @@
-import { rm } from 'node:fs/promises';
+import { lstat, rm } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 
 import { accessGrants, askAccess, confirmFullAccess, describeAccess, isAccessLevel } from './access.js';
-import { browserSetupAttemptPath } from './browser-setup.js';
+import { browserSetupAttemptPath, hasBrowserSetupAttempt, removeBrowserSetup } from './browser-setup.js';
 import { requireTools } from './setup-steps.js';
 import { installService, serviceHost, serviceLogCommand, serviceState, uninstallService } from './service.js';
 import { loadBridgeIdentity } from './storage.js';
@@ -29,7 +29,8 @@ Without a level, shows the choices. --yes skips the question for full access.
   uninstall: `Usage: lc-code uninstall [--profile <file>] [--yes]
 
 Stops the worker once its work has finished, then removes its login service,
-its key and its settings from this computer. Your files stay.
+its key and its settings from this computer. Your files stay. A setup that never
+finished is removed too.
 `,
 };
 
@@ -69,8 +70,14 @@ async function ask(message: string): Promise<string> {
 
 const prompts: AccessPrompts = { ask, write };
 
+/** A setup that is waiting, or was killed, leaves an empty file where its profile will be. */
+async function savedProfile(profilePath: string): Promise<WorkerProfile | undefined> {
+  const metadata = await lstat(profilePath).catch(() => undefined);
+  return metadata?.isFile() && metadata.size === 0 ? undefined : loadWorkerProfile(profilePath);
+}
+
 async function requireProfile(profilePath: string): Promise<WorkerProfile> {
-  const profile = await loadWorkerProfile(profilePath);
+  const profile = await savedProfile(profilePath);
   if (!profile) throw new Error('This computer is not set up yet; run lc-code setup');
   return profile;
 }
@@ -79,9 +86,11 @@ const workspaceOf = (profile: WorkerProfile): string | undefined =>
   profile.workspace.type === 'directory' ? profile.workspace.path : undefined;
 
 async function status(profilePath: string): Promise<void> {
-  const profile = await loadWorkerProfile(profilePath);
+  const profile = await savedProfile(profilePath);
   if (!profile) {
-    write('Not set up. Connect this computer with: lc-code setup\n');
+    write(await hasBrowserSetupAttempt(profilePath)
+      ? 'Setup has not finished. Approve it in LibreChat, or run lc-code setup again.\n'
+      : 'Not set up. Connect this computer with: lc-code setup\n');
     process.exitCode = 1;
     return;
   }
@@ -137,16 +146,25 @@ async function access({ profilePath, yes, level }: ManageArguments): Promise<voi
   if (await readWorkerStatus(profilePath)) write('The worker that is running keeps the old access until you stop it and start it again.\n');
 }
 
-async function uninstall({ profilePath, yes }: ManageArguments): Promise<void> {
-  const profile = await loadWorkerProfile(profilePath);
+async function uninstall({ profilePath, yes }: ManageArguments, { ask, write }: AccessPrompts): Promise<void> {
+  const profile = await savedProfile(profilePath);
   const service = await serviceState(profilePath);
-  if (!profile && !service?.installed) {
+  const unfinished = !profile && await hasBrowserSetupAttempt(profilePath);
+  if (!profile && !service?.installed && !unfinished) {
     write('Nothing to remove.\n');
     return;
   }
   if (!yes) {
-    write('This disconnects this computer and deletes its key. Connecting again needs a new approval.\nYour files stay.\n');
+    write(unfinished
+      ? 'This removes the setup that has not finished, and its key. Your files stay.\n'
+      : 'This disconnects this computer and deletes its key. Connecting again needs a new approval.\nYour files stay.\n');
     if (!['y', 'yes'].includes((await ask('Continue? [y/N]: ')).toLowerCase())) return;
+  }
+  if (unfinished) {
+    // The setup may have been approved while the question was open.
+    const removal = await removeBrowserSetup(profilePath);
+    if (removal === 'running') throw new Error('A setup is still running in a terminal. Stop it with Ctrl-C, then run this again');
+    if (removal === 'finished') throw new Error('The setup has just finished, so nothing was removed. To disconnect this computer, run this again');
   }
   if (service?.installed || service?.running) write('Stopping. Work that is running now finishes first.\n');
   await uninstallService(profilePath);
@@ -161,19 +179,19 @@ async function uninstall({ profilePath, yes }: ManageArguments): Promise<void> {
     });
     if (!removed) throw new Error('A worker is still running in a terminal. Stop it with Ctrl-C, then run this again');
   }
-  write(`Removed the login service, the key and the settings.
+  write(`Removed ${unfinished ? 'the unfinished setup and its key' : 'the login service, the key and the settings'}.
 Still there:
-  - this computer's entry in LibreChat, under
+  - this computer's entry in LibreChat${unfinished ? ', if you approved it' : ''}, under
     Settings > Data controls > Code execution > Code environments
   - files LibreChat made in its own folder, under ~/.local/share/librechat/code
   - the lc-code program: npm uninstall -g @librechat/code, or bun remove -g @librechat/code
 `);
 }
 
-export async function runManageCommand(command: ManageCommand, args: string[]): Promise<void> {
+export async function runManageCommand(command: ManageCommand, args: string[], terminal: AccessPrompts = prompts): Promise<void> {
   if (args.length === 1 && args[0] === '--help') return write(USAGE[command]);
   const parsed = parse(command, args);
   if (command === 'status') return status(parsed.profilePath);
   if (command === 'access') return access(parsed);
-  return uninstall(parsed);
+  return uninstall(parsed, terminal);
 }
