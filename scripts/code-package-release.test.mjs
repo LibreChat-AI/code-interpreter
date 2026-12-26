@@ -359,7 +359,7 @@ test('rejects candidate version, channel, filename and source mismatches', async
     const { directory, candidate } = await artifact(t);
     for (const override of [
         { name: 'another-package' },
-        { tag: 'latest' },
+        { tag: candidate.tag === 'latest' ? 'next' : 'latest' },
         { filename: '../escape.tgz' },
         { sha: 'not a commit' },
         { version: '0.1.0-rc.2', filename: 'librechat-code-0.1.0-rc.2.tgz' },

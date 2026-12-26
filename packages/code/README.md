@@ -31,8 +31,9 @@ lc-code uninstall   # disconnect; removes the service, the key and the settings
 LibreChat waits ten minutes for your approval. If that time runs out, or the
 setup was denied, run the same setup command again: it starts a new one.
 
-LibreChat must have browser setup switched on for the one-command form. Without
-it, add the machine under
+The one-command form needs browser approval. LibreChat releases after v0.9.0-rc1
+offer it by default where people may connect their own computers; v0.9.0-rc1 needs
+`browserSetup` in `librechat.yaml`. Without it, add the machine under
 Settings > Data controls > Code execution > Code environments and use the pairing code
 it shows: `lc-code setup --url <url> --worker-id <id>`.
 
