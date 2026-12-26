@@ -146,7 +146,7 @@ async function access({ profilePath, yes, level }: ManageArguments): Promise<voi
   if (await readWorkerStatus(profilePath)) write('The worker that is running keeps the old access until you stop it and start it again.\n');
 }
 
-async function uninstall({ profilePath, yes }: ManageArguments): Promise<void> {
+async function uninstall({ profilePath, yes }: ManageArguments, { ask, write }: AccessPrompts): Promise<void> {
   const profile = await savedProfile(profilePath);
   const service = await serviceState(profilePath);
   const unfinished = !profile && await hasBrowserSetupAttempt(profilePath);
@@ -160,8 +160,12 @@ async function uninstall({ profilePath, yes }: ManageArguments): Promise<void> {
       : 'This disconnects this computer and deletes its key. Connecting again needs a new approval.\nYour files stay.\n');
     if (!['y', 'yes'].includes((await ask('Continue? [y/N]: ')).toLowerCase())) return;
   }
-  if (unfinished && !await removeBrowserSetup(profilePath))
-    throw new Error('A setup is still running in a terminal. Stop it with Ctrl-C, then run this again');
+  if (unfinished) {
+    // The setup may have been approved while the question was open.
+    const removal = await removeBrowserSetup(profilePath);
+    if (removal === 'running') throw new Error('A setup is still running in a terminal. Stop it with Ctrl-C, then run this again');
+    if (removal === 'finished') throw new Error('The setup has just finished, so nothing was removed. To disconnect this computer, run this again');
+  }
   if (service?.installed || service?.running) write('Stopping. Work that is running now finishes first.\n');
   await uninstallService(profilePath);
   if (profile) {
@@ -184,10 +188,10 @@ Still there:
 `);
 }
 
-export async function runManageCommand(command: ManageCommand, args: string[]): Promise<void> {
+export async function runManageCommand(command: ManageCommand, args: string[], terminal: AccessPrompts = prompts): Promise<void> {
   if (args.length === 1 && args[0] === '--help') return write(USAGE[command]);
   const parsed = parse(command, args);
   if (command === 'status') return status(parsed.profilePath);
   if (command === 'access') return access(parsed);
-  return uninstall(parsed);
+  return uninstall(parsed, terminal);
 }

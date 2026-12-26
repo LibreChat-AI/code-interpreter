@@ -15,6 +15,7 @@ import { loadBridgeIdentity, saveBridgeIdentity, savePrivateJson } from './stora
 import { loadWorkerProfile, saveWorkerProfile } from './worker-profile.js';
 import { parseSetupArguments } from './setup-cli.js';
 import { runBrowserSetupCommand } from './browser-setup-cli.js';
+import { runManageCommand } from './manage-cli.js';
 
 async function fixture(t: test.TestContext) {
   const root = await mkdtemp(join(tmpdir(), 'browser-setup-'));
@@ -290,7 +291,7 @@ test('a second setup at the same time is refused and changes nothing', async t =
   await setupBrowserWorker(f.options, { fetchImpl: f.fetchImpl, pollIntervalMs: 0, onVerification: async () => {
     const waiting = await loadBrowserSetupAttempt(f.options.profilePath!);
     await assert.rejects(setupBrowserWorker(f.options, { fetchImpl: async () => { assert.fail('no remote effects'); } }), /Another setup of this computer is running/);
-    assert.equal(await removeBrowserSetup(f.options.profilePath!), false);
+    assert.equal(await removeBrowserSetup(f.options.profilePath!), 'running');
     assert.deepEqual(await loadBrowserSetupAttempt(f.options.profilePath!), waiting);
   } });
   assert.equal(f.requests.size, 1);
@@ -322,14 +323,36 @@ test('an approved setup that ends keeps its key, which may already be enrolled',
 test('an unfinished setup is removed with its own key only', async t => {
   const f = await fixture(t);
   await assert.rejects(setupBrowserWorker(f.options, { fetchImpl: f.fetchImpl, pollIntervalMs: 0, saveProfile: async () => { throw new Error('disk full'); } }), /persistence failed/);
-  assert.equal(await removeBrowserSetup(f.options.profilePath!), true);
+  assert.equal(await removeBrowserSetup(f.options.profilePath!), 'removed');
   assert.deepEqual(await readdir(f.root), []);
   f.answerStart(503);
   await assert.rejects(setupBrowserWorker(f.options, { fetchImpl: f.fetchImpl }), /HTTP 503/);
   const { identityPath } = (await loadBrowserSetupAttempt(f.options.profilePath!))!.profile;
   await saveBridgeIdentity(identityPath, { ...createBridgeIdentity(), ...f.credential, codeApiUrl: 'https://code.example/v1' });
-  assert.equal(await removeBrowserSetup(f.options.profilePath!), true);
+  assert.equal(await removeBrowserSetup(f.options.profilePath!), 'removed');
   assert.deepEqual(await readdir(f.root), [basename(identityPath)]);
+});
+
+test('uninstall keeps a setup that finishes while its question is open', async t => {
+  const f = await fixture(t);
+  const profilePath = f.options.profilePath!;
+  f.answerStart(503);
+  await assert.rejects(setupBrowserWorker(f.options, { fetchImpl: f.fetchImpl }), /HTTP 503/);
+  f.answerStart(undefined);
+  let questions = 0;
+  await assert.rejects(runManageCommand('uninstall', ['--profile', profilePath], {
+    write: () => undefined,
+    ask: async () => {
+      questions++;
+      await setupBrowserWorker(f.options, { fetchImpl: f.fetchImpl, pollIntervalMs: 0 });
+      return 'y';
+    },
+  }), /has just finished, so nothing was removed/);
+  assert.equal(questions, 1);
+  const profile = await loadWorkerProfile(profilePath);
+  assert.ok(profile);
+  assert.equal((await loadBridgeIdentity(profile.identityPath)).workerId, f.credential.workerId);
+  assert.equal((await loadBrowserSetupAttempt(profilePath))?.completed, true);
 });
 
 test('retry cannot widen permissions, rename a machine, switch instances, or replace a key', async t => {

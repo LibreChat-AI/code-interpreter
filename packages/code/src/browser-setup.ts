@@ -416,10 +416,11 @@ export async function hasBrowserSetupAttempt(profilePath: string): Promise<boole
   return !await isEmptyOrAbsent(browserSetupAttemptPath(profilePath));
 }
 
-/** Removes a setup that never became a profile, with its key. False while it is still running. */
-export async function removeBrowserSetup(profilePath: string): Promise<boolean> {
+/** Removes a setup that never became a profile, with its key. One that finished since the caller looked stays whole. */
+export async function removeBrowserSetup(profilePath: string): Promise<'removed' | 'running' | 'finished'> {
   const attemptPath = browserSetupAttemptPath(profilePath);
-  return (await tryWithProcessLock(`${attemptPath}.lock`, async () => {
+  const removal = await tryWithProcessLock(`${attemptPath}.lock`, async () => {
+    if (!await isEmptyOrAbsent(profilePath)) return 'finished';
     // An attempt that cannot be read does not say which key file is its own, so that one stays.
     const attempt = await loadBrowserSetupAttempt(profilePath).catch(() => undefined);
     const identityPath = attempt?.profile.identityPath;
@@ -427,9 +428,11 @@ export async function removeBrowserSetup(profilePath: string): Promise<boolean> 
       const identity = await loadBridgeIdentity(identityPath).catch(() => undefined);
       if (identity?.publicKey === attempt.request.publicKey || await isEmptyOrAbsent(identityPath)) await rm(identityPath, { force: true });
     }
-    if (await isEmptyOrAbsent(profilePath)) await rm(profilePath, { force: true });
+    await rm(profilePath, { force: true });
     await rm(dirname(attemptPath), { recursive: true, force: true });
-  })).acquired;
+    return 'removed';
+  });
+  return removal.acquired ? removal.value : 'running';
 }
 
 export async function cancelBrowserSetup(profilePath: string, signal?: AbortSignal, fetchImpl: typeof fetch = fetch): Promise<void> {
