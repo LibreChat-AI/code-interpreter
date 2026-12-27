@@ -459,8 +459,9 @@ commands receive the same installation scope through `GH_TOKEN` (or
 standard Git LFS filters; hosts using LFS must install `git-lfs`, and checkout
 fails instead of silently leaving pointer files when it is unavailable.
 SRT replaces each real credential with a sentinel inside the sandbox and
-substitutes the real value in its host proxy only for the corresponding Git or
-GitHub API host. On GitHub.com, the CLI token is also substituted for the exact
+substitutes the real value in its host proxy only in request headers, and only
+for the corresponding Git or GitHub API host. Request bodies are forwarded
+unchanged. On GitHub.com, the CLI token is also substituted for the exact
 `uploads.github.com` host used by native issue and PR attachments. This does not
 authorize credential injection into arbitrary GitHub subdomains or asset-storage
 hosts. Use a GitHub CLI version that supports `--attach`; GitHub still decides

@@ -162,6 +162,11 @@ interface NativeSandboxManager {
     ): string;
   cleanupAfterCommand(): void;
   updateConfig?(config: SandboxRuntimeConfig): void;
+  /** Sign-in values are sent in headers only. */
+  getSentinelRegistry(): Pick<
+    ReturnType<(typeof SandboxManager)['getSentinelRegistry']>,
+    'sentinelsForHost'
+  >;
   reset(): Promise<void>;
 }
 
@@ -874,6 +879,8 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     this.allowHost = unrestrictedNetwork
       ? async ({ host }) => !hostReadable || await isAllowedOutboundHost(host)
       : undefined;
+    // Sign-in values are sent in headers only.
+    this.manager.getSentinelRegistry().sentinelsForHost = () => [];
     await this.manager.initialize(config, this.allowHost);
     this.canonicalRoot = root;
     this.canonicalCommonGitDir = commonGitDir;
