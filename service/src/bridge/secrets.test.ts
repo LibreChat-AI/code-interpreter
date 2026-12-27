@@ -92,16 +92,38 @@ test('sealed secrets reach the worker as they are, and only the worker can read 
   expect(status.capabilities?.workspaceTools?.commandSecrets).toEqual({ version: 1, publicKey: key.publicKey });
 
   const request = seal(key);
-  void dispatch(store, request);
+  const response = dispatch(store, request);
   const assignment = await store.lease(workerId, incarnationId, 2000);
-  expect(assignment?.request).toMatchObject({ secrets: request.secrets });
+  if (assignment == null) throw new Error('no assignment');
+  expect(assignment.request).toMatchObject({ secrets: request.secrets });
   const state = await stored();
   expect(state).toContain(request.secrets!.data);
   for (const part of [secret.name, secret.value, secret.hosts[0]!]) expect(state).not.toContain(part);
 
-  const leased = assignment?.request;
+  const { assignmentId, generation, leaseToken, request: leased } = assignment;
   if (!isWorkspaceToolRequest(leased) || leased.operation !== 'execute_command') throw new Error('unexpected assignment');
-  expect(key.open(leased, { workerId, assignmentId: assignment!.assignmentId, now: Date.now() })).toEqual([secret]);
+  expect(key.open(leased, { workerId, assignmentId, now: Date.now() })).toEqual([secret]);
+
+  // A cancelled command would wait for the worker, so finish this one as a worker does.
+  await store.acknowledgeLease(workerId, incarnationId, assignmentId, generation, leaseToken);
+  await store.settle(workerId, assignmentId, {
+    protocolVersion: BRIDGE_PROTOCOL_VERSION,
+    incarnationId,
+    generation,
+    leaseToken,
+    status: 'fulfilled',
+    result: {
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      operation: 'execute_command',
+      workspaceId: 'repo',
+      exitCode: 0,
+      stdout: 'ran',
+      stderr: '',
+      truncated: false,
+      timedOut: false,
+    },
+  });
+  await expect(response).resolves.toMatchObject({ status: 'fulfilled', result: { stdout: 'ran' } });
 });
 
 test('sealed secrets are refused for a worker that does not announce a key', async () => {
