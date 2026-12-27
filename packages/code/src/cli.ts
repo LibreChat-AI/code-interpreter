@@ -56,6 +56,7 @@ import {
 import { RuntimeWorkspaceCommandSandbox } from './workspace-runtime.js';
 import { NativeProcessWorkspaceCommandSandbox } from './native-process.js';
 import { NativeWorkspaceCommandPool, detachedCommandsEnabled } from './native-pool.js';
+import { CommandSecretsKey, commandSecretsEnabled } from './secrets.js';
 import { commandResourcesEnabled } from './command-resources.js';
 import { GitWorktreeWorkspaceTools, internalWorkspaceId } from './workspace-instances.js';
 import { LaneGitWorkspaceTools, ownsGitMetadata, ownsLinkedWorktreeMetadata } from './lane-git.js';
@@ -1270,6 +1271,12 @@ async function run(
     pooled: nativeCommandSandbox instanceof NativeWorkspaceCommandPool,
     workspaceLeaseSlots,
   });
+  const commandSecrets = commandSecretsEnabled({
+    optOut: args.includes('--no-command-secrets'),
+    enabled: process.env.LIBRECHAT_CODE_COMMAND_SECRETS,
+    native: nativeCommandSandbox != null,
+    platform: process.platform,
+  }) ? new CommandSecretsKey() : undefined;
   if (allowWorkspaceCommands && workspaceTools) {
     workspaceTools = new SandboxWorkspaceTools({
       workspaceTools,
@@ -1278,6 +1285,7 @@ async function run(
         ? { programmaticLanguages: ['bash'] }
         : {}),
       ...(detachedCommands ? { commandFeatures: ['detached'] } : {}),
+      ...(commandSecrets ? { commandSecrets: { version: 1, publicKey: commandSecrets.publicKey } } : {}),
       ...(commandResources && nativeCommandSandbox ? { commandResultFeatures: ['resources'] } : {}),
       commandSandbox:
         nativeCommandSandbox ??
@@ -1660,6 +1668,7 @@ async function run(
       runtimeSupervisor,
       capabilities,
       workspaceTools,
+      ...(commandSecrets && workspaceTools ? { commandSecrets } : {}),
       ...(nativeProgrammaticEnabled && nativeCommandSandbox
         ? {
             workspaceProgrammatic:

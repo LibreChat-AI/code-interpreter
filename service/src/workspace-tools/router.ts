@@ -312,7 +312,7 @@ export function createWorkspaceToolsRouter(options: WorkspaceToolsRouterOptions)
         if (settlement.errorCode === 'COMMAND_DISABLED') status = 403;
         if (settlement.errorCode === 'WRITE_LIMIT_EXCEEDED') status = 413;
         if (settlement.errorCode === 'WRITE_UNAVAILABLE') status = 503;
-        if (settlement.errorCode === 'EDIT_CONFLICT') status = 409;
+        if (settlement.errorCode === 'EDIT_CONFLICT' || settlement.errorCode === 'SECRETS_UNAVAILABLE') status = 409;
         const commandFailure = readBridgeCommandFailure(settlement.commandFailure);
         outcome.commandFailure = commandFailure;
         res.status(status).json({

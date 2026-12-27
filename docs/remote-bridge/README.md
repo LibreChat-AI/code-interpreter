@@ -376,6 +376,13 @@ execution.
   only above one slot (`CODEAPI_BRIDGE_DETACHED_COMMANDS=false` opts out) and
   refuses the field for a worker that does not advertise
   `commandFeatures: ['detached']`.
+- An `execute_command` request may carry `secrets`, sealed by the caller for one
+  worker start and one command. Code API stores and forwards the sealed form and
+  has no key to open it. It offers the feature at registration
+  (`CODEAPI_BRIDGE_COMMAND_SECRETS=false` opts out) and refuses the field for a
+  worker that does not advertise `commandSecrets`. A worker that cannot open the
+  form settles with `SECRETS_UNAVAILABLE`, returned as HTTP 409, before the
+  command starts.
 - A fulfilled `execute_command` settlement may carry `resources` beside its
   result: `durationMs`, `cpuMs`, `peakMemoryBytes` and `oomKilled`, each
   optional and omitted when the worker cannot measure it. Code API offers it as

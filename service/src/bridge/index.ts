@@ -17,6 +17,7 @@ export const bridgeStore = new RedisBridgeStore(
   undefined,
   undefined,
   env.BRIDGE_COMMAND_RESOURCES,
+  env.BRIDGE_COMMAND_SECRETS,
 );
 export const bridgePairings = new RedisBridgePairingStore(
   connection,

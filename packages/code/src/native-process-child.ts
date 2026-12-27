@@ -4,6 +4,7 @@ import { WorkspaceToolError } from './workspace.js';
 import { commandFailureDiagnostic } from './command-diagnostics.js';
 import { adoptOrphans, reapAdoptedOrphans } from './process-tree.js';
 import type { NativeSrtWorkspaceCommandSandboxOptions } from './native-sandbox.js';
+import type { CommandSecret } from './secrets-protocol.js';
 import type {
   BridgeWorkspaceProgrammaticRequest,
   WorkspaceExecuteCommandRequest,
@@ -120,6 +121,7 @@ process.on('message', async (raw: unknown) => {
     credentials?: Record<string, string>;
     wrappedCommand?: string;
     commandDeadlineAtMs?: number;
+    secrets?: CommandSecret[];
     programmaticShellPath?: string;
     programmaticJqPath?: string;
   };
@@ -167,7 +169,10 @@ process.on('message', async (raw: unknown) => {
       credentials = message.credentials ?? {};
       wrappedCommand = message.wrappedCommand;
       mutationStarted = true;
-      result = await sandbox.execute(message.request, active.controller.signal, { commandDeadlineAtMs: message.commandDeadlineAtMs });
+      result = await sandbox.execute(message.request, active.controller.signal, {
+        commandDeadlineAtMs: message.commandDeadlineAtMs,
+        secrets: message.secrets,
+      });
     } else if (
       message.type === 'programmatic' &&
       sandbox &&
