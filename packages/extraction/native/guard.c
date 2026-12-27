@@ -171,6 +171,7 @@ static void restrict_files(int abi, char **argv) {
     allow(rules, dirname(dirname(program)), read);
     free(program);
     allow(rules, argv[4], LANDLOCK_ACCESS_FS_READ_FILE);
+    allow(rules, argv[5], LANDLOCK_ACCESS_FS_READ_FILE);
     allow(rules, argv[1], read | write);
     allow(rules, "/dev/null", LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE);
     allow(rules, "/dev/urandom", LANDLOCK_ACCESS_FS_READ_FILE);
@@ -179,14 +180,15 @@ static void restrict_files(int abi, char **argv) {
 }
 
 /* guard landlock: exits with the Landlock ABI of the kernel, 0 without.
- * guard <job> <node> <program> <seal> <parent pid> <heap MB> <CPU seconds>: runs one job. */
+ * guard <job> <node> <program> <seal> <check of the seal> <parent pid> <heap MB> <CPU seconds>:
+ * runs one job. */
 int main(int argc, char **argv) {
     if (geteuid() == 0) fail();
     if (argc == 2 && !strcmp(argv[1], "landlock")) {
         int abi = landlock_abi();
         return abi > 100 ? 100 : abi;
     }
-    if (argc != 8) fail();
+    if (argc != 9) fail();
     /* Paths are supervisor-owned, never supplied in the HTTP protocol. */
     struct stat null;
     if (stat("/dev/null", &null)) fail();
@@ -195,12 +197,12 @@ int main(int argc, char **argv) {
         if (fstat(fd, &stream) || !S_ISCHR(stream.st_mode) || stream.st_rdev != null.st_rdev) fail();
     }
     if (chdir(argv[1])) fail();
-    if (prctl(PR_SET_PDEATHSIG, SIGKILL) || (unsigned long)getppid() != number(argv[5])) fail();
-    rlim_t heap = number(argv[6]);
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) || (unsigned long)getppid() != number(argv[6])) fail();
+    rlim_t heap = number(argv[7]);
     if (heap > 65536) fail();
     /* Private memory. V8 maps more of it than it uses, so this is above what a job takes. */
     limit(RLIMIT_DATA, (heap + 1024) * 1024 * 1024);
-    limit(RLIMIT_CPU, number(argv[7]));
+    limit(RLIMIT_CPU, number(argv[8]));
     limit(RLIMIT_FSIZE, 64ULL * 1024 * 1024);
     limit(RLIMIT_NOFILE, 64);
     limit(RLIMIT_CORE, 0);
@@ -214,6 +216,6 @@ int main(int argc, char **argv) {
     snprintf(option, sizeof(option), "--max-old-space-size=%lu", (unsigned long)heap);
     if (clearenv() || setenv("LANG", "C.UTF-8", 1) || setenv("LD_PRELOAD", argv[4], 1) ||
         setenv("OPENSSL_CONF", "/dev/null", 1)) fail();
-    execl(argv[2], argv[2], option, argv[3], (char *)NULL);
+    execl(argv[2], argv[2], option, "--require", argv[5], argv[3], (char *)NULL);
     fail();
 }

@@ -18,7 +18,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends libstdc++6 liba
 # Programs that nobody can read but root: the kernel then closes their processes to each other.
 COPY --from=build --chmod=0111 /usr/local/bin/node /usr/local/bin/node
 COPY --from=build --chmod=0111 /build/native/guard /build/native/gateway /opt/extraction/native/
-COPY --from=build --chmod=0444 /build/native/seal.so /opt/extraction/native/seal.so
+COPY --from=build --chmod=0444 /build/native/seal.so /build/native/sealed.cjs /opt/extraction/native/
 COPY --from=build /build/dist /opt/extraction/dist
 COPY --from=build /build/node_modules /opt/extraction/node_modules
 COPY --chmod=0444 packages/extraction/package.json /opt/extraction/package.json
@@ -37,7 +37,8 @@ COPY packages/extraction/tests /tests
 RUN cd /tests && \
     gcc -O2 -Wall -Wextra -Werror -shared -fPIC -o probe/probe.so probe/probe.c && \
     gcc -O2 -Wall -Wextra -Werror -o gateway gateway.c && \
-    gcc -O2 -Wall -Wextra -Werror -o block block.c
+    gcc -O2 -Wall -Wextra -Werror -o block block.c && \
+    install -m 0111 /build/native/seal.so unreadable.so
 
 FROM runtime AS qualification
 COPY --from=probes /tests /tests

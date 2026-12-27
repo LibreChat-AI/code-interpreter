@@ -10,7 +10,8 @@
 
 /*
  * Loaded into the job's process before its first line of code. The guard cannot forbid starting
- * programs, since it still has to start this one, so the process does it itself.
+ * programs, since it still has to start this one, so the process does it itself. The variable tells
+ * sealed.cjs that it did.
  */
 __attribute__((constructor)) static void seal(void) {
     struct sock_filter filter[] = {
@@ -21,5 +22,6 @@ __attribute__((constructor)) static void seal(void) {
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
     };
     struct sock_fprog program = {.len = sizeof(filter) / sizeof(filter[0]), .filter = filter};
-    if (unsetenv("LD_PRELOAD") || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program)) _exit(125);
+    if (unsetenv("LD_PRELOAD") || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) ||
+        setenv("EXTRACTION_SEALED", "1", 1)) _exit(125);
 }

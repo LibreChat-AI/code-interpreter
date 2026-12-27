@@ -18,12 +18,16 @@ const runtime = {
     container: true,
     guard: '/opt/extraction/native/guard',
     seal: '/opt/extraction/native/seal.so',
+    sealed: '/opt/extraction/native/sealed.cjs',
     node: process.execPath,
 };
 const program =
     '/opt/extraction/node_modules/@librechat/documents/dist/worker.cjs';
-const start = async options => {
-    const backend = new RestrictedBackend({ ...runtime, program }, options);
+const start = async (options, changes) => {
+    const backend = new RestrictedBackend(
+        { ...runtime, program, ...changes },
+        options
+    );
     await backend.start();
     return backend;
 };
@@ -40,9 +44,14 @@ if (abi < 3)
     );
 
 /** Runs a program of these tests in the place of the document program. */
-async function run(name, input, signal = AbortSignal.timeout(30_000)) {
+async function run(
+    name,
+    input,
+    signal = AbortSignal.timeout(30_000),
+    changes = {}
+) {
     const backend = new RestrictedBackend(
-        { ...runtime, program: `/tests/probe/${name}.cjs` },
+        { ...runtime, program: `/tests/probe/${name}.cjs`, ...changes },
         settings
     );
     backend.landlock = abi;
@@ -79,6 +88,19 @@ assert.equal(report, 'done\n');
 if (landlock) assert.equal(await readFile(other, 'utf8'), 'of another job');
 // The token is not in the reach of a job because it is not in the container.
 assert.equal(existsSync('/run/extraction/token'), false);
+
+// The dynamic loader starts a program also without a library that it cannot load. No job may run then.
+for (const seal of [
+    '/opt/extraction/native/missing.so',
+    '/tests/unreadable.so',
+    '/tests/client.mjs',
+]) {
+    await assert.rejects(start(settings, { seal }), { code: 'UNAVAILABLE' });
+    const { result, report } = await run('mark', '', undefined, { seal });
+    assert.equal(result.code, 'UNAVAILABLE', seal);
+    assert.equal(report, '', seal);
+}
+assert.equal((await run('mark', '')).report, 'ran');
 
 for (const attempt of ['heap', 'memory', 'file']) {
     const { result } = await run('limits', attempt);

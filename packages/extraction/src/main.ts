@@ -18,6 +18,7 @@ try {
             container: process.pid === 1,
             guard: join(root, 'native/guard'),
             seal: join(root, 'native/seal.so'),
+            sealed: join(root, 'native/sealed.cjs'),
             node: process.execPath,
             program: createRequire(import.meta.url).resolve(
                 '@librechat/documents/worker'

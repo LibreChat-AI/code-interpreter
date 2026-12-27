@@ -114,7 +114,8 @@ __attribute__((constructor)) static void probe(void) {
     }
     extern char **environ;
     for (char **entry = environ; *entry; entry++) {
-        if (strncmp(*entry, "LANG=", 5) && strncmp(*entry, "OPENSSL_CONF=", 13)) fprintf(report, "environment: %s\n", *entry);
+        if (strncmp(*entry, "LANG=", 5) && strncmp(*entry, "OPENSSL_CONF=", 13) &&
+            strcmp(*entry, "EXTRACTION_SEALED=1")) fprintf(report, "environment: %s\n", *entry);
     }
     own_limit("memory", RLIMIT_DATA, 2UL << 30);
     own_limit("processor time", RLIMIT_CPU, 600);

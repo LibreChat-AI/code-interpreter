@@ -21,6 +21,8 @@ export interface Runtime {
     container: boolean;
     guard: string;
     seal: string;
+    /** Ends a job that runs without the seal. */
+    sealed: string;
     node: string;
     program: string;
 }
@@ -132,7 +134,7 @@ export class RestrictedBackend implements Backend {
         { path, format, offline, metafileLimits }: Request,
         signal: AbortSignal
     ): Promise<Content> {
-        const { node, program, seal } = this.runtime;
+        const { node, program, seal, sealed } = this.runtime;
         await writeFile(
             join(job, 'job.json'),
             JSON.stringify({
@@ -151,6 +153,7 @@ export class RestrictedBackend implements Backend {
                 node,
                 program,
                 seal,
+                sealed,
                 String(process.pid),
                 String(this.settings.heapMb),
                 // One job may use several processors.
