@@ -4,15 +4,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
+import { commandSecretsDigest, commandSecretsEnabled, CommandSecretsKey, SecretRedactor } from './secrets.js';
 import {
-  areCommandSecrets, commandSecretsDigest, commandSecretsEnabled, CommandSecretsKey, isCommandSecretHost, isCommandSecretName,
-  isCommandSecretValue, sealCommandSecrets, SecretRedactor,
-} from './secrets.js';
+  areCommandSecrets, isCommandSecretHost, isCommandSecretName, isCommandSecretValue, sealCommandSecrets,
+} from './secrets-protocol.js';
 import { SandboxWorkspaceTools } from './workspace.js';
 import { isValidBridgeWorkerCapabilities, isWorkspaceToolRequest } from './protocol.js';
 import { BridgeWorker } from './worker.js';
 import { workspaceMutationGuard } from './workspace-guards.js';
-import type { CommandSecret } from './secrets.js';
+import type { CommandSecret } from './secrets-protocol.js';
 import type { BridgeAssignment, WorkspaceExecuteCommandRequest } from './protocol.js';
 import type { WorkspaceToolExecutor } from './workspace.js';
 

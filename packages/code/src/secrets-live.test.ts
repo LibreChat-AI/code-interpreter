@@ -11,7 +11,7 @@ import { certify } from './certificate-fixture.test.js';
 import { NativeWorkspaceCommandPool } from './native-pool.js';
 import { NativeSrtWorkspaceCommandSandbox } from './native-sandbox.js';
 import type { IncomingMessage } from 'node:http';
-import type { CommandSecret } from './secrets.js';
+import type { CommandSecret } from './secrets-protocol.js';
 
 const API = 'api.example.test';
 const OTHER = 'other.example.test';

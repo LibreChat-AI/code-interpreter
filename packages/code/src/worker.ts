@@ -46,7 +46,8 @@ import type {
   WorkspaceToolErrorCode,
 } from './protocol.js';
 import type { RuntimeLease, RuntimeSupervisor } from './runtime.js';
-import type { CommandSecret, CommandSecretsKey } from './secrets.js';
+import type { CommandSecretsKey } from './secrets.js';
+import type { CommandSecret } from './secrets-protocol.js';
 import type { WorkspaceToolExecutor } from './workspace.js';
 
 export interface BridgeWorkerOptions {

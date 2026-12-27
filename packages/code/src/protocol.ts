@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { isCommandSecretsPublicKey, isSealedCommandSecrets } from './secrets-protocol.js';
+import type { SealedCommandSecrets } from './secrets-protocol.js';
 
 export const BRIDGE_PROTOCOL_VERSION = 1 as const;
 export const BRIDGE_WORKER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -423,40 +425,6 @@ function areWorkspaceCommandResultFeatures(value: unknown): value is WorkspaceCo
 }
 /** `detached`: `execute_command` requests may carry `detached`. Sent only when Code API offers it. */
 export type WorkspaceCommandFeature = 'detached';
-
-/** Values for one command, sealed for one worker process. Code API stores and forwards them unread. */
-export interface SealedCommandSecrets {
-  version: 1;
-  /** One-time x25519 public key of the sender: 32 bytes, base64url. */
-  senderKey: string;
-  /** 12 bytes, base64url. */
-  nonce: string;
-  /** Ciphertext and authentication tag, base64url. */
-  data: string;
-}
-
-/** Longest `data` of {@link SealedCommandSecrets}: 64 KiB of ciphertext. */
-export const BRIDGE_COMMAND_SECRETS_MAX_LENGTH = 87_400;
-
-/** A 32-byte x25519 public key in canonical base64url. */
-export function isCommandSecretsPublicKey(value: unknown): value is string {
-  return typeof value === 'string' && /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(value);
-}
-
-export function isSealedCommandSecrets(value: unknown): value is SealedCommandSecrets {
-  if (typeof value !== 'object' || value === null || Object.keys(value).length !== 4) return false;
-  const sealed = value as Record<string, unknown>;
-  return (
-    sealed.version === 1 &&
-    isCommandSecretsPublicKey(sealed.senderKey) &&
-    typeof sealed.nonce === 'string' &&
-    /^[A-Za-z0-9_-]{16}$/.test(sealed.nonce) &&
-    typeof sealed.data === 'string' &&
-    sealed.data.length > 22 &&
-    sealed.data.length <= BRIDGE_COMMAND_SECRETS_MAX_LENGTH &&
-    /^[A-Za-z0-9_-]+$/.test(sealed.data)
-  );
-}
 
 /** Git state of the lane a command ran in. Never carries paths, remotes or repository content. */
 export interface WorkspaceLaneGit {

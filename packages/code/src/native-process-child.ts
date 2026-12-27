@@ -4,7 +4,7 @@ import { WorkspaceToolError } from './workspace.js';
 import { commandFailureDiagnostic } from './command-diagnostics.js';
 import { adoptOrphans, reapAdoptedOrphans } from './process-tree.js';
 import type { NativeSrtWorkspaceCommandSandboxOptions } from './native-sandbox.js';
-import type { CommandSecret } from './secrets.js';
+import type { CommandSecret } from './secrets-protocol.js';
 import type {
   BridgeWorkspaceProgrammaticRequest,
   WorkspaceExecuteCommandRequest,

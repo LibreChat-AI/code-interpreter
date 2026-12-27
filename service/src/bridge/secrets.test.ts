@@ -2,7 +2,8 @@ import { afterEach, expect, test } from 'bun:test';
 import RedisMock from 'ioredis-mock';
 import type Redis from 'ioredis';
 import { RedisBridgeStore } from './store';
-import { CommandSecretsKey, sealCommandSecrets } from '../../../packages/code/src/secrets';
+import { CommandSecretsKey } from '../../../packages/code/src/secrets';
+import { sealCommandSecrets } from '../../../packages/code/src/secrets-protocol';
 import { BRIDGE_PROTOCOL_VERSION, isWorkspaceToolRequest } from '../../../packages/code/src/protocol';
 import type { WorkspaceExecuteCommandRequest } from '../../../packages/code/src/protocol';
 

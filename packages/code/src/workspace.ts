@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path
 
 import type { FileHandle } from 'node:fs/promises';
 import type { CommandFailureDiagnostic } from './command-diagnostics.js';
-import type { CommandSecret } from './secrets.js';
+import type { CommandSecret } from './secrets-protocol.js';
 import { captureWorkspaceRootIdentity, matchesWorkspaceRoot } from './root-identity.js';
 import type { WorkspaceRootIdentity } from './root-identity.js';
 

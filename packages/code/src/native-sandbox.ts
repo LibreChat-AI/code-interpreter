@@ -35,7 +35,8 @@ import {
   removePrivateStorageAcl,
 } from './private-storage.js';
 import { WorkspaceToolError } from './workspace.js';
-import { areCommandSecrets, commandSecretsDigest, SecretRedactor } from './secrets.js';
+import { commandSecretsDigest, SecretRedactor } from './secrets.js';
+import { areCommandSecrets } from './secrets-protocol.js';
 import { OutputBuffer, renderCommandOutput } from './output.js';
 import { meterCommand } from './command-resources.js';
 import { restoreScratchTraversal } from './native-scratch.js';
@@ -62,7 +63,7 @@ import type {
   WorkspaceExecuteCommandRequest,
   WorkspaceExecuteCommandResult,
 } from './protocol.js';
-import type { CommandSecret } from './secrets.js';
+import type { CommandSecret } from './secrets-protocol.js';
 import type { WorkspaceCommandContext, WorkspaceCommandSandbox } from './workspace.js';
 
 const SAFE_CHILD_ENV_NAMES = new Set([
