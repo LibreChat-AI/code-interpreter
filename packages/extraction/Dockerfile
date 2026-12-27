@@ -2,7 +2,6 @@ FROM node:24.22.1-bookworm-slim@sha256:be8204d4bd327363357f532187b752ff62759c31b
 WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev linux-libc-dev && rm -rf /var/lib/apt/lists/*
 COPY packages/extraction/package*.json ./
-COPY packages/extraction/vendor ./vendor
 RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY packages/extraction/tsconfig.json ./
 COPY packages/extraction/src ./src

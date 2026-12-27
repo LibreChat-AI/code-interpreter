@@ -18,8 +18,12 @@ test('the document program is the only dependency, in an exact version', async (
         await readFile(new URL('../package.json', import.meta.url), 'utf8')
     );
     assert.deepEqual(Object.keys(dependencies), ['@librechat/documents']);
+    assert.match(dependencies['@librechat/documents'], /^\d+\.\d+\.\d+$/);
+    const { packages } = JSON.parse(
+        await readFile(new URL('../package-lock.json', import.meta.url), 'utf8')
+    );
     assert.match(
-        dependencies['@librechat/documents'],
-        /^(\d+\.\d+\.\d+|file:vendor\/.+\.tgz)$/
+        packages['node_modules/@librechat/documents'].resolved,
+        /^https:\/\/registry\.npmjs\.org\//
     );
 });
