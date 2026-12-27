@@ -288,6 +288,14 @@ spec:
               protocol: TCP
           env:
 {{ include "codeapi.otel.env" (dict "root" . "serviceName" "aiml-codeapi-sandbox-runner") | nindent 12 }}
+            {{- with .Values.artifactTypes.supportedExtensions }}
+            - name: CODEAPI_SUPPORTED_EXTENSIONS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.artifactTypes.mimeTypes }}
+            - name: CODEAPI_MIME_TYPES
+              value: {{ . | quote }}
+            {{- end }}
             - name: CODEAPI_HARDENED_SANDBOX_MODE
               value: {{ .Values.hardenedSandboxMode | quote }}
             - name: KVM_ENABLED
