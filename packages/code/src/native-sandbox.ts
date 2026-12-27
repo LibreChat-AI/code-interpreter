@@ -162,7 +162,7 @@ interface NativeSandboxManager {
     ): string;
   cleanupAfterCommand(): void;
   updateConfig?(config: SandboxRuntimeConfig): void;
-  /** Masked values, as the proxy reads them for the body of each request. */
+  /** Sign-in values are sent in headers only. */
   getSentinelRegistry(): Pick<
     ReturnType<(typeof SandboxManager)['getSentinelRegistry']>,
     'sentinelsForHost'
@@ -879,7 +879,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     this.allowHost = unrestrictedNetwork
       ? async ({ host }) => !hostReadable || await isAllowedOutboundHost(host)
       : undefined;
-    // Sign-in values are sent in headers only: a request body is forwarded as it was written.
+    // Sign-in values are sent in headers only.
     this.manager.getSentinelRegistry().sentinelsForHost = () => [];
     await this.manager.initialize(config, this.allowHost);
     this.canonicalRoot = root;
