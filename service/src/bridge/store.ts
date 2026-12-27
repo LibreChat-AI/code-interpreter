@@ -258,6 +258,7 @@ function supportsWorkspaceTool(
   registration: RegisteredBridgeWorker,
   request: WorkspaceToolRequest,
   detachedCommands: boolean,
+  commandSecrets: boolean,
 ): boolean {
   const capabilities = registration.capabilities.workspaceTools;
   const workspace = capabilities?.workspaces.find(
@@ -293,6 +294,13 @@ function supportsWorkspaceTool(
   }
   if (request.operation === 'list_files' && request.afterPath !== undefined) {
     return capabilities?.listFileFeatures?.includes('after_path') === true;
+  }
+  if (
+    request.operation === 'execute_command' &&
+    request.secrets !== undefined &&
+    !(commandSecrets && capabilities.commandSecrets != null)
+  ) {
+    return false;
   }
   if (isDetachedCommand(request)) {
     return (
@@ -704,6 +712,8 @@ export class RedisBridgeStore {
     restoreDispatch?: RestoreDispatchEnrollment,
     /** Accept `resources` on command results and offer the feature at registration. On by default. */
     public readonly commandResourcesEnabled = true,
+    /** Forward sealed `secrets` on command requests and offer it at registration. On by default. */
+    public readonly commandSecretsEnabled = true,
   ) {
     this.restoreDispatch = restoreDispatch == null ? undefined
       : { workspaceId: restoreDispatch.workspaceId, checkout: { ...restoreDispatch.checkout } };
@@ -1161,7 +1171,7 @@ export class RedisBridgeStore {
       throw new BridgeStoreError('WORKER_UNAUTHORIZED', 'Code environment is not authorized for this tenant');
     }
     if ((registration.capabilities.workspaceLeaseSlots ?? 1) > this.maxWorkspaceLeaseSlots ||
-      !supportsWorkspaceTool(registration, args.request, this.detachedCommandsOffered)) {
+      !supportsWorkspaceTool(registration, args.request, this.detachedCommandsOffered, this.commandSecretsEnabled)) {
       throw new BridgeStoreError('WORKER_MISMATCH', 'Code environment does not support the requested workspace operation');
     }
     return registration;
@@ -1229,7 +1239,7 @@ export class RedisBridgeStore {
       if (ready.registration.incarnationId !== registration.incarnationId ||
         ready.registration.identityId !== registration.identityId ||
         ready.registration.binding?.tenantId !== registration.binding?.tenantId ||
-        !supportsWorkspaceTool(ready.registration, record.request, this.detachedCommandsOffered)) {
+        !supportsWorkspaceTool(ready.registration, record.request, this.detachedCommandsOffered, this.commandSecretsEnabled)) {
         throw new BridgeStoreError('WORKER_FENCED', 'Code environment changed before admission');
       }
       try {
@@ -1422,7 +1432,7 @@ export class RedisBridgeStore {
     }
     if (
       args.workspaceRequest != null &&
-      !supportsWorkspaceTool(registration, args.workspaceRequest, this.detachedCommandsOffered)
+      !supportsWorkspaceTool(registration, args.workspaceRequest, this.detachedCommandsOffered, this.commandSecretsEnabled)
     ) {
       throw new BridgeStoreError(
         'WORKER_MISMATCH',
@@ -1610,6 +1620,7 @@ export class RedisBridgeStore {
               current.registration,
               args.workspaceRequest,
               this.detachedCommandsOffered,
+              this.commandSecretsEnabled,
             )) ||
           (args.workspaceId != null &&
             !supportsWorkspaceProgrammatic(
@@ -1732,6 +1743,7 @@ export class RedisBridgeStore {
             replacement.registration,
             args.workspaceRequest,
             this.detachedCommandsOffered,
+            this.commandSecretsEnabled,
           )
         ) {
           throw new BridgeStoreError(

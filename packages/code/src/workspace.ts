@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path
 
 import type { FileHandle } from 'node:fs/promises';
 import type { CommandFailureDiagnostic } from './command-diagnostics.js';
+import type { CommandSecret } from './secrets-protocol.js';
 import { captureWorkspaceRootIdentity, matchesWorkspaceRoot } from './root-identity.js';
 import type { WorkspaceRootIdentity } from './root-identity.js';
 
@@ -139,6 +140,8 @@ export interface WorkspaceToolExecutor {
       /** Local epoch ms after which the worker aborts this execution. Advisory work must finish well before it. */
       deadlineAtMs?: number;
       commandDeadlineAtMs?: number;
+      /** Values the worker opened for this command. */
+      secrets?: readonly CommandSecret[];
       /** Trusted lease context only; absent for unscoped or non-create requests. */
       worktreeOwnerScope?: string;
     },
@@ -159,8 +162,15 @@ export interface WorkspaceCommandSandbox {
   execute(
     request: WorkspaceExecuteCommandRequest,
     signal?: AbortSignal,
-    context?: { commandDeadlineAtMs?: number },
+    context?: WorkspaceCommandContext,
   ): Promise<unknown>;
+}
+
+/** What the worker decided for one command, beside the request itself. */
+export interface WorkspaceCommandContext {
+  commandDeadlineAtMs?: number;
+  /** Values the command may use through placeholders. Never part of a request, result or log. */
+  secrets?: readonly CommandSecret[];
 }
 
 export interface SandboxWorkspaceToolsOptions {
@@ -172,6 +182,8 @@ export interface SandboxWorkspaceToolsOptions {
   programmaticLanguages?: BridgeWorkspaceToolCapabilities['programmaticLanguages'];
   /** Command request features the command sandbox itself can honor. */
   commandFeatures?: BridgeWorkspaceToolCapabilities['commandFeatures'];
+  /** Set when the command sandbox can give commands the use of sealed values. */
+  commandSecrets?: BridgeWorkspaceToolCapabilities['commandSecrets'];
   /** Command result fields the command sandbox itself produces. */
   commandResultFeatures?: BridgeWorkspaceToolCapabilities['commandResultFeatures'];
 }
@@ -2662,6 +2674,7 @@ export class SandboxWorkspaceTools implements WorkspaceToolExecutor {
       ...(options.commandFeatures?.length
         ? { commandFeatures: [...options.commandFeatures] }
         : {}),
+      ...(options.commandSecrets ? { commandSecrets: { ...options.commandSecrets } } : {}),
       ...(options.commandResultFeatures?.length
         ? { commandResultFeatures: [...options.commandResultFeatures] }
         : {}),
@@ -2689,7 +2702,7 @@ export class SandboxWorkspaceTools implements WorkspaceToolExecutor {
   async execute(
     request: WorkspaceToolRequest,
     signal?: AbortSignal,
-    context?: { deadlineAtMs?: number; commandDeadlineAtMs?: number },
+    context?: { deadlineAtMs?: number } & WorkspaceCommandContext,
   ): Promise<WorkspaceToolResult> {
     if (!isWorkspaceToolRequest(request)) {
       throw new WorkspaceToolError(
@@ -2705,6 +2718,10 @@ export class SandboxWorkspaceTools implements WorkspaceToolExecutor {
     }
     if (request.detached === true && !this.capabilities.commandFeatures?.includes('detached')) {
       throw new WorkspaceToolError('Detached commands are unavailable in this command sandbox', 'INVALID_REQUEST');
+    }
+    // The worker opens `secrets` and passes the values beside the request.
+    if (request.secrets !== undefined || (context?.secrets?.length && !this.capabilities.commandSecrets)) {
+      throw new WorkspaceToolError('Command secrets are unavailable in this command sandbox', 'SECRETS_UNAVAILABLE');
     }
     if (!this.commandWorkspaces.has(request.workspaceId)) {
       throw new WorkspaceToolError(
