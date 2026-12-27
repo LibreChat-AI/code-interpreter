@@ -154,11 +154,14 @@ Tags:
 - `sha-<full commit SHA>` for every commit on `main` that changes an image
   input. Commits that change none (docs, Helm, tests) get no tags, so take the
   SHA from a successful Images run or the package page.
+- `1.<number>` on `code-interpreter-extraction` only, together with its `sha-`
+  tag. The `1` is the version of its protocol, and a higher number is a newer
+  image. LibreChat names one of these.
 - `main`, pointed at the newest commit on `main` that has all eight images.
   The eight tags move one after another, so pin `sha-` tags for deployments
   and treat `main` as a convenience.
 
-There is no `latest`. `sha-` tags are written once: re-running the workflow
+There is no `latest`. `sha-` and `1.<number>` tags are written once: re-running the workflow
 for a commit builds only the images whose tag is missing. For exact bytes,
 replace a service's
 `image:` below with `ghcr.io/librechat-ai/<image>@sha256:<digest>`; each image

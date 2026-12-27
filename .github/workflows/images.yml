@@ -73,7 +73,7 @@ jobs:
           [
             {"image": "code-interpreter-extraction", "dockerfile": "packages/extraction/Dockerfile", "target": "runtime",
              "description": "Reads documents for LibreChat, each file in a process of its own", "timeout": 30,
-             "platforms": "linux/amd64,linux/arm64"},
+             "platforms": "linux/amd64,linux/arm64", "series": "1"},
             {"image": "code-interpreter-api", "dockerfile": "service/Dockerfile", "target": "api",
              "description": "Code API HTTP server (Compose service api)", "timeout": 30},
             {"image": "code-interpreter-worker", "dockerfile": "service/Dockerfile", "target": "worker",
@@ -195,7 +195,13 @@ jobs:
           DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
         with:
           images: ${{ env.NAMESPACE }}/${{ matrix.image }}
-          tags: type=sha,format=long
+          # An image with a series also gets `<series>.<run number>`, a version
+          # that other projects can name. The series is the version of its
+          # protocol. Run numbers start again when this file is renamed: raise
+          # the series then, or old versions are written over.
+          tags: |
+            type=sha,format=long
+            type=raw,value=${{ matrix.series }}.${{ github.run_number }},enable=${{ matrix.series != '' }}
           labels: |
             org.opencontainers.image.title=${{ matrix.image }}
             org.opencontainers.image.description=${{ matrix.description }}
