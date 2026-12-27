@@ -9,6 +9,7 @@ import {
     writeFile,
 } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 export const PACKAGE_NAME = '@librechat/code';
@@ -18,6 +19,8 @@ const PACKAGE_ROOT = join(ROOT, 'packages/code');
 const MAX_PACKED_BYTES = 1024 * 1024;
 const MAX_UNPACKED_BYTES = 3 * 1024 * 1024;
 const MAX_FILES = 300;
+const LISTING_LIMIT_MS = 15 * 60 * 1000;
+const LISTING_PAUSE_MS = 15 * 1000;
 
 export function versionParts(version) {
     assert.ok(
@@ -372,6 +375,43 @@ function npmView(spec, field) {
     return registryValue(result);
 }
 
+/**
+ * npm accepts an upload minutes before it lists the version. Absence and failed
+ * lookups are retried until the limit; other bytes fail at once.
+ */
+export async function awaitListing(
+    integrity,
+    lookup,
+    { limit = LISTING_LIMIT_MS, pause = LISTING_PAUSE_MS } = {}
+) {
+    const deadline = Date.now() + limit;
+    for (;;) {
+        let listed;
+        let failure;
+        try {
+            listed = lookup();
+        } catch (error) {
+            failure = error;
+        }
+        if (listed !== undefined) {
+            assert.equal(
+                listed,
+                integrity,
+                'Published artifact integrity does not match the tested candidate'
+            );
+            return;
+        }
+        if (Date.now() + pause > deadline)
+            throw (
+                failure ??
+                new Error(
+                    `npm accepted the upload but did not list it within ${limit / 1000} seconds. Do not publish again; re-run this job once npm lists the version`
+                )
+            );
+        await sleep(pause);
+    }
+}
+
 async function publish(directory) {
     assert.equal(
         process.env.CODE_PACKAGE_PUBLISH,
@@ -431,10 +471,8 @@ async function publish(directory) {
         ],
         { stdio: 'inherit', timeout: 180_000 }
     );
-    assert.equal(
-        npmView(`${PACKAGE_NAME}@${candidate.version}`, 'dist.integrity'),
-        candidate.integrity,
-        'Published artifact integrity does not match the tested candidate'
+    await awaitListing(candidate.integrity, () =>
+        npmView(`${PACKAGE_NAME}@${candidate.version}`, 'dist.integrity')
     );
     console.log(
         `Verified published ${PACKAGE_NAME}@${candidate.version} (${candidate.tag}).`

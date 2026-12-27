@@ -11,6 +11,7 @@ import test from 'node:test';
 import {
     PACKAGE_NAME,
     REGISTRY,
+    awaitListing,
     publicationDecision,
     registryValue,
     releasePlan,
@@ -209,6 +210,47 @@ test('registry absence is distinct from transport, authentication, and malformed
                 []
             ),
         /Invalid registry/
+    );
+});
+
+test('waits until npm lists the upload, then compares its bytes', async () => {
+    const timing = { limit: 1000, pause: 1 };
+    const answers = replies => {
+        const lookup = () => {
+            lookup.calls += 1;
+            const reply = replies.shift();
+            if (reply instanceof Error) throw reply;
+            return reply;
+        };
+        lookup.calls = 0;
+        return lookup;
+    };
+
+    const late = answers([undefined, new Error('lookup failed'), 'tested']);
+    await awaitListing('tested', late, timing);
+    assert.equal(late.calls, 3);
+
+    const different = answers([undefined, 'other', 'tested']);
+    await assert.rejects(
+        awaitListing('tested', different, timing),
+        /does not match the tested candidate/
+    );
+    assert.equal(different.calls, 2);
+
+    const brief = { limit: 20, pause: 5 };
+    await assert.rejects(
+        awaitListing('tested', () => undefined, brief),
+        /did not list it within/
+    );
+    await assert.rejects(
+        awaitListing(
+            'tested',
+            () => {
+                throw new Error('lookup failed');
+            },
+            brief
+        ),
+        /lookup failed/
     );
 });
 
