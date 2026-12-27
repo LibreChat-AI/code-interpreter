@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { link, lstat, open, rename, unlink } from 'node:fs/promises';
+import { link, lstat, mkdir, open, rename, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { digest, readSecret, tokenFile, verifierFile } from './credential.js';
@@ -17,6 +17,8 @@ async function write(
     publish: (temporary: string) => Promise<void>
 ): Promise<void> {
     const directory = dirname(path);
+    // A volume may be open to everyone. A directory made here is not.
+    await mkdir(directory, { recursive: true, mode: 0o755 });
     const stat = await lstat(directory);
     if (!stat.isDirectory() || (stat.mode & 0o777) !== 0o755)
         throw new Error('INVALID_TOKEN_DIRECTORY');

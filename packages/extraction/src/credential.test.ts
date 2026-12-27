@@ -6,11 +6,12 @@ import {
     readFile,
     readdir,
     rm,
+    stat,
     symlink,
     writeFile,
 } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { endpoint, settings } from './config.js';
@@ -47,6 +48,26 @@ test('provisioning is concurrent, idempotent and gives the service a digest only
         assert.equal(await readSecret(f.token), token);
         assert.deepEqual(await readdir(f.client), ['token']);
         assert.deepEqual(await readdir(f.service), ['token.sha256']);
+    } finally {
+        await f.remove();
+    }
+});
+
+test('a volume that is open to everyone gets directories that are not', async () => {
+    const f = await directories();
+    try {
+        for (const volume of [f.client, f.service]) await chmod(volume, 0o2777);
+        await assert.rejects(provision(f.token, f.verifier));
+        const token = join(f.client, 'own', 'token');
+        const verifier = join(f.service, 'own', 'token.sha256');
+        await provision(token, verifier);
+        await provision(token, verifier);
+        assert.equal(
+            await readSecret(verifier),
+            sha256(await readSecret(token))
+        );
+        for (const file of [token, verifier])
+            assert.equal((await stat(dirname(file))).mode & 0o777, 0o755);
     } finally {
         await f.remove();
     }
