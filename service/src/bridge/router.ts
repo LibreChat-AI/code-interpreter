@@ -641,10 +641,11 @@ router.post(
         ...(options.store.detachedCommandsOffered
           ? { supportedWorkspaceCommandFeatures: ['detached'] }
           : {}),
+        ...(options.store.commandSecretsEnabled ? { supportedWorkspaceCommandSecrets: true } : {}),
         supportedWorkspaceProgrammaticLanguages: ['bash'],
         supportedWorkspaceInstanceTypes: ['git_worktree'],
         supportedWorkspaceScopes: ['git_linked_worktree'],
-        supportedWorkspaceToolErrorCodes: ['NOT_FOUND', 'WORKSPACE_INTERRUPTED'],
+        supportedWorkspaceToolErrorCodes: ['NOT_FOUND', 'WORKSPACE_INTERRUPTED', 'SECRETS_UNAVAILABLE'],
       });
     } catch (error) {
       if (error instanceof BridgeStoreError) {

@@ -2251,3 +2251,62 @@ test('a root command fails closed when its Git metadata cannot be inspected', as
     await chmod(modules, 0o700);
   }
 });
+
+test('a new set of secrets begins with a clean start, and the same set reuses it', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'librechat-secrets-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { manager } = fakeManager();
+  const starts: SandboxRuntimeConfig[] = [];
+  const events: string[] = [];
+  const seen: Array<string | undefined> = [];
+  const initialize = manager.initialize.bind(manager);
+  manager.initialize = async (config, callback) => { starts.push(config); events.push('start'); await initialize(config, callback); };
+  const reset = manager.reset.bind(manager);
+  manager.reset = async () => { events.push('reset'); await reset(); };
+  const wrap = manager.wrapWithSandboxArgv.bind(manager);
+  manager.wrapWithSandboxArgv = async (...args) => { seen.push(process.env.SHOP_KEY); events.push('run'); return wrap(...args); };
+  const sandbox = new NativeSrtWorkspaceCommandSandbox({ workspaceRoot: root, manager, environment: { SHOP_KEY: 'from-the-host' } });
+  const secret = { name: 'SHOP_KEY', value: 'made-up-value-0123456789', hosts: ['api.example.test'] };
+  const run = async (secrets?: Array<typeof secret>, command = 'true') => {
+    events.length = 0;
+    const result = await sandbox.execute({ ...request, command, maxOutputBytes: 1024 }, undefined, { secrets });
+    return { result, events: [...events] };
+  };
+
+  assert.deepEqual((await run()).events, ['start', 'run']);
+  const { result, events: first } = await run([secret], `printf 'out ${secret.value}'; printf 'err ${secret.value}' >&2`);
+  assert.deepEqual(first, ['reset', 'start', 'run']);
+  assert.equal(result.stdout, 'out [secret]');
+  assert.equal(result.stderr, 'err [secret]');
+  assert.deepEqual((await run([secret])).events, ['run']);
+  assert.deepEqual((await run([{ ...secret, value: 'made-up-value-of-another-agent' }])).events, ['reset', 'start', 'run']);
+  assert.deepEqual((await run()).events, ['reset', 'start', 'run']);
+  assert.deepEqual((await run([])).events, ['run']);
+  assert.deepEqual(seen, [undefined, secret.value, secret.value, 'made-up-value-of-another-agent', undefined, undefined]);
+  assert.equal(process.env.SHOP_KEY, undefined);
+
+  const [plain, withSecret, , again] = starts;
+  assert.equal(plain!.network.tlsTerminate, undefined);
+  assert.deepEqual(again, plain);
+  assert.deepEqual(withSecret!.network, { ...plain!.network, tlsTerminate: {} });
+  assert.deepEqual(withSecret!.credentials?.envVars?.filter(({ name }) => name === 'SHOP_KEY'), [
+    { name: 'SHOP_KEY', mode: 'mask', injectHosts: ['api.example.test'] },
+  ]);
+  assert.equal(JSON.stringify(starts).includes(secret.value), false);
+});
+
+test('a clean start that fails fences the executor before the command runs', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'librechat-secrets-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { manager } = fakeManager();
+  const sandbox = new NativeSrtWorkspaceCommandSandbox({ workspaceRoot: root, manager });
+  await sandbox.prepare();
+  const initialize = manager.initialize;
+  manager.initialize = async () => { throw new Error('no start'); };
+  const secrets = [{ name: 'SHOP_KEY', value: 'made-up-value-0123456789', hosts: ['api.example.test'] }];
+  const command = { ...request, command: `touch ${join(root, 'ran')}` };
+  await assert.rejects(sandbox.execute(command, undefined, { secrets }), { code: 'COMMAND_UNAVAILABLE', mutationMayHaveCommitted: false });
+  await assert.rejects(access(join(root, 'ran')), { code: 'ENOENT' });
+  manager.initialize = initialize;
+  await assert.rejects(sandbox.execute(command), { code: 'COMMAND_UNAVAILABLE' });
+});

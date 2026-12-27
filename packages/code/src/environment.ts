@@ -237,7 +237,7 @@ export class EnvironmentWorkspaceTools implements WorkspaceToolExecutor {
     async execute(
         request: WorkspaceToolRequest,
         signal?: AbortSignal,
-        context?: { deadlineAtMs?: number },
+        context?: Parameters<WorkspaceToolExecutor['execute']>[2],
     ): Promise<WorkspaceToolResult> {
         if (
             request.operation !== 'execute_command' ||

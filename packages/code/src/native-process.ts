@@ -22,7 +22,7 @@ import {
 } from './protocol.js';
 import type { ChildProcess, ForkOptions } from 'node:child_process';
 import type { NativeSrtWorkspaceCommandSandboxOptions } from './native-sandbox.js';
-import type { WorkspaceCommandSandbox } from './workspace.js';
+import type { WorkspaceCommandContext, WorkspaceCommandSandbox } from './workspace.js';
 import type {
   BridgeWorkspaceProgrammaticRequest,
   WorkspaceExecuteCommandRequest,
@@ -425,7 +425,7 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
   async execute(
     request: WorkspaceExecuteCommandRequest,
     signal?: AbortSignal,
-    context?: { commandDeadlineAtMs?: number },
+    context?: WorkspaceCommandContext,
   ): Promise<WorkspaceExecuteCommandResult> {
     if (
       !isWorkspaceToolRequest(request) ||
@@ -438,7 +438,7 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
     }
     if (this.active || this.closing || this.failed)
       throw this.unavailable(false);
-    const active = this.executeOnce(request, signal, context?.commandDeadlineAtMs);
+    const active = this.executeOnce(request, signal, context);
     this.active = active;
     try {
       return await active;
@@ -585,7 +585,7 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
   private async executeOnce(
     request: WorkspaceExecuteCommandRequest,
     signal?: AbortSignal,
-    commandDeadlineAtMs?: number,
+    { commandDeadlineAtMs, secrets }: WorkspaceCommandContext = {},
   ): Promise<WorkspaceExecuteCommandResult> {
     if (signal?.aborted)
             throw new WorkspaceToolError(
@@ -630,7 +630,7 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
     if (remaining < 1) throw new WorkspaceToolError('Command deadline elapsed before dispatch', 'COMMAND_TIMEOUT');
     const result = await this.rpc(
       'execute',
-      { request, credentials, wrappedCommand, commandDeadlineAtMs },
+      { request, credentials, wrappedCommand, commandDeadlineAtMs, secrets },
       Math.min(request.timeoutMs ?? 30_000, remaining) + 5_000,
       true,
       signal,

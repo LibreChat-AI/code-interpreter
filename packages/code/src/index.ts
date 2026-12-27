@@ -1,4 +1,5 @@
 export * from './protocol.js';
+export * from './secrets.js';
 export * from './identity.js';
 export * from './browser-enrollment-protocol.js';
 export * from './pairing.js';

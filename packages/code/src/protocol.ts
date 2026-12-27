@@ -424,6 +424,40 @@ function areWorkspaceCommandResultFeatures(value: unknown): value is WorkspaceCo
 /** `detached`: `execute_command` requests may carry `detached`. Sent only when Code API offers it. */
 export type WorkspaceCommandFeature = 'detached';
 
+/** Values for one command, sealed for one worker process. Code API stores and forwards them unread. */
+export interface SealedCommandSecrets {
+  version: 1;
+  /** One-time x25519 public key of the sender: 32 bytes, base64url. */
+  senderKey: string;
+  /** 12 bytes, base64url. */
+  nonce: string;
+  /** Ciphertext and authentication tag, base64url. */
+  data: string;
+}
+
+/** Longest `data` of {@link SealedCommandSecrets}: 64 KiB of ciphertext. */
+export const BRIDGE_COMMAND_SECRETS_MAX_LENGTH = 87_400;
+
+/** A 32-byte x25519 public key in canonical base64url. */
+export function isCommandSecretsPublicKey(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(value);
+}
+
+export function isSealedCommandSecrets(value: unknown): value is SealedCommandSecrets {
+  if (typeof value !== 'object' || value === null || Object.keys(value).length !== 4) return false;
+  const sealed = value as Record<string, unknown>;
+  return (
+    sealed.version === 1 &&
+    isCommandSecretsPublicKey(sealed.senderKey) &&
+    typeof sealed.nonce === 'string' &&
+    /^[A-Za-z0-9_-]{16}$/.test(sealed.nonce) &&
+    typeof sealed.data === 'string' &&
+    sealed.data.length > 22 &&
+    sealed.data.length <= BRIDGE_COMMAND_SECRETS_MAX_LENGTH &&
+    /^[A-Za-z0-9_-]+$/.test(sealed.data)
+  );
+}
+
 /** Git state of the lane a command ran in. Never carries paths, remotes or repository content. */
 export interface WorkspaceLaneGit {
   /** Checked-out branch, or null when HEAD is detached or the name is not reportable. */
@@ -526,6 +560,11 @@ export interface BridgeWorkspaceToolCapabilities {
   commandResultFeatures?: WorkspaceCommandResultFeature[];
   /** Omitted by workers that cannot run a command without holding its worktree. */
   commandFeatures?: WorkspaceCommandFeature[];
+  /**
+   * Present when `execute_command` requests may carry `secrets`: the public key to seal them for.
+   * The worker makes a new key at each start. Announced only when Code API offers it.
+   */
+  commandSecrets?: { version: 1; publicKey: string };
   /** Languages that can execute PTC replay inside a selected workspace. */
   programmaticLanguages?: WorkspaceProgrammaticLanguage[];
 }
@@ -768,6 +807,8 @@ export interface WorkspaceExecuteCommandRequest {
   /** Occupies a worker slot without holding its worktree: other operations there are
    * admitted while it runs. Sent only to workers advertising the `detached` command feature. */
   detached?: true;
+  /** Values the command may use. Sent only to workers advertising `commandSecrets`. */
+  secrets?: SealedCommandSecrets;
 }
 
 export interface WorkspaceExecuteCommandResult {
@@ -964,6 +1005,7 @@ const WORKSPACE_COMMAND_REQUEST_KEYS = new Set([
   'timeoutMs',
   'maxOutputBytes',
   'detached',
+  'secrets',
 ]);
 const WORKSPACE_IMPORT_REQUEST_KEYS = new Set([
   'protocolVersion',
@@ -1111,6 +1153,8 @@ export interface BridgeWorkerRegistrationResponse {
   supportedWorkspaceCommandResultFeatures?: WorkspaceCommandResultFeature[];
   /** Command request features this Code API can schedule for a capability-aware worker. */
   supportedWorkspaceCommandFeatures?: WorkspaceCommandFeature[];
+  /** This Code API forwards sealed `secrets` on command requests. */
+  supportedWorkspaceCommandSecrets?: true;
   /** Added workspace tool error codes this Code API accepts in settlements. */
   supportedWorkspaceToolErrorCodes?: WorkspaceToolErrorCode[];
 }
@@ -1286,7 +1330,8 @@ export type WorkspaceToolErrorCode =
   | 'COMMAND_TIMEOUT'
   | 'COMMAND_UNAVAILABLE'
   | 'COMMAND_DISABLED'
-  | 'WORKSPACE_INTERRUPTED';
+  | 'WORKSPACE_INTERRUPTED'
+  | 'SECRETS_UNAVAILABLE';
 
 const WORKSPACE_TOOL_ERROR_CODES = new Set<WorkspaceToolErrorCode>([
   'INVALID_PATH',
@@ -1307,6 +1352,7 @@ const WORKSPACE_TOOL_ERROR_CODES = new Set<WorkspaceToolErrorCode>([
   'COMMAND_UNAVAILABLE',
   'COMMAND_DISABLED',
   'WORKSPACE_INTERRUPTED',
+  'SECRETS_UNAVAILABLE',
 ]);
 
 /**
@@ -1316,7 +1362,7 @@ const WORKSPACE_TOOL_ERROR_CODES = new Set<WorkspaceToolErrorCode>([
  */
 export const WORKSPACE_TOOL_ERROR_CODE_FALLBACKS: Readonly<
   Partial<Record<WorkspaceToolErrorCode, WorkspaceToolErrorCode>>
-> = { NOT_FOUND: 'INVALID_PATH', WORKSPACE_INTERRUPTED: 'EXECUTION_ABORTED' };
+> = { NOT_FOUND: 'INVALID_PATH', WORKSPACE_INTERRUPTED: 'EXECUTION_ABORTED', SECRETS_UNAVAILABLE: 'INVALID_REQUEST' };
 
 export function isWorkspaceToolErrorCode(
   value: unknown,
@@ -2036,6 +2082,7 @@ export function isWorkspaceToolRequest(
       hasOnlyKeys(request, WORKSPACE_COMMAND_REQUEST_KEYS) &&
       (request.detached === undefined ||
         (request.detached === true && request.environmentAction === undefined)) &&
+      (request.secrets === undefined || isSealedCommandSecrets(request.secrets)) &&
       typeof request.command === 'string' &&
       request.command.trim().length > 0 &&
       Buffer.from(request.command).toString('utf8') === request.command &&
@@ -2442,6 +2489,19 @@ export function isValidBridgeWorkspaceToolCapabilities(
       capabilities.commandFeatures[0] !== 'detached')
   ) {
     return false;
+  }
+
+  if (capabilities.commandSecrets !== undefined) {
+    const secrets = capabilities.commandSecrets;
+    if (
+      typeof secrets !== 'object' ||
+      secrets === null ||
+      !('version' in secrets && secrets.version === 1) ||
+      !('publicKey' in secrets && isCommandSecretsPublicKey(secrets.publicKey)) ||
+      !capabilities.operations.includes('execute_command')
+    ) {
+      return false;
+    }
   }
 
   if (

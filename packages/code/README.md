@@ -1292,6 +1292,57 @@ be upgraded first.
   the receipt left if it is quarantined, expire with the request's outcome instead
   of waiting for a reset.
 
+#### Command secrets
+
+An `execute_command` request can carry `secrets`: named values the command may
+use without reading them. The command finds a placeholder in the environment
+variable of that name. When a request of the command goes to one of the secret's
+hosts, the sandbox's proxy on the worker's machine puts the value into its
+headers in place of the placeholder.
+
+```sh
+curl -H "Authorization: Bearer $SHOP_KEY" https://api.example.com/orders
+```
+
+The caller seals the values for one worker process and one command with
+`sealCommandSecrets` from `@librechat/code/secrets`. The worker makes a new key
+pair at each start, keeps the private half in memory and announces the public
+half as `commandSecrets.publicKey` in its capabilities, which the worker status
+returns. Code API stores and forwards the sealed form only.
+
+- A sealed form is valid for one worker start, one request and exactly its
+  command, working directory, workspace and lane, until its expiry of at most 24
+  hours. Anything else is refused with `SECRETS_UNAVAILABLE` before the command
+  starts, and the worktree is not quarantined. After a worker restart, read the
+  new key from the status and seal again under a new request ID.
+- A name has capital letters, digits and `_`. Names that the worker, the shell,
+  the proxy, certificates or a program loader use are refused, such as `PATH`,
+  `HTTPS_PROXY`, `LD_PRELOAD` or any that starts with `GIT_`, `GH_` or
+  `LIBRECHAT_CODE_`.
+- Each secret names its hosts exactly: no wildcard, port, IP address or local
+  name. A host here does not open the network: the worker's own domain and
+  command policy decides what a command can reach.
+- A value is 8 to 8,192 printable ASCII characters. It is sent in headers only.
+  It is replaced by `[secret]` where it appears in the command's output, as it is
+  or escaped for JSON or a URL.
+- An executor starts its sandbox session again whenever the set of secrets
+  changes, also from some to none. Commands with the same set follow each other
+  without that. A detached command has an executor of its own.
+- While a command has secrets, the sandbox's proxy ends TLS, as it does for
+  GitHub sign-in. Programs find its certificate through the usual variables, such
+  as `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS`. Apple's own Python 3.9 does not
+  read `SSL_CERT_FILE`: pass the file to `ssl.create_default_context(cafile=...)`
+  there or use another Python.
+- Programmatic executions carry no secrets: the variables are not set there.
+
+The feature is on by default for native-srt commands on Linux and macOS. It is
+not available with a Docker or custom endpoint sandbox or on native Windows. Set
+`CODEAPI_BRIDGE_COMMAND_SECRETS=false` on every Code API replica, or start the
+worker with `--no-command-secrets` (`LIBRECHAT_CODE_COMMAND_SECRETS=false`), to
+opt out. A worker announces its key only to a Code API that offers the feature,
+and a request with `secrets` for a worker without a key is refused, so either
+side can be upgraded first.
+
 `LIBRECHAT_CODE_WORKSPACE_LEASE_SLOTS` is the equivalent worker setting. Both
 ceilings must be integers from 1 to 8; the lower ceiling wins. An older Code API
 without the negotiation receipt keeps the worker on the serial protocol. Deploy
