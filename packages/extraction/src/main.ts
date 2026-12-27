@@ -6,7 +6,7 @@ import { RestrictedBackend } from './backend.js';
 import { extractionServer } from './server.js';
 
 const root = join(import.meta.dirname, '..');
-const jobs = process.env.EXTRACTION_JOBS_DIR ?? '/jobs';
+const jobs = process.env.EXTRACTION_JOBS_DIR || '/jobs';
 
 try {
     const address = endpoint();

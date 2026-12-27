@@ -132,6 +132,8 @@ test('endpoint defaults and deployment overrides are bounded literal IP addresse
         delete process.env.EXTRACTION_HOST;
         delete process.env.EXTRACTION_PORT;
         assert.deepEqual(endpoint(), { host: '0.0.0.0', port: 8000 });
+        process.env.EXTRACTION_HOST = process.env.EXTRACTION_PORT = '';
+        assert.deepEqual(endpoint(), { host: '0.0.0.0', port: 8000 });
         process.env.EXTRACTION_HOST = '::';
         process.env.EXTRACTION_PORT = '9000';
         assert.deepEqual(endpoint(), { host: '::', port: 9000 });

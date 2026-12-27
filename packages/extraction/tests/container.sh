@@ -35,7 +35,8 @@ for id in "${ids[@]}"; do
     and (.HostConfig.Tmpfs["/jobs"] | contains("noexec,nosuid,nodev,size=256m"))' >/dev/null
   docker exec "$id" /opt/extraction/native/gateway node dist/health.js
 done
-"${compose[@]}" logs extraction | grep -m1 'Extraction service ready'
+log=$("${compose[@]}" logs extraction)
+grep 'Extraction service ready: Landlock' <<<"$log"
 printf 'Shipped mounts, network, limits and security options verified\n'
 
 # The token stays the same when the project starts again, and any user of a client can read it.
@@ -63,9 +64,13 @@ docker run "${service[@]}" "$image" /tests/block landlock node /tests/isolation.
 fallback="extraction-fallback-$run_id"
 docker run -d --name "$fallback" "${service[@]/#none/$network}" "$image" /tests/block landlock node dist/main.js >/dev/null
 trap 'docker rm -f "$fallback" >/dev/null 2>&1 || true; cleanup' EXIT
-docker run "${hardened[@]}" --network "$network" --mount "$tokens" -e EXTRACTION_HOST="$fallback" "$image" \
-  sh -c 'until node dist/health.js; do sleep 0.2; done; node /tests/client.mjs'
-docker logs "$fallback" 2>&1 | grep 'one file at a time'
+for _ in $(seq 60); do
+  docker exec "$fallback" /opt/extraction/native/gateway node dist/health.js && break
+  sleep 0.5
+done
+docker run "${hardened[@]}" --network "$network" --mount "$tokens" -e EXTRACTION_HOST="$fallback" "$image" node /tests/client.mjs
+log=$(docker logs "$fallback" 2>&1)
+grep 'one file at a time' <<<"$log"
 docker rm -f "$fallback" >/dev/null
 
 # The service does not start when what was asked for is missing.

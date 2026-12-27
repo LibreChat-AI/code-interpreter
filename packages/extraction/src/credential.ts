@@ -4,11 +4,11 @@ import { createHash } from 'node:crypto';
 
 /** Read by the clients of the service, never by the service. */
 export const tokenFile = () =>
-    process.env.EXTRACTION_TOKEN_FILE ?? '/run/extraction/token';
+    process.env.EXTRACTION_TOKEN_FILE || '/run/extraction/token';
 
 /** Read by the service: the SHA-256 of the token, which is enough to recognize it. */
 export const verifierFile = () =>
-    process.env.EXTRACTION_VERIFIER_FILE ??
+    process.env.EXTRACTION_VERIFIER_FILE ||
     '/run/extraction-verifier/token.sha256';
 
 export const digest = (token: string) =>

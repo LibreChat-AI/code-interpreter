@@ -192,19 +192,18 @@ export class RestrictedBackend implements Backend {
 
     /** Empties the places a job may have written to, once no job runs. */
     private async clear(): Promise<void> {
-        const places = this.runtime.container
-            ? [this.runtime.jobs, '/dev/shm']
-            : [this.runtime.jobs];
-        for (const place of places)
+        const { jobs, container } = this.runtime;
+        // Without Landlock a job is not limited to its own directory.
+        const everywhere = container && !this.landlock;
+        for (const place of everywhere ? [jobs, '/dev/shm'] : [jobs])
             for (const name of await readdir(place))
-                if (this.runtime.container || name.startsWith(PREFIX))
+                if (everywhere || name.startsWith(PREFIX))
                     await remove(join(place, name));
     }
 
     async cleanup(job: string): Promise<void> {
         try {
             await remove(job);
-            // Without Landlock the job could write next to its own directory as well.
             if (!this.landlock) await this.clear();
         } catch {
             this.healthy = false;

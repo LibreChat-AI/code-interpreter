@@ -35,7 +35,7 @@ The service must be the first process of its container, so do not add
 | `EXTRACTION_VERIFIER_FILE` | `/run/extraction-verifier/token.sha256` | |
 | `EXTRACTION_JOBS_DIR` | `/jobs` | An empty directory for the files being read. |
 
-Up to 16 more files wait for a turn, each at most 30 seconds. They wait in
+Up to 64 more files wait for a turn, each at most 30 seconds. They wait in
 their connection and not on the disk.
 
 On a kernel without [Landlock](https://docs.kernel.org/userspace-api/landlock.html)

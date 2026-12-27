@@ -148,7 +148,7 @@ export function extractionServer(
         concurrency,
         deadlineMs,
         isolation,
-        waiting = 16,
+        waiting = 64,
         waitMs = 30_000,
     }: ServerOptions
 ): Server {
