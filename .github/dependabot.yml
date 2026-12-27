@@ -1,0 +1,10 @@
+version: 2
+updates:
+  # The document program of the extraction service. A new version of it reaches
+  # the published image with the merge of this update.
+  - package-ecosystem: npm
+    directory: /packages/extraction
+    schedule:
+      interval: daily
+    allow:
+      - dependency-name: '@librechat/documents'
