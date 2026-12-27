@@ -52,6 +52,9 @@ It says so when it starts and in `/v1/capabilities`.
 | `POST /v1/preview` | `{ html }`, a complete page. |
 | `POST /v1/pdf-page-count` | `{ pages }` |
 
+In a Docker network that is internal, like the one in the Compose file, clients
+must look up the IPv4 address of the service only.
+
 A `POST` sends the file as its body, with these headers:
 
 ```

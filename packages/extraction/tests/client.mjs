@@ -21,6 +21,8 @@ function send(path, format, bytes, headers = {}) {
                 host,
                 port,
                 path,
+                // An internal Docker network has no answer for IPv6 addresses.
+                family: 4,
                 method: bytes ? 'POST' : 'GET',
                 headers: {
                     Authorization: `Bearer ${token}`,
