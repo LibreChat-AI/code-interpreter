@@ -45,7 +45,7 @@ as_account chmod 775 "$home/.local"
 
 # Before the tools are there, setup must stop without pairing and say what to run.
 setup() {
-  printf 'one-time-code-0123456789' | as_account "$lc" setup --non-interactive --code-stdin --access run \
+  printf 'one-time-code-0123456789' | as_account "$lc" setup --no-telemetry --non-interactive --code-stdin --access run \
     --url http://127.0.0.1:9/v1 --worker-id absent --default-workspace 2>&1 || true
 }
 for attempt in 1 2 3 4; do

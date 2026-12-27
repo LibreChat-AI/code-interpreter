@@ -231,6 +231,7 @@ export async function profileRunConfiguration(
       key.startsWith('LIBRECHAT_CODE_') &&
       key !== 'LIBRECHAT_CODE_PROFILE_FILE' &&
       key !== 'LIBRECHAT_CODE_REPOSITORY_INSTRUCTIONS' &&
+      key !== 'LIBRECHAT_CODE_TELEMETRY' &&
       value?.trim(),
   );
   if (legacyConfiguration) {

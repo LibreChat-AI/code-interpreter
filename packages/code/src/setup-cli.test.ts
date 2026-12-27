@@ -22,6 +22,7 @@ async function fixture(t: TestContext) {
       ),
     ),
     HOME: home,
+    DO_NOT_TRACK: '1',
   };
   const profilePath = join(
     home,
