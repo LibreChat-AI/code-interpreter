@@ -277,6 +277,7 @@ function sandboxManager() {
       return { warnings: [], errors: [] };
     },
     async initialize() {},
+    getSentinelRegistry: () => ({ sentinelsForHost: () => [] }),
     async wrapWithSandboxArgv(command: string) {
       return { argv: ['/bin/bash', '-c', command], env: { PATH: process.env.PATH } };
     },

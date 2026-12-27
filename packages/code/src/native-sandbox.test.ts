@@ -168,6 +168,7 @@ function fakeManager(
       if (options.initializeError) throw options.initializeError;
     },
     updateConfig(value: SandboxRuntimeConfig) { config = value; },
+    getSentinelRegistry: () => ({ sentinelsForHost: () => [] }),
         async wrapWithSandboxArgv(
             command: string,
             _binShell?: string,
