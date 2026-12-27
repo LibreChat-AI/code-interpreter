@@ -1,397 +1,395 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readdir } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { request } from 'node:http';
+import { once } from 'node:events';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { once } from 'node:events';
 import { test } from 'node:test';
-import { extractionServer } from './server.js';
-import { ExtractionError, policy } from './protocol.js';
+import type { TestContext } from 'node:test';
 import type { Backend } from './backend.js';
+import { ExtractionError, limits, operations } from './protocol.js';
+import type { Content, Request } from './protocol.js';
+import { extractionServer } from './server.js';
+import type { ServerOptions } from './server.js';
 
-async function fixture(deadline = 500) {
+const TOKEN = 'a'.repeat(64);
+const BODY = 'test';
+const sha256 = (text: string) =>
+    createHash('sha256').update(text).digest('hex');
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+const text: Content = {
+    textBytes: 1,
+    segments: [{ kind: 'page', index: 1, text: 'a' }],
+};
+
+async function fixture(t: TestContext, options: Partial<ServerOptions> = {}) {
     const root = await mkdtemp(join(tmpdir(), 'extraction-test-'));
     const events: string[] = [];
+    const requests: Request[] = [];
     const backend: Backend = {
         healthy: true,
         create: async () => {
             events.push('create');
             return mkdtemp(join(root, 'job-'));
         },
-        run: async () => {
+        run: async (job, request) => {
             events.push('run');
-            return Buffer.from('{"segments":[]}');
+            requests.push(request);
+            assert.equal(await readFile(join(job, 'input'), 'utf8'), BODY);
+            return text;
         },
         cleanup: async job => {
             events.push('cleanup');
             await rm(job, { recursive: true });
         },
     };
-    const server = extractionServer(backend, 'a'.repeat(64), deadline);
+    const server = extractionServer(backend, {
+        verifier: sha256(TOKEN),
+        concurrency: 2,
+        deadlineMs: 2000,
+        isolation: { landlock: 7 },
+        ...options,
+    });
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
-    const port = (server.address() as import('node:net').AddressInfo).port;
-    return {
-        backend,
-        events,
-        root,
-        port,
-        server,
-        close: async () => {
-            server.closeAllConnections();
-            await new Promise<void>(resolve => server.close(() => resolve()));
-            await rm(root, { recursive: true, force: true });
-        },
-    };
+    const address = server.address();
+    assert.ok(typeof address === 'object' && address);
+    t.after(async () => {
+        server.closeAllConnections();
+        await new Promise<void>(resolve => server.close(() => resolve()));
+        await rm(root, { recursive: true, force: true });
+    });
+    return { backend, events, requests, root, port: address.port };
 }
 const headers = {
-    Authorization: `Bearer ${'a'.repeat(64)}`,
+    Authorization: `Bearer ${TOKEN}`,
     'Content-Type': 'application/octet-stream',
-    'Content-Length': '4',
+    'Content-Length': String(BODY.length),
     'X-Extraction-Version': '1',
     'X-Extraction-Format': 'pdf',
 };
-async function send(port: number, overrides = {}, path = '/v1/extract-text') {
-    return new Promise<{ status: number; body: string }>((resolve, reject) => {
-        const req = request(
-            {
-                host: '127.0.0.1',
-                port,
-                path,
-                method: path.endsWith('/capabilities') ? 'GET' : 'POST',
-                headers: Object.fromEntries(
-                    Object.entries({ ...headers, ...overrides }).filter(
-                        ([, value]) => value !== undefined
-                    )
-                ),
-            },
-            res => {
-                let body = '';
-                res.on('data', bytes => {
-                    body += bytes;
-                });
-                res.on('end', () => resolve({ status: res.statusCode!, body }));
-            }
-        );
-        req.on('error', reject);
-        req.end('test');
+interface Options {
+    path?: string;
+    method?: string;
+    body?: string;
+    headers?: Record<string, string | string[] | undefined>;
+}
+function open(port: number, { path, method, ...options }: Options = {}) {
+    return request({
+        host: '127.0.0.1',
+        port,
+        path: path ?? '/v1/extract-text',
+        method: method ?? 'POST',
+        headers: Object.fromEntries(
+            Object.entries({ ...headers, ...options.headers }).filter(
+                ([, value]) => value !== undefined
+            )
+        ),
     });
 }
-test('binary upload executes once and cleanup completes before success', async () => {
-    const f = await fixture();
-    try {
-        assert.equal((await send(f.port)).status, 200);
-        assert.deepEqual(f.events, ['create', 'run', 'cleanup']);
-        assert.deepEqual(await readdir(f.root), []);
-    } finally {
-        await f.close();
-    }
+function send(port: number, options: Options = {}) {
+    return new Promise<{ status?: number; body: any }>((resolve, reject) => {
+        const req = open(port, options);
+        req.on('error', reject);
+        req.on('response', res => {
+            let body = '';
+            res.on('data', bytes => (body += bytes));
+            res.on('end', () =>
+                resolve({ status: res.statusCode, body: JSON.parse(body) })
+            );
+        });
+        req.end(options.method === 'GET' ? undefined : options.body ?? BODY);
+    });
+}
+const refused = async (
+    port: number,
+    options: Options,
+    status: number,
+    code: string
+) =>
+    assert.deepEqual(
+        await send(port, options),
+        { status, body: { error: { code } } },
+        JSON.stringify(options)
+    );
+/** Never ends by itself, as a parser that hangs. */
+const hang = (_job: string, _request: Request, signal: AbortSignal) =>
+    new Promise<Content>((_, reject) =>
+        signal.addEventListener('abort', () => reject(signal.reason), {
+            once: true,
+        })
+    );
+
+test('reads a file once and answers when its directory is gone', async t => {
+    const f = await fixture(t);
+    const { status, body } = await send(f.port);
+    assert.equal(status, 200);
+    assert.deepEqual(body, {
+        version: 1,
+        operation: 'document.extract-text',
+        format: 'pdf',
+        inputSha256: sha256(BODY),
+        ...text,
+    });
+    assert.deepEqual(f.events, ['create', 'run', 'cleanup']);
+    assert.deepEqual(await readdir(f.root), []);
 });
-test('closed parameters and declared input limit are rejected before admission', async () => {
-    const f = await fixture();
-    try {
-        for (const changes of [
-            { 'X-Extraction-Format': 'xls' },
-            { 'X-Extraction-Version': '2' },
-            { 'X-Extraction-Url': 'https://example.com' },
-            { 'Content-Type': 'text/plain' },
-        ]) {
-            assert.equal((await send(f.port, changes)).status, 400);
+
+test('hands each operation its format and the options of a preview', async t => {
+    const f = await fixture(t);
+    for (const [path, { formats, operation }] of Object.entries(operations))
+        for (const format of formats) {
+            const response = await send(f.port, {
+                path,
+                headers: { 'X-Extraction-Format': format },
+            });
+            assert.equal(response.body.operation, operation);
+            assert.deepEqual(f.requests.at(-1), { path, format });
         }
-        assert.equal(
-            (await send(f.port, {}, '/v1/extract-text?path=x')).status,
-            404
-        );
-        assert.equal(
-            (
-                await send(f.port, {
-                    'Content-Length': String(policy.inputBytes + 1),
-                })
-            ).status,
-            413
-        );
-        assert.equal(f.events.length, 0);
-    } finally {
-        await f.close();
+    await send(f.port, {
+        path: '/v1/preview',
+        headers: {
+            'X-Extraction-Format': 'pptx',
+            'X-Extraction-Offline': '1',
+            'X-Extraction-Metafile-Limits': '{"maxRecords":10}',
+        },
+    });
+    assert.deepEqual(f.requests.at(-1), {
+        path: '/v1/preview',
+        format: 'pptx',
+        offline: true,
+        metafileLimits: { maxRecords: 10 },
+    });
+});
+
+test('refuses requests it does not know before it reads them', async t => {
+    const f = await fixture(t);
+    const preview = (name: string, value: string): Options => ({
+        path: '/v1/preview',
+        headers: { 'X-Extraction-Format': 'pptx', [name]: value },
+    });
+    const invalid: Options[] = [
+        { headers: { 'X-Extraction-Format': 'csv' } },
+        { headers: { 'X-Extraction-Format': undefined } },
+        { headers: { 'X-Extraction-Format': ['pdf', 'pdf'] } },
+        { headers: { 'X-Extraction-Version': '2' } },
+        { headers: { 'X-Extraction-Url': 'https://example.com' } },
+        { headers: { 'X-Extraction-Offline': '1' } },
+        { headers: { 'Content-Type': 'text/plain' } },
+        { path: '/v1/preview' },
+        {
+            path: '/v1/pdf-page-count',
+            headers: { 'X-Extraction-Format': 'docx' },
+        },
+        preview('X-Extraction-Offline', 'yes'),
+        ...['x', '[]', 'null', '{"a":-1}', '{"a":"1"}', '{"a b":1}'].map(
+            value => preview('X-Extraction-Metafile-Limits', value)
+        ),
+    ];
+    for (const options of invalid)
+        await refused(f.port, options, 400, 'INVALID_REQUEST');
+    for (const path of ['/v1/extract-text?path=x', '/v1/exec', '/toString'])
+        await refused(f.port, { path }, 404, 'INVALID_REQUEST');
+    for (const [path, { inputBytes, formats }] of Object.entries(operations)) {
+        const large = {
+            path,
+            headers: {
+                'X-Extraction-Format': formats[0],
+                'Content-Length': String(inputBytes + 1),
+            },
+            body: 'x'.repeat(inputBytes + 1),
+        };
+        await refused(f.port, large, 413, 'INPUT_LIMIT');
+    }
+    assert.deepEqual(f.events, []);
+});
+
+test('asks for the token before anything else', async t => {
+    const f = await fixture(t);
+    f.backend.healthy = false;
+    for (const Authorization of [
+        undefined,
+        '',
+        `Bearer ${'b'.repeat(64)}`,
+        `Bearer ${'A'.repeat(64)}`,
+        `Bearer ${sha256(TOKEN)}`,
+        [headers.Authorization, headers.Authorization],
+    ])
+        for (const path of ['/v1/capabilities', '/v1/extract-text', '/x'])
+            await refused(
+                f.port,
+                { path, headers: { Authorization } },
+                401,
+                'UNAUTHORIZED'
+            );
+    assert.deepEqual(f.events, []);
+});
+
+test('says whether it is healthy without a token, and what it can do with one', async t => {
+    const f = await fixture(t);
+    const health: Options = {
+        method: 'GET',
+        path: '/v1/health',
+        headers: { Authorization: undefined },
+    };
+    assert.deepEqual(await send(f.port, health), {
+        status: 200,
+        body: { healthy: true },
+    });
+    const { body } = await send(f.port, {
+        method: 'GET',
+        path: '/v1/capabilities',
+    });
+    assert.equal(body.limits.concurrency, 2);
+    assert.deepEqual(body.isolation, { landlock: 7 });
+    assert.deepEqual(body.operations['document.pdf-page-count'], {
+        path: '/v1/pdf-page-count',
+        formats: ['pdf'],
+        inputBytes: 32 * 1024 * 1024,
+    });
+    f.backend.healthy = false;
+    assert.equal((await send(f.port, health)).status, 503);
+    await refused(f.port, {}, 503, 'UNAVAILABLE');
+});
+
+test('answers failures of a file with their code after the cleanup', async t => {
+    const f = await fixture(t);
+    for (const [error, status, code] of [
+        [new ExtractionError('ENCRYPTED_DOCUMENT'), 422, 'ENCRYPTED_DOCUMENT'],
+        [new ExtractionError('RESOURCE_LIMIT'), 422, 'RESOURCE_LIMIT'],
+        [new ExtractionError('STRUCTURE_LIMIT'), 413, 'STRUCTURE_LIMIT'],
+        [new Error('/jobs/secret'), 503, 'UNAVAILABLE'],
+    ] as const) {
+        f.backend.run = async () => {
+            throw error;
+        };
+        await refused(f.port, {}, status, code);
+        assert.equal(f.events.at(-1), 'cleanup');
+        assert.deepEqual(await readdir(f.root), []);
     }
 });
-test('cleanup failure suppresses success and quarantines backend', async () => {
-    const f = await fixture();
+
+test('a failed cleanup hides the result and stops the service', async t => {
+    const f = await fixture(t);
     f.backend.cleanup = async () => {
         f.backend.healthy = false;
         throw new ExtractionError('UNAVAILABLE');
     };
-    try {
-        assert.equal((await send(f.port)).status, 503);
-        assert.equal((await send(f.port)).status, 503);
-        assert.equal(f.events.filter(e => e === 'run').length, 1);
-    } finally {
-        await f.close();
-    }
+    await refused(f.port, {}, 503, 'UNAVAILABLE');
+    await refused(f.port, {}, 503, 'UNAVAILABLE');
+    assert.equal(f.events.filter(event => event === 'run').length, 1);
 });
-test('deadline aborts execution and waits for its close before cleanup', async () => {
-    const f = await fixture(50);
-    f.backend.run = async (_job, _format, _digest, signal) => {
-        await new Promise<void>(resolve =>
-            signal.addEventListener(
-                'abort',
-                () => {
-                    setTimeout(() => {
-                        f.events.push('closed');
-                        resolve();
-                    }, 15);
-                },
-                { once: true }
-            )
-        );
-        signal.throwIfAborted();
-        return Buffer.alloc(0);
-    };
-    try {
-        assert.equal((await send(f.port)).status, 504);
-        assert.deepEqual(f.events, ['create', 'closed', 'cleanup']);
-    } finally {
-        await f.close();
-    }
+
+test('ends a job at its deadline and cleans up after its end', async t => {
+    const f = await fixture(t, { deadlineMs: 50 });
+    f.backend.run = (...args) =>
+        hang(...args).catch(async error => {
+            await sleep(15);
+            f.events.push('ended');
+            throw error;
+        });
+    await refused(f.port, {}, 504, 'DEADLINE');
+    assert.deepEqual(f.events, ['create', 'ended', 'cleanup']);
 });
-test('upload disconnect and stalled upload both release scratch and admission', async () => {
-    const f = await fixture(60);
-    try {
-        for (const disconnect of [true, false]) {
-            const req = request({
-                host: '127.0.0.1',
-                port: f.port,
-                path: '/v1/extract-text',
-                method: 'POST',
-                headers,
+
+test('ends a job when its client goes away', async t => {
+    const f = await fixture(t);
+    const ended = new Promise<unknown>(resolve => {
+        f.backend.run = (...args) =>
+            hang(...args).catch(error => {
+                resolve(error.code);
+                throw error;
             });
-            req.on('error', () => {});
-            req.flushHeaders();
-            req.write('t');
-            await new Promise(resolve => setTimeout(resolve, 20));
-            if (disconnect) req.destroy();
-            await new Promise(resolve => setTimeout(resolve, 80));
-            assert.deepEqual(await readdir(f.root), []);
-        }
-        assert.equal(f.events.includes('run'), false);
-        assert.equal((await send(f.port)).status, 200);
-    } finally {
-        await f.close();
-    }
-});
-test('two active jobs bound concurrency without a queue', async () => {
-    const f = await fixture(200);
-    let active = 0;
-    f.backend.run = async (_job, _format, _digest, signal) => {
-        active++;
-        await new Promise<void>(resolve =>
-            signal.addEventListener('abort', () => resolve(), { once: true })
-        );
-        signal.throwIfAborted();
-        return Buffer.alloc(0);
-    };
-    try {
-        const a = send(f.port),
-            b = send(f.port);
-        while (active !== 2)
-            await new Promise(resolve => setTimeout(resolve, 5));
-        assert.equal((await send(f.port)).status, 429);
-        assert.equal((await a).status, 504);
-        assert.equal((await b).status, 504);
-    } finally {
-        await f.close();
-    }
-});
-test('deadline closes stalled output readers while keeping their slots admitted', async () => {
-    const f = await fixture(250);
-    f.backend.run = async () => Buffer.alloc(policy.resultBytes, 'a');
-    const clients = [0, 1].map(() => {
-        const req = request(
-            {
-                host: '127.0.0.1',
-                port: f.port,
-                path: '/v1/extract-text',
-                method: 'POST',
-                headers,
-            },
-            res => {
-                res.pause();
-                res.on('error', () => {});
-            }
-        );
-        req.on('error', () => {});
-        req.end('test');
-        return req;
     });
-    try {
-        while (f.events.filter(e => e === 'cleanup').length !== 2)
-            await new Promise(resolve => setTimeout(resolve, 5));
-        assert.equal((await send(f.port)).status, 429);
-        await new Promise(resolve => setTimeout(resolve, 300));
-        f.backend.run = async () => Buffer.from('{}');
-        assert.equal((await send(f.port)).status, 200);
-    } finally {
-        clients.forEach(client => client.destroy());
-        await f.close();
-    }
-});
-test('duplicate extraction control headers are rejected before worker creation', async () => {
-    const f = await fixture();
-    try {
-        assert.equal(
-            (
-                await send(f.port, {
-                    'X-Extraction-Format': ['pdf', 'pdf'],
-                })
-            ).status,
-            400
-        );
-        assert.equal(f.events.length, 0);
-    } finally {
-        await f.close();
-    }
+    const req = open(f.port);
+    req.on('error', () => {});
+    req.end(BODY);
+    while (!f.events.includes('create')) await sleep(5);
+    await sleep(20);
+    req.destroy();
+    assert.equal(await ended, 'CANCELLED');
 });
 
-test('unsupported document content returns a safe failure after cleanup', async () => {
-    const f = await fixture();
+test('an upload that stops or stalls frees its turn', async t => {
+    const f = await fixture(t, { concurrency: 1, deadlineMs: 100 });
+    for (const stop of [true, false]) {
+        const req = open(f.port);
+        req.on('error', () => {});
+        req.write('t');
+        await sleep(30);
+        if (stop) req.destroy();
+        await sleep(120);
+        assert.deepEqual(await readdir(f.root), []);
+    }
+    assert.equal(f.events.includes('run'), false);
+    assert.equal((await send(f.port)).status, 200);
+});
+
+test('ten files at once all get their turn, two at a time', async t => {
+    const f = await fixture(t);
+    let active = 0;
+    let most = 0;
     f.backend.run = async () => {
-        throw new ExtractionError('UNSUPPORTED_CONTENT');
+        most = Math.max(most, ++active);
+        await sleep(20);
+        active--;
+        return text;
     };
-    try {
-        const response = await send(f.port);
-        assert.equal(response.status, 422);
-        assert.deepEqual(JSON.parse(response.body), {
-            error: { code: 'UNSUPPORTED_CONTENT' },
-        });
-        assert.deepEqual(f.events, ['create', 'cleanup']);
-        assert.deepEqual(await readdir(f.root), []);
-    } finally {
-        await f.close();
-    }
+    const all = await Promise.all(
+        Array.from({ length: 10 }, () => send(f.port))
+    );
+    assert.ok(all.every(({ status }) => status === 200));
+    assert.equal(most, 2);
 });
 
-test('authentication fails before validation, health checks or admission', async () => {
-    const f = await fixture();
-    f.backend.healthy = false;
-    try {
-        for (const authorization of [
-            undefined,
-            '',
-            `Bearer ${'b'.repeat(64)}`,
-            `Bearer ${'A'.repeat(64)}`,
-            [`Bearer ${'a'.repeat(64)}`, `Bearer ${'a'.repeat(64)}`],
-        ]) {
-            for (const path of ['/v1/capabilities', '/v1/extract-text']) {
-                const response = await send(
-                    f.port,
-                    {
-                        Authorization: authorization,
-                        'X-Extraction-Format': 'invalid',
-                    },
-                    path
-                );
-                assert.equal(response.status, 401);
-                assert.deepEqual(JSON.parse(response.body), {
-                    error: { code: 'UNAUTHORIZED' },
-                });
-            }
-        }
-        assert.deepEqual(f.events, []);
-        const response = await new Promise<number>((resolve, reject) => {
-            const req = request(
-                {
-                    host: '127.0.0.1',
-                    port: f.port,
-                    path: '/v1/capabilities',
-                    headers: { Authorization: headers.Authorization },
-                },
-                res => {
-                    res.resume();
-                    res.on('end', () => resolve(res.statusCode!));
-                }
-            );
-            req.on('error', reject);
-            req.end();
-        });
-        assert.equal(response, 503);
-    } finally {
-        await f.close();
-    }
+test('a file that waits is not on the disk, and too many are refused', async t => {
+    const f = await fixture(t, { concurrency: 1, waiting: 1, waitMs: 60 });
+    f.backend.run = hang;
+    const first = open(f.port);
+    first.on('error', () => {});
+    first.end(BODY);
+    while (!f.events.includes('create')) await sleep(5);
+    // Larger than what the connection holds, to see that the answer still arrives.
+    const body = 'x'.repeat(8 * 1024 * 1024);
+    const large = { body, headers: { 'Content-Length': String(body.length) } };
+    await Promise.all([
+        refused(f.port, large, 429, 'BUSY'),
+        refused(f.port, large, 429, 'BUSY'),
+    ]);
+    assert.equal((await readdir(f.root)).length, 1);
+    first.destroy();
 });
 
-test('unauthenticated expectations and stalled bodies close without admission', async () => {
-    const f = await fixture();
-    try {
-        for (const expectation of [undefined, '100-continue', 'unsupported']) {
-            await new Promise<void>((resolve, reject) => {
-                const req = request(
-                    {
-                        host: '127.0.0.1',
-                        port: f.port,
-                        method: 'POST',
-                        path: '/v1/extract-text',
-                        headers: {
-                            'Content-Length': '1000',
-                            ...(expectation ? { Expect: expectation } : {}),
-                        },
-                    },
-                    res => {
-                        assert.equal(res.statusCode, 401);
-                        assert.equal(res.headers.connection, 'close');
-                        res.resume();
-                        res.once('end', resolve);
-                    }
-                );
-                req.on('error', reject);
-                req.flushHeaders();
-            });
-        }
-        assert.deepEqual(f.events, []);
-    } finally {
-        await f.close();
-    }
+test('a client that does not read its answer keeps its turn until the deadline', async t => {
+    const f = await fixture(t, { concurrency: 1, deadlineMs: 300, waiting: 0 });
+    f.backend.run = async () => ({ html: 'a'.repeat(limits.textBytes) });
+    const slow = open(f.port);
+    slow.on('error', () => {});
+    slow.on('response', res => res.pause().on('error', () => {}));
+    slow.end(BODY);
+    while (!f.events.includes('cleanup')) await sleep(5);
+    await refused(f.port, {}, 429, 'BUSY');
+    await sleep(350);
+    f.backend.run = async () => text;
+    assert.equal((await send(f.port)).status, 200);
+    slow.destroy();
 });
 
-test('uses the guarded backend counting mode only for authenticated PDF requests', async () => {
-    const f = await fixture();
-    try {
-        const path = '/v1/pdf-page-count';
-        const legacyCaps = await send(f.port, {}, '/v1/capabilities');
-        const countCaps = await send(f.port, {}, `${path}/capabilities`);
-        assert.equal(legacyCaps.status, 200);
-        assert.deepEqual(Object.keys(JSON.parse(legacyCaps.body)).sort(), [
-            'formats',
-            'limitations',
-            'limits',
-            'operation',
-            'structure',
-            'version',
-        ]);
-        assert.equal(countCaps.status, 200);
-        assert.equal(
-            JSON.parse(countCaps.body).operation,
-            'document.pdf-page-count'
-        );
-        assert.equal(
-            (await send(f.port, { Authorization: undefined }, path)).status,
-            401
-        );
-        assert.equal(
-            (await send(f.port, { 'X-Extraction-Format': 'docx' }, path))
-                .status,
-            400
-        );
-        assert.deepEqual(f.events, []);
-        f.backend.run = async (_job, format, _digest, _signal, countPages) => {
-            assert.equal(format, 'pdf');
-            assert.equal(countPages, true);
-            f.events.push('count');
-            return Buffer.from('{"pages":601}');
-        };
-        assert.equal((await send(f.port, {}, path)).status, 200);
-        assert.deepEqual(f.events, ['create', 'count', 'cleanup']);
-        assert.deepEqual(await readdir(f.root), []);
-    } finally {
-        await f.close();
+test('answers expectations without waiting for a body', async t => {
+    const f = await fixture(t);
+    for (const [Expect, Authorization, status] of [
+        ['100-continue', undefined, 401],
+        ['unsupported', undefined, 401],
+        ['100-continue', headers.Authorization, 400],
+    ] as const) {
+        const req = open(f.port, { headers: { Expect, Authorization } });
+        req.on('error', () => {});
+        req.flushHeaders();
+        const [res] = await once(req, 'response');
+        assert.equal(res.statusCode, status);
+        assert.equal(res.headers.connection, 'close');
+        req.destroy();
     }
+    assert.deepEqual(f.events, []);
 });

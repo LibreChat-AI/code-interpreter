@@ -1,93 +1,106 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import {
-    pdfPageCount,
-    policy,
-    validatePdfPageCount,
-    validateResult,
-} from './protocol.js';
-const digest = 'a'.repeat(64);
-const value = (text = 'hello') => ({
-    version: 1,
-    operation: 'document.extract-text',
-    format: 'pdf',
-    inputSha256: digest,
-    textBytes: Buffer.byteLength(text),
-    segments: [{ kind: 'page', index: 1, text }],
-});
-const encode = (result: unknown) => Buffer.from(JSON.stringify(result));
-test('preserves ordered page segments and validates digest and byte count', () => {
-    const result = value();
-    assert.deepEqual(validateResult(encode(result), 'pdf', digest), result);
-    for (const changed of [
-        { ...result, inputSha256: 'b'.repeat(64) },
-        { ...result, textBytes: 4 },
-        { ...result, extra: true },
-        { ...result, format: 'docx' },
-        { ...result, segments: [{ kind: 'page', index: 0, text: 'hello' }] },
-        { ...result, segments: [{ kind: 'sheet', index: 1, text: 'hello' }] },
+import { limits, readResult } from './protocol.js';
+import type { Format, Path } from './protocol.js';
+
+const read = (
+    result: unknown,
+    path: Path = '/v1/extract-text',
+    format: Format = 'pdf'
+) => readResult(Buffer.from(JSON.stringify(result)), { path, format });
+const page = (index: number, text: string) => ({ kind: 'page', index, text });
+const pages = (...segments: unknown[]) => ({ ok: true, segments });
+
+test('takes over ordered pages and counts their bytes', () => {
+    assert.deepEqual(read(pages(page(1, 'a'), page(2, '\u00e4'))), {
+        textBytes: 3,
+        segments: [page(1, 'a'), page(2, '\u00e4')],
+    });
+    for (const result of [
+        pages(),
+        pages(page(2, 'a')),
+        pages(page(1, 'a'), page(1, 'b')),
+        pages({ kind: 'document', index: 1, text: 'a' }),
+        pages({ kind: 'page', index: 1, text: 1 }),
+        pages(null),
+        { ok: true },
+        { segments: [page(1, 'a')] },
+        [],
+        null,
+        'text',
     ])
-        assert.throws(() => validateResult(encode(changed), 'pdf', digest));
+        assert.throws(() => read(result), /INVALID_DOCUMENT/);
+    assert.throws(() => read(pages(page(1, ' '))), /EMPTY_OUTPUT/);
 });
-test('rejects malformed UTF-8, lone surrogates, emptiness and invalid JSON', () => {
-    for (const bytes of [
-        Buffer.from([0xff]),
-        Buffer.from('{'),
-        encode(value('\ud800')),
-        encode(value('  ')),
-        encode(null),
-    ]) {
-        assert.throws(() => validateResult(bytes, 'pdf', digest));
-    }
-});
-test('accepts exact text limit and rejects one byte more or oversized wire result', () => {
-    assert.equal(
-        validateResult(
-            encode(value('x'.repeat(policy.textBytes))),
-            'pdf',
-            digest
-        ).textBytes,
-        policy.textBytes
+
+test('takes over nothing the operation does not know', () => {
+    const segment = { kind: 'document', index: 1, text: 'a', extra: 'b' };
+    assert.deepEqual(
+        read({ ok: true, segments: [segment], extra: 'b' }, undefined, 'docx'),
+        {
+            textBytes: 1,
+            segments: [{ kind: 'document', index: 1, text: 'a' }],
+        }
     );
-    assert.throws(() =>
-        validateResult(
-            encode(value('x'.repeat(policy.textBytes + 1))),
-            'pdf',
-            digest
-        )
-    );
-    assert.throws(() =>
-        validateResult(Buffer.alloc(policy.resultBytes + 1), 'pdf', digest)
-    );
-});
-test('rejects excess pages and does not accept PDF pages as DOCX structure', () => {
-    const result = value();
-    result.segments = Array.from(
-        { length: policy.maxSegments + 1 },
-        (_, index) => ({ kind: 'page', index: index + 1, text: 'hello' })
-    );
-    assert.throws(() => validateResult(encode(result), 'pdf', digest));
-    assert.throws(() =>
-        validateResult(encode({ ...value(), format: 'docx' }), 'docx', digest)
+    assert.deepEqual(read({ ok: true, html: '<p>', pages: 1 }, '/v1/preview'), {
+        html: '<p>',
+    });
+    assert.throws(
+        () => read(pages(page(1, 'a')), '/v1/preview'),
+        /INVALID_DOCUMENT/
     );
 });
 
-test('validates a count-only PDF result independently of the extraction segment limit', () => {
-    const result = {
-        version: 1,
-        operation: pdfPageCount.operation,
-        inputSha256: digest,
-        pages: 601,
-    };
-    assert.doesNotThrow(() => validatePdfPageCount(encode(result), digest));
-    for (const changed of [
-        { ...result, pages: 0 },
-        { ...result, pages: 1.5 },
-        { ...result, inputSha256: 'b'.repeat(64) },
-        { ...result, extra: true },
+test('replaces text that is not valid Unicode, refuses bytes that are not UTF-8', () => {
+    assert.deepEqual(read(pages(page(1, 'a\ud800'))), {
+        textBytes: 4,
+        segments: [page(1, 'a\ufffd')],
+    });
+    for (const bytes of [
+        Buffer.from([0xff]),
+        Buffer.from('{'),
+        Buffer.alloc(0),
     ])
-        assert.throws(() => validatePdfPageCount(encode(changed), digest));
-    assert.throws(() =>
-        validatePdfPageCount(Buffer.alloc(pdfPageCount.resultBytes + 1), digest)
+        assert.throws(
+            () =>
+                readResult(bytes, { path: '/v1/extract-text', format: 'pdf' }),
+            /INVALID_DOCUMENT/
+        );
+});
+
+test('accepts the exact limits and nothing above', () => {
+    const text = 'x'.repeat(limits.textBytes);
+    assert.doesNotThrow(() => read(pages(page(1, text))));
+    assert.throws(() => read(pages(page(1, `${text}x`))), /OUTPUT_LIMIT/);
+    assert.throws(
+        () => read({ ok: true, html: `${text}x` }, '/v1/preview'),
+        /OUTPUT_LIMIT/
     );
+    const many = Array.from({ length: limits.maxSegments + 1 }, (_, i) =>
+        page(i + 1, 'a')
+    );
+    assert.throws(() => read(pages(...many)), /STRUCTURE_LIMIT/);
+    assert.doesNotThrow(() =>
+        read(pages(...many.slice(1).map((_, i) => page(i + 1, 'a'))))
+    );
+});
+
+test('counts pages', () => {
+    assert.deepEqual(read({ ok: true, pages: 601 }, '/v1/pdf-page-count'), {
+        pages: 601,
+    });
+    for (const count of [0, -1, 1.5, '1', null])
+        assert.throws(
+            () => read({ ok: true, pages: count }, '/v1/pdf-page-count'),
+            /INVALID_DOCUMENT/
+        );
+});
+
+test('passes on known errors only', () => {
+    assert.throws(
+        () => read({ ok: false, code: 'ENCRYPTED_DOCUMENT' }),
+        /ENCRYPTED_DOCUMENT/
+    );
+    for (const code of ['UNAVAILABLE', '<script>', undefined])
+        assert.throws(() => read({ ok: false, code }), /INVALID_DOCUMENT/);
 });

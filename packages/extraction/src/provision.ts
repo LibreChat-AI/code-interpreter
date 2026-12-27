@@ -1,17 +1,21 @@
 import { randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { link, lstat, open, unlink } from 'node:fs/promises';
+import { link, lstat, open, rename, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { readToken, tokenFile } from './credential.js';
+import { digest, readSecret, tokenFile, verifierFile } from './credential.js';
 
-export async function provision(path: string = tokenFile()): Promise<void> {
-    try {
-        await readToken(path);
-        return;
-    } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
+const isMissing = (error: unknown) =>
+    error instanceof Error && 'code' in error && error.code === 'ENOENT';
+const exists = (error: unknown) =>
+    error instanceof Error && 'code' in error && error.code === 'EEXIST';
+
+/** Writes a complete file under a temporary name and hands it to `publish`. */
+async function write(
+    path: string,
+    content: string,
+    publish: (temporary: string) => Promise<void>
+): Promise<void> {
     const directory = dirname(path);
     const stat = await lstat(directory);
     if (!stat.isDirectory() || (stat.mode & 0o777) !== 0o755)
@@ -30,33 +34,54 @@ export async function provision(path: string = tokenFile()): Promise<void> {
     );
     try {
         try {
-            await file.writeFile(randomBytes(32).toString('hex'), 'ascii');
+            await file.writeFile(content, 'ascii');
             await file.chmod(0o444);
             await file.sync();
         } finally {
             await file.close();
         }
+        await publish(temporary);
+        const parent = await open(
+            directory,
+            constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
+        );
         try {
-            // Publish complete bytes without replacing a concurrent provisioner's token.
-            await link(temporary, path);
-            const directoryFile = await open(
-                directory,
-                constants.O_RDONLY |
-                    constants.O_DIRECTORY |
-                    constants.O_NOFOLLOW
-            );
-            try {
-                await directoryFile.sync();
-            } finally {
-                await directoryFile.close();
-            }
-        } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+            await parent.sync();
+        } finally {
+            await parent.close();
         }
-        await readToken(path);
     } finally {
-        await unlink(temporary);
+        await unlink(temporary).catch((error: unknown) => {
+            if (!isMissing(error)) throw error;
+        });
     }
+}
+
+/** Creates the token once, for the clients, and its digest, for the service. */
+export async function provision(
+    token: string = tokenFile(),
+    verifier: string = verifierFile()
+): Promise<void> {
+    try {
+        await readSecret(token);
+    } catch (error) {
+        if (!isMissing(error)) throw error;
+        await write(token, randomBytes(32).toString('hex'), async temporary => {
+            try {
+                // Never replaces the token of a provisioner that was faster.
+                await link(temporary, token);
+            } catch (failure) {
+                if (!exists(failure)) throw failure;
+            }
+        });
+    }
+    const expected = digest(await readSecret(token));
+    try {
+        if ((await readSecret(verifier)) === expected) return;
+    } catch (error) {
+        if (!isMissing(error)) throw error;
+    }
+    await write(verifier, expected, temporary => rename(temporary, verifier));
 }
 
 if (

@@ -134,10 +134,13 @@ cut.
 
 The [Images workflow](.github/workflows/images.yml) builds one `linux/amd64`
 image per Compose build and publishes it to GHCR whenever a push to `main`
-changes an image input:
+changes an image input. The image of the
+[extraction service](packages/extraction/README.md) is built for `linux/arm64`
+as well:
 
 | Image (`ghcr.io/librechat-ai/…`) | Dockerfile (target) | Compose service |
 |---|---|---|
+| `code-interpreter-extraction` | `packages/extraction/Dockerfile` (`runtime`) | `extraction` in [its own Compose file](packages/extraction/compose.yaml) |
 | `code-interpreter-api` | `service/Dockerfile` (`api`) | `api` |
 | `code-interpreter-worker` | `service/Dockerfile` (`worker`) | `service-worker` |
 | `code-interpreter-file-server` | `service/Dockerfile` (`production`) | `file_server` |
@@ -151,8 +154,8 @@ Tags:
 - `sha-<full commit SHA>` for every commit on `main` that changes an image
   input. Commits that change none (docs, Helm, tests) get no tags, so take the
   SHA from a successful Images run or the package page.
-- `main`, pointed at the newest commit on `main` that has all seven images.
-  The seven tags move one after another, so pin `sha-` tags for deployments
+- `main`, pointed at the newest commit on `main` that has all eight images.
+  The eight tags move one after another, so pin `sha-` tags for deployments
   and treat `main` as a convenience.
 
 There is no `latest`. `sha-` tags are written once: re-running the workflow

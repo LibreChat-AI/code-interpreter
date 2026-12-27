@@ -72,7 +72,8 @@ jobs:
           images=$(jq -c . <<'JSON'
           [
             {"image": "code-interpreter-extraction", "dockerfile": "packages/extraction/Dockerfile", "target": "runtime",
-             "description": "Authenticated isolated PDF/DOCX extraction service", "timeout": 15},
+             "description": "Reads documents for LibreChat, each file in a process of its own", "timeout": 30,
+             "platforms": "linux/amd64,linux/arm64"},
             {"image": "code-interpreter-api", "dockerfile": "service/Dockerfile", "target": "api",
              "description": "Code API HTTP server (Compose service api)", "timeout": 30},
             {"image": "code-interpreter-worker", "dockerfile": "service/Dockerfile", "target": "worker",
@@ -136,6 +137,12 @@ jobs:
         run: |
           nohup bash -c 'while :; do df -BM --output=avail / | tail -n1 | tr -dc 0-9; echo; sleep 10; done' \
             >"$RUNNER_TEMP/disk-avail-mib.log" 2>/dev/null &
+
+      # Only for images that name their platforms; the others are linux/amd64.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        if: matrix.platforms
+        with:
+          platforms: arm64
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -204,7 +211,7 @@ jobs:
           context: .
           file: ${{ matrix.dockerfile }}
           target: ${{ matrix.target }}
-          platforms: linux/amd64
+          platforms: ${{ matrix.platforms || 'linux/amd64' }}
           push: ${{ needs.plan.outputs.publish == 'true' }}
           # Without a push, keep the result in the builder only: nothing is
           # loaded into the runner's Docker engine, which would need a second
