@@ -74,6 +74,12 @@ int main(int argc, char **argv) {
     fprintf(stderr, "warning: sandbox will run without host packages\n");
   }
 
+  /* These rules name the fonts under the guest's /usr; the launcher has none of its own. */
+  if ((mkdir("/etc/fonts", 0755) != 0 && errno != EEXIST) ||
+      bind_rootfs_path(rootfs, "/etc/fonts") != 0) {
+    fprintf(stderr, "warning: sandbox will run without a font configuration\n");
+  }
+
   /* Bind all guest userspace last, then immediately enter it. */
   if (bind_rootfs_path(rootfs, "/usr") != 0) {
     return 1;

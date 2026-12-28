@@ -13,7 +13,7 @@ import {
 } from '../api/src/execution-manifest';
 
 const mode = process.argv[2] ?? 'unset';
-assert(['unset', 'empty', 'override', 'artifact'].includes(mode));
+assert(['unset', 'empty', 'override', 'artifact', 'fonts'].includes(mode));
 const env = { ...process.env };
 delete env.SANDBOX_PIPE_ADDON;
 if (mode === 'empty') env.SANDBOX_PIPE_ADDON = '';
@@ -51,6 +51,19 @@ const artifact = JSON.stringify({
     content: "import { Button } from '/components/ui/button'; export default () => <Button className=\"p-4\">Ok</Button>;",
   }],
 });
+
+// One page that names three fonts without embedding them. Poppler rebuilds the missing xref table.
+const names = ['Arial', 'TimesNewRoman', 'CourierNew'];
+const namesPdf = [
+  '%PDF-1.4',
+  '1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj',
+  '2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj',
+  '3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 99 99]/Resources<</Font<</F0 4 0 R/F1 5 0 R/F2 6 0 R>>>>>> endobj',
+  ...names.map((name, i) => `${i + 4} 0 obj <</Type/Font/Subtype/TrueType/BaseFont/${name}/Encoding/WinAnsiEncoding>> endobj`),
+  'trailer <</Root 1 0 R/Size 7>>',
+  '%%EOF',
+  '',
+].join('\n');
 
 const { privateKey, publicKey } = generateKeyPairSync('ed25519');
 const server = spawn('/sandbox_api/entrypoint.sh', [], {
@@ -94,8 +107,31 @@ try {
       content: 'cat > /tmp/in.json; artifact-build /tmp/in.json /tmp/out.json && head -c 10 /tmp/out.json; echo; printf "pipe stderr\\n" >&2',
     }],
   };
-  const body = mode === 'artifact' ? build : pipes;
-  const stdout = mode === 'artifact' ? '{"ok":true\n' : body.stdin;
+  // pdffonts names the installed file fontconfig picks for a font the PDF does not embed.
+  // With the font folders alone, as without the mount, these names do not find their own files.
+  const fonts = {
+    ...pipes,
+    files: [
+      {
+        name: 'main.sh',
+        content: [
+          'for f in /etc/fonts/conf.d/*.conf; do [ -r "$f" ] || echo "unreadable $f"; done',
+          'touch /etc/fonts/probe 2>/dev/null && echo "/etc/fonts is writable"',
+          "installed() { pdffonts -subst names.pdf 2>/dev/null | grep -o '[A-Za-z-]*[.]ttf'; }",
+          'installed',
+          '[ "$(FONTCONFIG_FILE=$PWD/bare.conf installed)" != "$(installed)" ] || echo "same without the mount"',
+          'printf "pipe stderr\\n" >&2',
+        ].join('\n'),
+      },
+      { name: 'names.pdf', content: namesPdf },
+      { name: 'bare.conf', content: '<fontconfig><dir>/usr/share/fonts</dir></fontconfig>' },
+    ],
+  };
+  const cases = {
+    artifact: { body: build, stdout: '{"ok":true\n' },
+    fonts: { body: fonts, stdout: 'LiberationSans-Regular.ttf\nLiberationSerif-Regular.ttf\nLiberationMono-Regular.ttf\n' },
+  };
+  const { body, stdout } = cases[mode as keyof typeof cases] ?? { body: pipes, stdout: pipes.stdin };
   const request = (manifest?: string) => fetch(`${base}/execute`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...(manifest ? { [EXECUTION_MANIFEST_HEADER]: manifest } : {}) },
