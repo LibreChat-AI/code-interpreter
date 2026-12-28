@@ -298,7 +298,7 @@ jobs:
           COPY --from=guest-api-test / /sandbox-rootfs/
           COPY --from=rootfs-setup-test /usr/local/bin/sandbox-rootfs-setup /sandbox-rootfs-setup
           EOF
-          docker run --rm --privileged --network none \
+          docker run --rm --privileged --network none --tmpfs /host-packages:exec \
             --mount "type=bind,source=$GITHUB_WORKSPACE,target=/work,readonly" \
             --entrypoint unshare direct-test --mount /sandbox-rootfs-setup /sandbox-rootfs \
             /usr/local/bin/bun /work/tests/sandbox_pipe_addon_image.ts fonts
