@@ -108,7 +108,7 @@ try {
     }],
   };
   // pdffonts names the installed file fontconfig picks for a font the PDF does not embed.
-  // Without a configuration every name falls back to one file, so three files prove the mount.
+  // With the font folders alone, as without the mount, these names do not find their own files.
   const fonts = {
     ...pipes,
     files: [
@@ -119,11 +119,12 @@ try {
           'touch /etc/fonts/probe 2>/dev/null && echo "/etc/fonts is writable"',
           "installed() { pdffonts -subst names.pdf 2>/dev/null | grep -o '[A-Za-z-]*[.]ttf'; }",
           'installed',
-          '[ "$(FONTCONFIG_FILE=/nonexistent installed)" != "$(installed)" ] || echo "same without a configuration"',
+          '[ "$(FONTCONFIG_FILE=$PWD/bare.conf installed)" != "$(installed)" ] || echo "same without the mount"',
           'printf "pipe stderr\\n" >&2',
         ].join('\n'),
       },
       { name: 'names.pdf', content: namesPdf },
+      { name: 'bare.conf', content: '<fontconfig><dir>/usr/share/fonts</dir></fontconfig>' },
     ],
   };
   const cases = {
