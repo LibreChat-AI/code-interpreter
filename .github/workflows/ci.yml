@@ -283,11 +283,11 @@ jobs:
         # Test the roots copied into the direct/KVM runners, removing the
         # Docker ENV metadata that does not survive that COPY/VM boundary.
         run: |
-          for addon_path in unset empty override; do
+          for mode in unset empty override fonts; do
             docker run --rm --privileged --network none \
               --mount "type=bind,source=$GITHUB_WORKSPACE,target=/work,readonly" \
               --entrypoint bun guest-api-test \
-              /work/tests/sandbox_pipe_addon_image.ts "$addon_path"
+              /work/tests/sandbox_pipe_addon_image.ts "$mode"
           done
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
