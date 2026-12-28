@@ -36,11 +36,12 @@ interface WalkerInternals {
   };
   truncationProbeState: { remainingEntries: number; remainingHashBytes: number };
   pendingSurfaced: Map<string, { name: string; signature: string }>;
-  inputFileHashes: Map<string, { hash: string; path: string; originalId?: string; originalSessionId?: string; readOnly?: boolean }>;
+  inputFileHashes: Map<string, { hash: string; path: string; originalId?: string; originalSessionId?: string; readOnly?: boolean; version?: string }>;
   files: TFile[];
   reusePrimedInput: (file: TFile) => Promise<boolean>;
   writeFile: (file: TFile) => Promise<void>;
   computeFileHash: (filePath: string, noFollow?: boolean) => Promise<string>;
+  fileVersion: (filePath: string) => Promise<string>;
   findTruncatedArtifact: (
     dir: string,
     inputByName: Map<string, TFile>,
@@ -1232,6 +1233,124 @@ describe('walkDir / artifact truncation details', () => {
     await internals.walkDir(directory, 1, buildInputByName([inline]));
 
     expect(internals.artifactTruncation).toBeUndefined();
+  });
+});
+
+describe('walkDir / oversized inputs', () => {
+  const input: TFile = { id: 'orig-id', storage_session_id: 'orig-session', name: 'input.pdf' };
+  const inherited: WalkerInternals['inheritedRefs'][number] = {
+    id: 'orig-id',
+    name: 'input.pdf',
+    storage_session_id: 'orig-session',
+    inherited: true,
+  };
+  const reported: WalkerInternals['artifactTruncation'] = {
+    code: 'artifact_truncated',
+    reasons: { size: 1 },
+    skipped: ['input.pdf'],
+    skipped_count: 1,
+  };
+  const filePath = (): string => path.join(tmpDir, 'input.pdf');
+
+  function open(session?: SessionWorkspace): WalkerInternals {
+    const internals = asInternals(makeJob({ maxFileSize: 3, session }));
+    internals.submissionDir = tmpDir;
+    return internals;
+  }
+
+  async function place(internals: WalkerInternals, readOnly?: boolean): Promise<void> {
+    await fsp.writeFile(filePath(), 'too large');
+    internals.inputFileHashes.set('input.pdf', {
+      originalId: 'orig-id',
+      originalSessionId: 'orig-session',
+      hash: sha256('too large'),
+      path: filePath(),
+      readOnly,
+      version: await internals.fileVersion(filePath()),
+    });
+  }
+
+  /** Same length and same mtime, so only ctime tells that the bytes are new. */
+  async function rewriteAndRestoreMtime(): Promise<void> {
+    const { atime, mtime } = await fsp.stat(filePath());
+    await Bun.sleep(20);
+    await fsp.writeFile(filePath(), 'TOO LARGE');
+    await fsp.utimes(filePath(), atime, mtime);
+  }
+
+  it('echoes an unchanged oversized input without hashing or reporting it', async () => {
+    const internals = open();
+    await place(internals);
+    internals.computeFileHash = async () => { throw new Error('must not hash'); };
+
+    await internals.walkDir(tmpDir, 0, buildInputByName([input]));
+
+    expect(internals.inheritedRefs).toEqual([inherited]);
+    expect(internals.generatedFiles).toHaveLength(0);
+    expect(internals.artifactTruncation).toBeUndefined();
+  });
+
+  it('reports an oversized input that was rewritten with its old size and mtime', async () => {
+    const internals = open();
+    await place(internals);
+    await rewriteAndRestoreMtime();
+
+    await internals.walkDir(tmpDir, 0, buildInputByName([input]));
+
+    expect(internals.inheritedRefs).toHaveLength(0);
+    expect(internals.artifactTruncation).toEqual(reported);
+  });
+
+  it('reports an oversized input that another file replaced', async () => {
+    const internals = open();
+    await place(internals);
+    await fsp.writeFile(path.join(tmpDir, 'other.pdf'), 'TOO LARGE');
+    await fsp.rename(path.join(tmpDir, 'other.pdf'), filePath());
+
+    await internals.walkDir(tmpDir, 0, buildInputByName([input]));
+
+    expect(internals.artifactTruncation).toEqual(reported);
+  });
+
+  it('echoes a modified oversized read-only input, as below the limit', async () => {
+    const internals = open();
+    await place(internals, true);
+    await rewriteAndRestoreMtime();
+
+    await internals.walkDir(tmpDir, 0, buildInputByName([input]));
+
+    expect(internals.inheritedRefs).toEqual([inherited]);
+    expect(internals.artifactTruncation).toBeUndefined();
+  });
+
+  it('keeps an earlier turn\'s unchanged oversized input quiet in a session', async () => {
+    const session = new SessionWorkspace({ runtimeSessionId: 'rt_oversized' });
+    await fsp.writeFile(filePath(), 'too large');
+    session.markPrimed('input.pdf', 'orig-session\0orig-id', false, sha256('too large'), await open().fileVersion(filePath()));
+
+    const notSent = open(session);
+    await notSent.walkDir(tmpDir, 0, new Map());
+    expect(notSent.inheritedRefs).toHaveLength(0);
+    expect(notSent.artifactTruncation).toBeUndefined();
+
+    await rewriteAndRestoreMtime();
+    const changed = open(session);
+    await changed.walkDir(tmpDir, 0, new Map());
+    expect(changed.artifactTruncation).toEqual(reported);
+  });
+
+  it('counts an unchanged oversized input as max_files when the output cap is full', async () => {
+    const internals = open();
+    await place(internals);
+    internals.generatedFiles = Array.from({ length: config.max_output_files }, (_, i) => ({
+      id: `id-${i}`,
+      name: `file-${i}.txt`,
+      path: path.join(tmpDir, `file-${i}.txt`),
+    }));
+
+    await internals.walkDir(tmpDir, 0, buildInputByName([input]));
+
+    expect(internals.artifactTruncation?.reasons).toEqual({ max_files: 1 });
   });
 });
 

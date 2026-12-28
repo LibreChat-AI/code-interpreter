@@ -632,6 +632,8 @@ interface InputFileInfo {
    * file) and modifications are not surfaced as artifacts to the client.
    */
   readOnly?: boolean;
+  /** `fileVersion` of the downloaded file, taken after its permissions were set. */
+  version?: string;
 }
 
 interface PrimeOperationContext {
@@ -816,6 +818,33 @@ export class Job {
       return hash.digest('hex');
     } finally {
       await handle?.close().catch(() => {});
+    }
+  }
+
+  /**
+   * Tells whether a file changed without reading it. Sandboxed code can set
+   * mtime back (os.utime), but not ctime.
+   */
+  private async fileVersion(filePath: string): Promise<string> {
+    const st = await fsp.lstat(filePath, { bigint: true });
+    return `${st.ino}:${st.size}:${st.ctimeNs}`;
+  }
+
+  /**
+   * Whether an oversized file is a by-reference input with nothing to deliver:
+   * the program left it alone, or it is read-only and its changes are dropped
+   * by contract. Hashing instead would make the scan's I/O unbounded.
+   */
+  private async isUntouchedOversizedInput(relativePath: string, fullPath: string): Promise<boolean> {
+    const input = this.inputFileHashes.get(relativePath);
+    if (input?.readOnly ?? this.session?.isPrimedReadOnly(relativePath)) return true;
+    const version = input?.version ?? this.session?.primedVersion(relativePath);
+    if (version == null) return false;
+    try {
+      return await this.fileVersion(fullPath) === version;
+    } catch (err) {
+      this.log.debug({ path: relativePath, err }, 'walkDir: failed to compare oversized input');
+      return false;
     }
   }
 
@@ -1092,6 +1121,7 @@ export class Job {
         this.inputIdentity(file),
         primed?.readOnly === true,
         primed?.hash,
+        primed?.version,
       );
     }
   }
@@ -1366,18 +1396,21 @@ export class Job {
           operation.signal,
         );
         const readOnly = response.headers.get('x-read-only')?.toLowerCase() === 'true';
-        this.inputFileHashes.set(destination, {
+        const inputFileInfo: InputFileInfo = {
           originalId: file.id,
           originalSessionId: file.storage_session_id!,
           hash,
           path: finalPath,
           readOnly: readOnly || undefined,
-        });
+        };
+        this.inputFileHashes.set(destination, inputFileInfo);
         /* Defense-in-depth: keep read-only inputs root-owned + 0444 so the
          * sandbox UID can read them but cannot chmod them back to writable. */
         if (readOnly) {
           await applyReadOnlyInputPermissions(finalPath);
         }
+        /* Last, because setting permissions changes ctime. */
+        inputFileInfo.version = await this.fileVersion(finalPath);
 
         this.log.info({ file: destination, hash: hash.substring(0, 8) }, 'Downloaded file');
         return destination;
@@ -2106,6 +2139,15 @@ export class Job {
     const inputFileInfo = this.inputFileHashes.get(relativePath);
     const existingFile = inputByName.get(relativePath);
     if (size > this.runtime.max_file_size) {
+      if (await this.isUntouchedOversizedInput(relativePath, fullPath)) {
+        const echoed = this.tryEchoUnchangedInput({
+          wasModified: false,
+          inputFileInfo,
+          existingFile,
+          relativePath,
+        });
+        return { ...(echoed ?? { collected: false, truncated: false }), stopLoop: false };
+      }
       /* Only an inline entrypoint needs hashing to decide whether this is
        * intentional request-input suppression. Every other oversized file
        * is rejected immediately, preserving the scan's bounded I/O cost. */
@@ -2307,6 +2349,12 @@ export class Job {
               continue;
             }
             if (capProbeStat.size > this.runtime.max_file_size) {
+              /* As below the limit: a ref sent with this request is missing from
+               * the response, an input of an earlier turn was never due. */
+              if (await this.isUntouchedOversizedInput(relativePath, fullPath)) {
+                if (existingFile) return relativePath;
+                continue;
+              }
               /* Match handleRegularFile's one exception: an unchanged inline
                * entrypoint is request input rather than an oversized output. */
               if (!inputFileInfo || existingFile?.id != null || relativePath !== this.entryPointName) {
