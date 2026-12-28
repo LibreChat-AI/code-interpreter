@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createPrivateKey, createPublicKey } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,7 +7,8 @@ import test from 'node:test';
 
 import { commandSecretsDigest, commandSecretsEnabled, CommandSecretsKey, SecretRedactor } from './secrets.js';
 import {
-  areCommandSecrets, isCommandSecretHost, isCommandSecretName, isCommandSecretValue, sealCommandSecrets,
+  areCommandSecrets, exportCommandSecretsKey, isCommandSecretHost, isCommandSecretName, isCommandSecretValue,
+  sealCommandSecrets,
 } from './secrets-protocol.js';
 import { SandboxWorkspaceTools } from './workspace.js';
 import { isValidBridgeWorkerCapabilities, isWorkspaceToolRequest } from './protocol.js';
@@ -44,6 +46,39 @@ test('a sealed form opens for its command and shows neither name, value nor host
   const wire = JSON.stringify(request) + Buffer.from(request.secrets!.data, 'base64url').toString('latin1');
   for (const part of [secret.name, secret.value, secret.hosts[0]!]) assert.equal(wire.includes(part), false);
   assert.notEqual(seal(key).secrets!.data, request.secrets!.data);
+});
+
+/**
+ * LibreChat compares its own sealing with this same text. Workers that are in use depend on it:
+ * where it no longer fits, the form needs a new version, not a new text.
+ */
+test('opens the form that LibreChat seals', () => {
+  const sealed = {
+    version: 1 as const,
+    senderKey: 'zo060cy2M-x7cMF4FKXHbs0CloUFDTRHRboFhw5YfVk',
+    nonce: 'AwMDAwMDAwMDAwMD',
+    data:
+      'XaZHj_D0KyVcSuFymrJNA-Ky73FaeLEF7erSgCNokeDwECbSFJ4kMHlY_J130DpX7brMvqQ_zYLYiY7h4fG6SpNevyxu' +
+      'wo2nVMQVWxmm52KZv3d_RUCo0-oU9TEw8BeCZhOaoZZPrVSAgZnVNyLR59APd6FnddlcFJrVwgIatwsUbtYJRK9JyKHn' +
+      'uQOtTgO-84QsN0jpvZzZh3-RblgHS3XBtTzHzoCAmKbhi41dJFSJtxW2jXlHNNa_B12DeDw7k_SOb31t--TbTP8qc6x0' +
+      'mtSEHzFR4nXW2SQKsOCKJl99H6sa9AoTNcZMVg0bR98Mtwf5J-PcmyNg19wu',
+  };
+  const request: WorkspaceExecuteCommandRequest = {
+    protocolVersion: 1, operation: 'execute_command', workspaceId: 'shop', worktree: 'lane-1', cwd: 'packages/app',
+    detached: true, command: 'curl https://api.example.com', environmentAction: { name: 'Test', fingerprint: 'f1' },
+    secrets: sealed,
+  };
+  // A made-up key, the same in every run and in LibreChat's test.
+  const pkcs8 = Buffer.concat([Buffer.from('302e020100300506032b656e04220420', 'hex'), Buffer.alloc(32, 1)]);
+  const privateKey = createPrivateKey({ key: pkcs8, format: 'der', type: 'pkcs8' });
+  const publicKey = exportCommandSecretsKey(createPublicKey(privateKey)).toString('base64url');
+  assert.equal(publicKey, 'pOCSkrZRwni5dyxWn1-puxPZBrRqtoyd-dwrRAn4ogk');
+  const key = new CommandSecretsKey();
+  Object.assign(key, { publicKey, privateKey });
+  assert.deepEqual(key.open(request, { workerId: 'worker-1', assignmentId: 'assignment-1', now: now - 1 }), [
+    { name: 'SHOP_TOKEN', value: 'made-up-value-1', hosts: ['api.example.com', 'eu.example.com'] },
+    { name: 'OTHER', value: 'made-up "2"', hosts: ['other.example.com'] },
+  ]);
 });
 
 test('a sealed form opens for one worker start, worker and command only', () => {
