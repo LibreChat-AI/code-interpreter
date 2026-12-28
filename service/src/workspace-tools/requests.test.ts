@@ -1,13 +1,17 @@
 import { afterEach, expect, spyOn, test } from 'bun:test';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import RedisMock from 'ioredis-mock';
 import Redis from 'ioredis';
-import { RedisBridgeStore } from '../bridge/store';
+import { BRIDGE_DRAIN_KEY, RedisBridgeStore } from '../bridge/store';
 import { BridgeAdmissionQueue } from '../bridge/admission';
+import { credentialDigestKey, RedisBridgePairingStore, workerIdentityKey } from '../bridge/pairing';
+import { createBridgeIdentity, signBridgeRequest } from '../../../packages/code/src/identity';
 import type { CodeBridgeAssignment } from '../bridge/store';
 import { workspaceDetachedCommandKey } from '../../../packages/code/src/protocol';
-import type { BridgeRejectedSettlement, WorkspaceToolRequest } from '../../../packages/code/src/protocol';
+import type { BridgeRejectedSettlement, BridgeWorkspaceToolOperation, WorkspaceToolRequest } from '../../../packages/code/src/protocol';
 import { RedisWorkspaceRequests } from './requests';
+import type { StoredWorkspaceRequest } from './requests';
+import { admissionTransitionAttributes } from './outcome';
 import { workspaceRequestCoordinationScope } from './coordination';
 import type { WorkspaceRequestCoordinationPolicy } from './coordination';
 
@@ -15,7 +19,7 @@ const testRedisUrl = process.env.BRIDGE_TEST_REDIS_URL;
 const redis = testRedisUrl !== undefined && testRedisUrl.length > 0
   ? new Redis(testRedisUrl)
   : new RedisMock() as unknown as Redis;
-const bridge = new RedisBridgeStore(redis, 600, 1000, 2);
+const bridge = new RedisBridgeStore(redis, 600, 1000, 3);
 const owner = { tenantId: 'tenant', userId: 'user' };
 const workerId = 'durable-worker';
 const incarnationId = 'incarnation-00000001';
@@ -26,14 +30,26 @@ const queueKey = `codeapi:bridge:v1:worker:${workerId}:admission`;
 // Only a disposable test Redis may be supplied.
 afterEach(async () => { await redis.flushall(); });
 
-async function setup(slots = 1, lanes = false, detached = false): Promise<RedisWorkspaceRequests> {
+async function setup(
+  slots = 1,
+  lanes = false,
+  detached = false,
+  lifecycle?: 'explicit' | 'worker-only',
+  worktreeOwnerScope?: true,
+): Promise<RedisWorkspaceRequests> {
+  const operations: BridgeWorkspaceToolOperation[] = ['read_file', 'execute_command', 'list_files', 'search_text', 'preview_edit'];
+  if (lifecycle) operations.push('create_worktree', 'remove_worktree');
   const generation = await bridge.register({ protocolVersion: 1, workerId, incarnationId,
     capabilities: {
       sandboxProfile: 'native-srt', statefulWorkspace: false, runtimes: ['bash'],
       ...(slots > 1 ? { workspaceLeaseSlots: slots, requiresReadyConfirmation: true } : {}),
-      workspaceTools: { protocolVersion: 1, operations: ['read_file', 'execute_command', 'list_files', 'search_text', 'preview_edit'],
+      workspaceTools: { protocolVersion: 1, operations, worktreeOwnerScope,
         workspaces: [
-          { id: 'primary', ...(lanes ? { workspaceScopes: ['git_linked_worktree' as const] } : {}) },
+          {
+            id: 'primary',
+            ...(lanes ? { workspaceScopes: ['git_linked_worktree' as const] } : {}),
+            ...(lifecycle === 'explicit' ? { operations } : {}),
+          },
           { id: 'independent' },
         ],
         ...(detached ? { commandFeatures: ['detached' as const] } : {}) },
@@ -73,6 +89,122 @@ async function mutateRecord(update: (record: Record<string, unknown>) => void): 
   update(record);
   await redis.hset(key, 'record', JSON.stringify(record));
 }
+
+const commandFailure = { stage: 'dispatch', reason: 'executor_rejected', osCode: 'EAGAIN', errorName: 'Error' } as const;
+
+async function rejectCommand(
+  extra: Record<string, unknown>,
+  transitions: StoredWorkspaceRequest[] = [],
+  settle = true,
+): Promise<{ requests: RedisWorkspaceRequests; assignment: CodeBridgeAssignment; rejection: BridgeRejectedSettlement }> {
+  await setup();
+  const requests = new RedisWorkspaceRequests(redis, bridge, record => { transitions.push(record); });
+  await requests.submit({ owner, requestId, workerId, requireTenantBinding: false,
+    request: { protocolVersion: 1, operation: 'execute_command', workspaceId: 'primary', command: 'echo token=secret' },
+    queueWaitMs: 300_000, executionTimeoutMs: 35_000,
+  });
+  await tick(requests);
+  const assignment = (await bridge.lease(workerId, incarnationId, 0))!;
+  await bridge.acknowledgeLease(workerId, incarnationId, assignment.assignmentId, assignment.generation, assignment.leaseToken);
+  const rejection = {
+    protocolVersion: 1 as const, incarnationId, generation: assignment.generation, leaseToken: assignment.leaseToken,
+    status: 'rejected' as const, errorCode: 'COMMAND_UNAVAILABLE' as const, error: 'Native executor request failed', ...extra,
+  };
+  if (settle) await bridge.settle(workerId, assignment.assignmentId, rejection);
+  return { requests, assignment, rejection };
+}
+
+async function storedSettlement(assignment: CodeBridgeAssignment): Promise<Record<string, unknown>> {
+  return JSON.parse((await redis.get(`codeapi:bridge:v1:assignment:${assignment.assignmentId}:settlement`))!);
+}
+
+test('a rejected command stores, logs and returns the cause its worker reported', async () => {
+  const transitions: StoredWorkspaceRequest[] = [];
+  const { requests, assignment } = await rejectCommand({ commandFailure }, transitions);
+  expect((await storedSettlement(assignment)).commandFailure).toEqual(commandFailure);
+  await tick(requests);
+  expect(await requests.get(owner, requestId)).toMatchObject({
+    state: 'failed',
+    error: { code: 'COMMAND_UNAVAILABLE', message: 'Native executor request failed', commandFailure },
+  });
+  const failed = transitions.find(record => record.state === 'failed');
+  expect(failed).toBeDefined();
+  const attributes = admissionTransitionAttributes(failed!);
+  expect(attributes).toMatchObject({
+    'codeapi.admission.state': 'failed',
+    'codeapi.admission.error_code': 'COMMAND_UNAVAILABLE',
+    'codeapi.command_failure.stage': 'dispatch',
+    'codeapi.command_failure.reason': 'executor_rejected',
+    'codeapi.command_failure.os_code': 'EAGAIN',
+    'codeapi.command_failure.error_name': 'Error',
+  });
+  expect(attributes).not.toHaveProperty(['codeapi.command_failure.node_code']);
+});
+
+test.each([
+  ['an older worker', {}],
+  ['an unknown stage', { commandFailure: { ...commandFailure, stage: 'future_stage' } }],
+  ['a non-object', { commandFailure: '/private/path: spawn EAGAIN' }],
+])('a rejected command from %s settles without a cause', async (_case, extra) => {
+  const transitions: StoredWorkspaceRequest[] = [];
+  const { requests, assignment } = await rejectCommand(extra, transitions);
+  expect(await storedSettlement(assignment)).not.toHaveProperty('commandFailure');
+  await tick(requests);
+  const status = await requests.get(owner, requestId);
+  expect(status).toMatchObject({ state: 'failed', error: { code: 'COMMAND_UNAVAILABLE', message: 'Native executor request failed' } });
+  expect(status?.error).not.toHaveProperty('commandFailure');
+  const failed = transitions.find(record => record.state === 'failed');
+  expect(failed).toBeDefined();
+  expect(Object.keys(admissionTransitionAttributes(failed!)).some(key => key.startsWith('codeapi.command_failure.'))).toBe(false);
+});
+
+test('a rejected command keeps the valid fields of its cause and drops the rest', async () => {
+  const { requests, assignment } = await rejectCommand({
+    commandFailure: { ...commandFailure, osCode: 'EPRIVATE', nodeCode: 'ERR_PRIVATE_VALUE', message: 'token=secret' },
+  });
+  const kept = { stage: 'dispatch', reason: 'executor_rejected', errorName: 'Error' } as const;
+  expect((await storedSettlement(assignment)).commandFailure).toEqual(kept);
+  await tick(requests);
+  expect((await requests.get(owner, requestId))?.error)
+    .toEqual({ code: 'COMMAND_UNAVAILABLE', message: 'Native executor request failed', commandFailure: kept });
+});
+
+test('a retried rejection is accepted whichever way each replica handled its cause', async () => {
+  const { assignment, rejection } = await rejectCommand({ commandFailure });
+  await bridge.settle(workerId, assignment.assignmentId, rejection);
+  // A replica that predates the field stores the worker's cause as sent, valid or not.
+  const futureCause: Record<string, unknown> = { commandFailure: { ...commandFailure, stage: 'future_stage' } };
+  const unvalidated = { ...rejection, ...futureCause };
+  const key = `codeapi:bridge:v1:assignment:${assignment.assignmentId}:settlement`;
+  await redis.set(key, JSON.stringify(unvalidated), 'KEEPTTL');
+  await bridge.settle(workerId, assignment.assignmentId, unvalidated);
+  const { commandFailure: _commandFailure, ...withoutCause } = rejection;
+  await bridge.settle(workerId, assignment.assignmentId, withoutCause);
+  await expect(bridge.settle(workerId, assignment.assignmentId, { ...rejection, error: 'different failure' }))
+    .rejects.toMatchObject({ code: 'ASSIGNMENT_FENCED' });
+  expect(await redis.get(key)).toBe(JSON.stringify(unvalidated));
+});
+
+test('a rejection racing a replica that retains the original cause still settles', async () => {
+  const { requests, assignment, rejection } = await rejectCommand({
+    commandFailure: { ...commandFailure, nodeCode: 'ERR_PRIVATE_VALUE' },
+  }, [], false);
+  const key = `codeapi:bridge:v1:assignment:${assignment.assignmentId}:settlement`;
+  const original = redis.eval.bind(redis);
+  const evaluation = spyOn(redis, 'eval').mockImplementation((async (...args: Parameters<Redis['eval']>) => {
+    if (args[3] === key && String(args[0]).includes("local existing = redis.call('GET', KEYS[2])")) {
+      await redis.set(key, JSON.stringify(rejection), 'EX', 60, 'NX');
+    }
+    return original(...args);
+  }) as Redis['eval']);
+  try {
+    await bridge.settle(workerId, assignment.assignmentId, rejection);
+  } finally {
+    evaluation.mockRestore();
+  }
+  await tick(requests);
+  expect((await requests.get(owner, requestId))?.error?.commandFailure).toEqual(commandFailure);
+});
 
 test('submission is idempotent across replicas, scoped by principal, and conflicts do not move FIFO position', async () => {
   const requests = await setup();
@@ -861,3 +993,587 @@ test.each(['active', 'completed', 'quarantined'].flatMap(state =>
     }
   },
 );
+
+test('only explicit creation leases carry the authenticated tenant and caller scope', async () => {
+  const create = { protocolVersion: 1, ...lane, operation: 'create_worktree', commit: 'a'.repeat(40) } as const;
+  const scopes: Array<string | undefined> = [];
+  for (const [tenantId, userId, source, request, expected] of [
+    ['tenant', 'first', 'librechat_jwt', create, true],
+    ['tenant', 'first', 'openid_reuse', { ...create, worktree: 'other-name' }, true],
+    ['tenant', 'second', 'librechat_jwt', create, true],
+    ['other', 'first', 'librechat_jwt', create, true],
+    ['local', 'first', 'none', create, false],
+    ['legacy', 'first', undefined, create, false],
+    ['tenant', 'shell', 'librechat_jwt', { ...lane, protocolVersion: 1, operation: 'execute_command', command: 'git worktree add example' }, false],
+    ['tenant', 'remove', 'librechat_jwt', { ...lane, protocolVersion: 1, operation: 'remove_worktree' }, false],
+  ] as const) {
+    // Reset disposable Redis so the same lane can be leased without fake cleanup.
+    await redis.flushall();
+    const requests = await setup(2, true, false, 'explicit', true);
+    const status = await requests.submit({ owner: { tenantId, userId, principalSource: source }, requestId, workerId,
+      requireTenantBinding: false, request, queueWaitMs: 300_000, executionTimeoutMs: 30_000 });
+    expect(status).not.toHaveProperty('worktreeOwnerScope');
+    await tick(requests);
+    const assignment = (await leaseAnySlot())!;
+    expect(assignment.request).toEqual(request);
+    if (expected) expect(assignment.worktreeOwnerScope).toMatch(/^[a-f0-9]{64}$/);
+    else expect(assignment).not.toHaveProperty('worktreeOwnerScope');
+    scopes.push(assignment.worktreeOwnerScope);
+  }
+  expect(scopes[0]).toBe(scopes[1]);
+  expect(new Set(scopes.slice(0, 4)).size).toBe(3);
+});
+
+test.each(['old worker', 'old queued record'] as const)(
+  'explicit creation still leases without scope for %s', async legacy => {
+    const requests = await setup(2, true, false, 'explicit', legacy === 'old worker' ? undefined : true);
+    const request = { protocolVersion: 1, ...lane, operation: 'create_worktree', commit: 'a'.repeat(40) } as const;
+    await requests.submit({ owner: { ...owner, principalSource: 'librechat_jwt' }, requestId, workerId,
+      requireTenantBinding: false, request, queueWaitMs: 300_000, executionTimeoutMs: 30_000 });
+    if (legacy === 'old queued record') await mutateRecord(record => { delete record.worktreeOwnerScope; });
+    await tick(requests);
+    const assignment = (await leaseAnySlot())!;
+    expect(assignment.request).toEqual(request);
+    expect(assignment).not.toHaveProperty('worktreeOwnerScope');
+  },
+);
+
+test.each(['create_worktree', 'remove_worktree'] as const)(
+  'durable %s shares the target fence and can run beside a busy sibling', async operation => {
+    const requests = await setup(3, true, false, 'explicit');
+    const target = operation === 'create_worktree'
+      ? { operation, commit: 'a'.repeat(40) } as const
+      : { operation } as const;
+    const lease = (slot: number) => bridge.lease(workerId, incarnationId, 0, undefined, undefined, slot);
+    const operationId = 'request-00000000002';
+    const rootId = 'request-00000000003';
+    const sameLaneId = 'request-00000000004';
+    const newerSiblingId = 'request-00000000005';
+
+    await submitLane(requests, requestId, { operation: 'list_files', worktree: 'sibling' });
+    await tick(requests);
+    const sibling = (await lease(0))!;
+    expect(sibling.request).toMatchObject({ operation: 'list_files', worktree: 'sibling' });
+    await bridge.acknowledgeLease(workerId, incarnationId, sibling.assignmentId, sibling.generation, sibling.leaseToken);
+
+    await submitLane(requests, operationId, target);
+    await tick(requests);
+    const lifecycle = (await lease(1))!;
+    expect(lifecycle.request).toMatchObject({ ...target, ...lane });
+    expect(await redis.get(laneFence)).toBe(lifecycle.assignmentId);
+    expect((await requests.get(owner, requestId))?.state).toBe('admitted');
+
+    await submitLane(requests, sameLaneId, { operation: 'list_files' });
+    await tick(requests);
+    expect(await lease(2)).toBeUndefined();
+    expect((await requests.get(owner, sameLaneId))?.state).toBe('queued');
+    await requests.cancel(owner, sameLaneId);
+    await tick(requests);
+
+    await submit(requests, rootId);
+    await submitLane(requests, newerSiblingId, { operation: 'list_files', worktree: 'newer-sibling' });
+    await bridge.acknowledgeLease(workerId, incarnationId, lifecycle.assignmentId,
+      lifecycle.generation, lifecycle.leaseToken);
+    await bridge.settle(workerId, lifecycle.assignmentId, {
+      protocolVersion: 1, incarnationId, generation: lifecycle.generation, leaseToken: lifecycle.leaseToken,
+      status: 'fulfilled', result: { protocolVersion: 1, ...target, ...lane },
+    });
+    await bridge.confirmWorkspaceCleanup(workerId, lifecycle.assignmentId, rejection(lifecycle, 'local cleanup confirmed'));
+    await tick(requests); await tick(requests);
+
+    expect(await requests.get(owner, operationId)).toMatchObject({ state: 'completed', result: { ...target, ...lane } });
+    expect(await redis.get(laneFence)).toBeNull();
+    expect(await lease(1)).toBeUndefined();
+    expect((await requests.get(owner, rootId))?.state).toBe('queued');
+    expect(await lease(2)).toBeUndefined();
+    expect((await requests.get(owner, newerSiblingId))?.state).toBe('queued');
+
+    await settle(sibling, false);
+    await tick(requests); await tick(requests);
+    const checkout = (await lease(0))!;
+    expect(checkout.request).toMatchObject({ operation: 'read_file', workspaceId: 'primary' });
+    await bridge.acknowledgeLease(workerId, incarnationId, checkout.assignmentId, checkout.generation, checkout.leaseToken);
+    expect(await lease(1)).toBeUndefined();
+    expect((await requests.get(owner, newerSiblingId))?.state).toBe('queued');
+  },
+);
+
+test.each([undefined, 'worker-only'] as const)(
+  'a lifecycle request needs explicit support from the selected workspace (%s)', async lifecycle => {
+    const requests = await setup(2, true, false, lifecycle);
+    await expect(submitLane(requests, requestId, { operation: 'remove_worktree' }))
+      .rejects.toMatchObject({ code: 'WORKER_MISMATCH' });
+    expect(await redis.zcard(queueKey)).toBe(0);
+  },
+);
+
+
+test('maintenance drains admitted work and resumes queued work without changing request identity', async () => {
+  const requests = await setup();
+  await submit(requests);
+  await tick(requests);
+  const running = (await bridge.lease(workerId, incarnationId, 0))!;
+  const queuedId = 'request-00000000002';
+  await redis.set(BRIDGE_DRAIN_KEY, 'maintenance-owner', 'EX', 900);
+  await submit(requests, queuedId);
+  await expect(bridge.dispatchWorkspaceTool({
+    workerId, request: { protocolVersion: 1, operation: 'read_file', workspaceId: 'primary', path: 'README.md' },
+    deadlineAtMs: Date.now() + 3000, signal: new AbortController().signal,
+  })).rejects.toMatchObject({ code: 'WORKSPACE_QUEUE_TIMEOUT' });
+  await settle(running);
+  await tick(requests);
+  await tick(requests);
+  expect((await requests.get(owner, requestId))?.state).toBe('completed');
+  expect((await requests.get(owner, queuedId))?.state).toBe('queued');
+  expect(await bridge.lease(workerId, incarnationId, 0)).toBeUndefined();
+  await redis.del(BRIDGE_DRAIN_KEY);
+  await tick(requests);
+  const resumed = (await bridge.lease(workerId, incarnationId, 0))!;
+  expect(resumed.assignmentId).not.toBe(running.assignmentId);
+  await settle(resumed);
+  await tick(requests);
+  expect((await requests.get(owner, queuedId))?.state).toBe('completed');
+});
+
+for (const slots of [1, 2]) {
+  test(`drain fence rejects an enqueue racing maintenance and releases its reservation (slots=${slots})`, async () => {
+    const requests = await setup(slots);
+    await submit(requests);
+    const evalOriginal = redis.eval.bind(redis);
+    const lua = spyOn(redis, 'eval').mockImplementation(async (...args: Parameters<typeof redis.eval>) => {
+      if (typeof args[0] === 'string' && args[0].includes('local keyCount = tonumber(ARGV[10])')) {
+        await redis.set(BRIDGE_DRAIN_KEY, 'maintenance-owner', 'EX', 900);
+      }
+      return evalOriginal(...args);
+    });
+    try { await tick(requests); } finally { lua.mockRestore(); }
+    expect((await requests.get(owner, requestId))?.state).toBe('queued');
+    expect(await redis.exists(`codeapi:bridge:v1:worker:${workerId}:lock`)).toBe(0);
+    expect(await redis.exists(`codeapi:bridge:v1:worker:${workerId}:workspace-slots`)).toBe(0);
+    expect(await bridge.lease(workerId, incarnationId, 0, undefined, undefined, slots > 1 ? 0 : undefined)).toBeUndefined();
+  });
+}
+
+for (const slots of [1, 2]) {
+  test(`a stale drain rejection cannot release a replacement coordinator's admitted reservation (slots=${slots})`, async () => {
+    const requests = await setup(slots);
+    const replica = new RedisWorkspaceRequests(redis, new RedisBridgeStore(redis, 600, 1000, 3));
+    await submit(requests);
+    const [key] = await redis.zrange(activeKey, 0, -1);
+    const evalOriginal = redis.eval.bind(redis);
+    let intercepted = false;
+    const lua = spyOn(redis, 'eval').mockImplementation(async (...args: Parameters<typeof redis.eval>) => {
+      if (!intercepted && typeof args[0] === 'string' && args[0].includes('local keyCount = tonumber(ARGV[10])')) {
+        intercepted = true;
+        await redis.set(BRIDGE_DRAIN_KEY, 'maintenance-owner', 'EX', 900);
+        const rejected = await evalOriginal(...args);
+        await redis.del(BRIDGE_DRAIN_KEY, `${key}:claim`);
+        await tick(replica);
+        expect((await replica.get(owner, requestId))?.state).toBe('admitted');
+        return rejected;
+      }
+      return evalOriginal(...args);
+    });
+    try { await tick(requests); } finally { lua.mockRestore(); }
+    expect(intercepted).toBe(true);
+    const running = (await bridge.lease(workerId, incarnationId, 0, undefined, undefined, slots > 1 ? 0 : undefined))!;
+    const workerKey = `codeapi:bridge:v1:worker:${workerId}`;
+    if (slots === 1) expect(await redis.get(`${workerKey}:lock`)).toBe(running.assignmentId);
+    else expect(await redis.hget(`${workerKey}:workspace-slots`, 'a:0')).toBe(running.assignmentId);
+    await settle(running);
+    await tick(replica);
+    expect((await replica.get(owner, requestId))?.state).toBe('completed');
+  });
+}
+
+// Admission and wire negotiation are intentionally absent in this slice. Only
+// these real-Redis tests seed a receipt extension or pass candidate metadata.
+const checkpointTest = testRedisUrl ? test : test.skip;
+const pairingKey = `codeapi:bridge:v1:pairing-generation:${workerId}`;
+const slotsKey = `codeapi:bridge:v1:worker:${workerId}:workspace-slots`;
+const principal = { ...owner, principalSource: 'librechat_jwt' };
+const creation = { protocolVersion: 1, operation: 'create_worktree', ...lane, commit: 'a'.repeat(40) } as const;
+
+async function checkpointFixture(admit = true, acknowledge = true) {
+  const proof = new RedisBridgeStore(redis, 600, 1000, 3, false, true, true);
+  await redis.set(pairingKey, '4');
+  const binding = { tenantId: owner.tenantId, principal: { type: 'tenant', id: owner.tenantId } } as const;
+  const pairings = new RedisBridgePairingStore(redis);
+  const identity = createBridgeIdentity();
+  const code = (await pairings.issue(workerId, binding)).code;
+  const { credential } = await pairings.redeem({ workerId, code, publicKey: identity.publicKey });
+  const authorize = (token = credential) => {
+    const request = { credential: token, method: 'POST', path: '/test-checkpoint', body: '{}',
+      nonce: randomUUID(), timestamp: new Date().toISOString() };
+    return pairings.authorize({ workerId, ...request, signature: signBridgeRequest(identity.privateKey, request) });
+  };
+  const auth = await authorize();
+  const identityId = auth.identityId!;
+  const generation = await proof.register({ protocolVersion: 1, workerId, incarnationId, identityId,
+    binding,
+    capabilities: {
+      sandboxProfile: 'native-srt', statefulWorkspace: false, runtimes: ['bash'],
+      workspaceLeaseSlots: 2, requiresReadyConfirmation: true,
+      workspaceTools: { protocolVersion: 1, worktreeOwnerScope: true, operations: ['create_worktree'],
+        workspaces: [{ id: lane.workspaceId, workspaceScopes: ['git_linked_worktree'], operations: ['create_worktree'] }] },
+    },
+  }, auth);
+  await proof.confirmReady(workerId, incarnationId, generation);
+  const requests = new RedisWorkspaceRequests(redis, proof);
+  await requests.submit({ owner: principal, requestId, workerId, requireTenantBinding: true,
+    request: creation, queueWaitMs: 300_000, executionTimeoutMs: 30_000 });
+  await tick(requests);
+  const [key] = await redis.zrange(activeKey, 0, -1);
+  const assignment = (await proof.lease(workerId, incarnationId, 0, undefined, identityId, 0))!;
+  if (acknowledge) {
+    await proof.acknowledgeLease(workerId, incarnationId, assignment.assignmentId, assignment.generation,
+      assignment.leaseToken);
+  }
+  const id = assignment.assignmentId;
+  const receipt = `codeapi:bridge:v1:assignment:${id}:workspace-fence-owner`;
+  const settlementKey = `codeapi:bridge:v1:assignment:${id}:settlement`;
+  const epoch = (await redis.hget(receipt, 'epoch'))!;
+  const candidate = { epoch, commitment: 'b'.repeat(64) };
+  if (admit) await redis.hset(receipt, 'checkpointAdmissionV1', JSON.stringify({
+    version: 1, epoch, ownerScope: assignment.worktreeOwnerScope, tenantId: owner.tenantId, pairingGeneration: '4',
+  }));
+  const result = { protocolVersion: 1 as const, generation: assignment.generation, incarnationId,
+    leaseToken: assignment.leaseToken, status: 'fulfilled' as const, result: creation };
+  const cleanup = (store = proof, ticket = candidate, authorization: typeof auth | null = auth) =>
+    store.confirmWorkspaceCleanup(workerId, id, rejection(assignment, 'local cleanup confirmed'),
+      undefined, identityId, ticket, authorization ?? undefined);
+  const settle = (store = proof, ticket = candidate, body = result, authorization: typeof auth | null = auth) =>
+    store.settle(workerId, id, body, undefined, identityId, false, ticket, authorization ?? undefined);
+  return { proof, requests, key, id, receipt, settlementKey, candidate, cleanup, settle, result,
+    auth, authorize, pairings, identityId };
+}
+
+for (const order of ['cleanup-first', 'finalization-first'] as const) {
+  checkpointTest(`checkpoint joins ${order} before native fence release, including lost replies`, async () => {
+    const f = await checkpointFixture();
+    const certificate = () => redis.hget(f.receipt, 'checkpointCertificateV1');
+    const evalOriginal = redis.eval.bind(redis);
+    let phase = 'settlement';
+    let observed = 0;
+    const lost = spyOn(redis, 'eval').mockImplementation((async (...args: Parameters<Redis['eval']>) => {
+      const reply = await evalOriginal(...args);
+      const script = String(args[0]);
+      if (phase === 'settlement' && script.includes('checkpointCommitment')) throw new Error('lost settle reply');
+      if (phase === 'seal' && script.includes('committedAtMs')) {
+        phase = 'retry';
+        ++observed;
+        expect(await certificate()).not.toBeNull();
+        expect(await redis.get(laneFence)).toBeNull();
+        expect(await redis.hget(slotsKey, 'a:0')).toBe(f.id);
+        throw new Error('lost seal reply');
+      }
+      return reply;
+    }) as Redis['eval']);
+    try {
+      await expect(f.settle()).rejects.toThrow('lost settle reply');
+      phase = 'first vote';
+      // Same result, different commitment: retry must not create a new winner.
+      await f.settle(f.proof, { ...f.candidate, commitment: 'c'.repeat(64) });
+      const raw = (await redis.get(f.settlementKey))!;
+      const digest = createHash('sha256').update(raw).digest('hex');
+      expect(JSON.parse(raw)).toEqual(f.result);
+      expect(await redis.hget(f.receipt, 'checkpointCommitment')).toBe(f.candidate.commitment);
+      expect(await redis.hget(f.receipt, 'checkpointSettlementDigest')).toBe(digest);
+      if (order === 'cleanup-first') await f.cleanup();
+      else await tick(f.requests);
+      expect(await certificate()).toBeNull();
+      expect(await redis.get(laneFence)).toBe(f.id);
+      expect(await redis.hget(slotsKey, 'a:0')).toBe(f.id);
+      phase = 'seal';
+      if (order === 'cleanup-first') await expect(tick(f.requests)).rejects.toThrow('lost seal reply');
+      else await expect(f.cleanup()).rejects.toThrow('lost seal reply');
+      expect(observed).toBe(1);
+      const sealed = (await certificate())!;
+      expect(JSON.parse(sealed)).toEqual({ version: 1, ...f.candidate, settlementDigest: digest,
+        committedAtMs: expect.any(Number) });
+      // Replacement API retries finalization/cleanup without running another lease.
+      await f.cleanup();
+      await tick(new RedisWorkspaceRequests(redis, f.proof));
+      expect(await certificate()).toBe(sealed);
+      expect(await redis.hlen(slotsKey)).toBe(0);
+      expect(await redis.zcard(activeKey)).toBe(0);
+      expect(await redis.pttl(f.receipt)).toBeGreaterThan(0);
+      expect(await f.requests.get(principal, requestId)).toMatchObject({ state: 'completed', result: creation });
+      expect(await f.requests.get(principal, requestId)).not.toHaveProperty('checkpointSettlementDigest');
+      expect(await f.proof.lease(workerId, incarnationId, 0, undefined, f.identityId, 0)).toBeUndefined();
+    } finally { lost.mockRestore(); }
+  });
+}
+
+for (const legacy of ['admission', 'settlement', 'terminal outcome', 'finalizer', 'cleanup'] as const) {
+  checkpointTest(`older ${legacy} cannot be upgraded into a checkpoint by retries`, async () => {
+    const f = await checkpointFixture(legacy !== 'admission');
+    const older = new RedisWorkspaceRequests(redis, bridge);
+    await f.settle(legacy === 'settlement' ? bridge : f.proof);
+    if (legacy === 'terminal outcome') {
+      const pause = spyOn(bridge, 'finishDurableWorkspaceTool').mockRejectedValue(new Error('stopped before commit'));
+      try { await expect(tick(older)).rejects.toThrow('stopped before commit'); } finally { pause.mockRestore(); }
+    }
+    if (legacy === 'finalizer') {
+      const pause = spyOn(f.proof, 'finishDurableWorkspaceTool').mockRejectedValue(new Error('stopped before commit'));
+      try { await expect(tick(f.requests)).rejects.toThrow('stopped before commit'); } finally { pause.mockRestore(); }
+      await tick(older);
+    }
+    await f.cleanup(legacy === 'cleanup' ? bridge : f.proof);
+    await f.settle();
+    await f.cleanup();
+    await tick(f.requests);
+    expect(await redis.hget(f.receipt, 'checkpointCertificateV1')).toBeNull();
+    expect(await redis.get(laneFence)).toBeNull();
+    expect(await redis.hlen(slotsKey)).toBe(0);
+    expect(await f.requests.get(principal, requestId)).toMatchObject({ state: 'completed', result: creation });
+  });
+}
+
+for (const failure of ['digest', 'epoch', 'reset', 'pairing', 'parent fence', 'wrong type', 'unacknowledged', 'invalid result'] as const) {
+  checkpointTest(`checkpoint fails closed on ${failure} without changing ordinary reconciliation`, async () => {
+    const f = await checkpointFixture(true, failure !== 'unacknowledged');
+    const stale = { ...f.candidate, epoch: '9007199254740993' };
+    await f.settle(f.proof, failure === 'epoch' ? stale : f.candidate, failure === 'invalid result'
+      ? { ...f.result, result: { ...creation, commit: 'c'.repeat(40) } } : f.result);
+    if (failure === 'digest') {
+      // Equivalent parsed JSON is not equivalent accepted bytes.
+      const raw = (await redis.get(f.settlementKey))!;
+      await redis.set(f.settlementKey, ` ${raw}`, 'KEEPTTL');
+    }
+    if (failure === 'pairing') await redis.incr(pairingKey);
+    if (failure === 'parent fence') await redis.set(fenceKey('native-workspace:primary'), 'held');
+    if (failure === 'wrong type') {
+      await redis.del(pairingKey);
+      await redis.hset(pairingKey, 'wrong', 'type');
+    }
+    if (failure === 'reset') {
+      // Simulate the epoch increment at the reset/successor boundary without
+      // touching the base control path's reservation or current fence.
+      await redis.incr(`${laneFence}:epoch`);
+      await expect(f.cleanup()).rejects.toMatchObject({ code: 'ASSIGNMENT_FENCED' });
+    } else await f.cleanup();
+    await tick(f.requests);
+    expect(await redis.hget(f.receipt, 'checkpointCertificateV1')).toBeNull();
+    const state = failure === 'invalid result' ? 'failed' : 'completed';
+    expect(await f.requests.get(principal, requestId)).toMatchObject({ state });
+    const kept = failure === 'reset' || failure === 'invalid result';
+    expect(await redis.get(laneFence)).toBe(kept ? f.id : null);
+    expect(await redis.hget(slotsKey, 'a:0')).toBe(kept ? f.id : null);
+  });
+}
+
+checkpointTest('a checkpoint replacement claimant seals a completed outcome and late cleanup cannot touch a successor', async () => {
+  const f = await checkpointFixture();
+  await f.settle();
+  let resume!: () => void;
+  let entered!: () => void;
+  const paused = new Promise<void>(resolve => { resume = resolve; });
+  const reached = new Promise<void>(resolve => { entered = resolve; });
+  const finish = f.proof.finishDurableWorkspaceTool.bind(f.proof);
+  const stopped = spyOn(f.proof, 'finishDurableWorkspaceTool').mockImplementation(async record => {
+    entered();
+    await paused;
+    await finish(record);
+  });
+  const first = tick(f.requests);
+  try {
+    await Promise.race([reached, first.then(() => { throw new Error('finalizer did not pause'); })]);
+    expect(await f.requests.get(principal, requestId)).toMatchObject({ state: 'completed' });
+    await f.cleanup();
+    expect(await redis.hget(f.receipt, 'checkpointCertificateV1')).toBeNull();
+    expect(await redis.hget(slotsKey, 'a:0')).toBe(f.id);
+    await redis.pexpire(`${f.key}:claim`, 0);
+    const replacement = new RedisBridgeStore(redis, 600, 1000, 3, false, true, true);
+    const requests = new RedisWorkspaceRequests(redis, replacement);
+    await tick(requests);
+    const certificate = await redis.hget(f.receipt, 'checkpointCertificateV1');
+    expect(certificate).not.toBeNull();
+    expect(await redis.hlen(slotsKey)).toBe(0);
+    await requests.submit({ owner: principal, requestId: 'request-00000000002', workerId, requireTenantBinding: true,
+      request: creation, queueWaitMs: 300_000, executionTimeoutMs: 30_000 });
+    await tick(requests);
+    const successor = (await replacement.lease(workerId, incarnationId, 0, undefined, f.identityId, 0))!;
+    await expect(f.cleanup()).rejects.toMatchObject({ code: 'ASSIGNMENT_FENCED' });
+    resume();
+    await first;
+    expect(await redis.get(laneFence)).toBe(successor.assignmentId);
+    expect(await redis.hget(slotsKey, 'a:0')).toBe(successor.assignmentId);
+    expect(await redis.hget(f.receipt, 'checkpointCertificateV1')).toBe(certificate);
+  } finally {
+    resume();
+    await first.catch(() => undefined);
+    stopped.mockRestore();
+  }
+});
+
+checkpointTest('the checkpoint cancellation wait path hashes the actual settlement winner', async () => {
+  const f = await checkpointFixture();
+  await f.requests.cancel(principal, requestId);
+  const get = redis.get.bind(redis);
+  let intercepted = false;
+  const race = spyOn(redis, 'get').mockImplementation((async (...args: Parameters<Redis['get']>) => {
+    if (args[0] === f.settlementKey && !intercepted) {
+      intercepted = true;
+      await f.settle();
+      return null;
+    }
+    return get(...args);
+  }) as Redis['get']);
+  try { await tick(f.requests); } finally { race.mockRestore(); }
+  expect(intercepted).toBe(true);
+  await f.cleanup();
+  expect(await redis.hget(f.receipt, 'checkpointCertificateV1')).not.toBeNull();
+  expect(await f.requests.get(principal, requestId)).toMatchObject({ state: 'completed', cancelRequested: true });
+});
+
+checkpointTest('confirmed stop cannot turn a checkpoint settlement into a cleanup vote', async () => {
+  const f = await checkpointFixture();
+  await f.settle();
+  await f.proof.recoverStoppedWorker(workerId, incarnationId);
+  await expect(f.cleanup()).rejects.toMatchObject({ code: 'ASSIGNMENT_FENCED' });
+  await tick(f.requests);
+  expect(await redis.hget(f.receipt, 'checkpointCertificateV1')).toBeNull();
+  expect(await redis.get(laneFence)).toBe(`quarantined:${f.id}`);
+  expect(await redis.hlen(slotsKey)).toBe(0);
+  expect(await f.requests.get(principal, requestId)).toMatchObject({ state: 'completed', result: creation });
+});
+
+async function beforeCheckpointCas(phase: 'settlement' | 'cleanup' | 'finalization', action: () => Promise<unknown>, run: () => Promise<unknown>) {
+  const marker = { settlement: "'checkpointCommitment',", cleanup: "'checkpointCleanupVote', digest",
+    finalization: "'checkpointFinalizationVote', digest" }[phase];
+  const original = redis.eval.bind(redis);
+  let hit = 0;
+  const race = spyOn(redis, 'eval').mockImplementation((async (...args: Parameters<Redis['eval']>) => {
+    if (String(args[0]).includes(marker)) {
+      ++hit;
+      await action();
+    }
+    return original(...args);
+  }) as Redis['eval']);
+  try { await run(); } finally { race.mockRestore(); }
+  expect(hit).toBe(1);
+}
+
+async function expectOrdinaryCheckpointCompletion(f: Awaited<ReturnType<typeof checkpointFixture>>) {
+  expect(await redis.hget(f.receipt, 'checkpointCertificateV1')).toBeNull();
+  expect(await redis.hmget(f.receipt, 'localCleanup', 'resultCommitted')).toEqual(['1', '1']);
+  expect(await redis.get(laneFence)).toBeNull();
+  expect(await redis.hlen(slotsKey)).toBe(0);
+  const status = await f.requests.get(principal, requestId);
+  expect(status).toMatchObject({ state: 'completed', result: creation });
+  expect(status).not.toHaveProperty('checkpointSettlementDigest');
+}
+
+for (const phase of ['settlement', 'cleanup'] as const) {
+  for (const mismatch of ['missing', 'worker', 'tenant', 'identity', 'generation'] as const) {
+    checkpointTest(`checkpoint ${phase} ignores ${mismatch} paired authorization`, async () => {
+      const f = await checkpointFixture();
+      const auth = { ...f.auth };
+      if (mismatch === 'worker') auth.workerId = 'other-worker';
+      if (mismatch === 'tenant') auth.binding = { ...auth.binding!, tenantId: 'other-tenant' };
+      if (mismatch === 'identity') auth.identityId = 'other-identity';
+      if (mismatch === 'generation') auth.pairingGeneration++;
+      const authorization = mismatch === 'missing' ? null : auth;
+      await f.settle(f.proof, f.candidate, f.result, phase === 'settlement' ? authorization : f.auth);
+      expect(await redis.get(f.settlementKey)).toBe(JSON.stringify(f.result));
+      await f.cleanup(f.proof, f.candidate, phase === 'cleanup' ? authorization : f.auth);
+      expect(await redis.hget(f.receipt, phase === 'settlement' ? 'checkpointCommitment' : 'checkpointCleanupVote')).toBeNull();
+      await tick(f.requests);
+      await expectOrdinaryCheckpointCompletion(f);
+    });
+  }
+
+  for (const change of ['rotation', 'signer removed', 'generation', 'credential tenant', 'admission bytes'] as const) {
+    checkpointTest(`checkpoint ${phase} rechecks ${change} at Redis CAS`, async () => {
+      const f = await checkpointFixture();
+      // Obtain a valid signed authorization during rotation grace, when signing and active digests differ.
+      await f.pairings.rotate(workerId);
+      const auth = await f.authorize();
+      expect(auth.activeCredentialId).not.toBe(auth.credentialId);
+      if (phase === 'cleanup') await f.settle(f.proof, f.candidate, f.result, auth);
+      await beforeCheckpointCas(phase, async () => {
+        if (change === 'rotation') return f.pairings.rotate(workerId);
+        if (change === 'signer removed') return redis.del(credentialDigestKey(auth.credentialId));
+        if (change === 'generation') return redis.incr(pairingKey);
+        if (change === 'admission bytes') {
+          const raw = await redis.hget(f.receipt, 'checkpointAdmissionV1');
+          return redis.hset(f.receipt, 'checkpointAdmissionV1', ` ${raw}`);
+        }
+        const key = credentialDigestKey(auth.activeCredentialId);
+        const credential = JSON.parse((await redis.get(key))!);
+        credential.binding.tenantId = 'other-tenant';
+        return redis.set(key, JSON.stringify(credential), 'KEEPTTL');
+      }, () => phase === 'settlement' ? f.settle(f.proof, f.candidate, f.result, auth) : f.cleanup(f.proof, f.candidate, auth));
+      expect(await redis.get(f.settlementKey)).toBe(JSON.stringify(f.result));
+      expect(await redis.hget(f.receipt, phase === 'settlement' ? 'checkpointCommitment' : 'checkpointCleanupVote')).toBeNull();
+      if (phase === 'settlement') await f.cleanup(f.proof, f.candidate, auth);
+      await tick(f.requests);
+      await expectOrdinaryCheckpointCompletion(f);
+    });
+  }
+}
+
+for (const change of ['rotation', 'revocation', 'active credential removed', 'metadata bytes'] as const) {
+  checkpointTest(`checkpoint finalization cannot seal if ${change} wins after cleanup`, async () => {
+    const f = await checkpointFixture();
+    await f.settle();
+    await f.cleanup();
+    expect(await redis.hget(f.receipt, 'checkpointCleanupVote')).not.toBeNull();
+    await beforeCheckpointCas('finalization', async () => {
+      if (change === 'rotation') return f.pairings.rotate(workerId);
+      if (change === 'revocation') return f.pairings.revoke(workerId);
+      if (change === 'active credential removed') {
+        const key = workerIdentityKey(workerId);
+        expect(await redis.get(key)).toBe(f.auth.activeCredentialId);
+        return redis.del(credentialDigestKey(f.auth.activeCredentialId));
+      }
+      const raw = await redis.hget(f.receipt, 'metadata');
+      return redis.hset(f.receipt, 'metadata', ` ${raw}`);
+    }, () => tick(f.requests));
+    expect(await redis.hget(f.receipt, 'checkpointFinalizationVote')).toBeNull();
+    await expectOrdinaryCheckpointCompletion(f);
+  });
+}
+
+checkpointTest('fresh authorization after rotation cannot join earlier checkpoint votes', async () => {
+  const f = await checkpointFixture();
+  await f.settle();
+  await tick(f.requests);
+  expect(await redis.hget(f.receipt, 'checkpointFinalizationVote')).not.toBeNull();
+  const { credential } = await f.pairings.rotate(workerId);
+  const auth = await f.authorize(credential);
+  expect(auth.identityId).toBe(f.auth.identityId);
+  expect(auth.pairingGeneration).toBe(f.auth.pairingGeneration);
+  await f.cleanup(f.proof, f.candidate, auth);
+  expect(await redis.hget(f.receipt, 'checkpointCleanupVote')).toBeNull();
+  await expectOrdinaryCheckpointCompletion(f);
+});
+
+checkpointTest('a live grace signer can vote without changing the active checkpoint authority', async () => {
+  const f = await checkpointFixture();
+  const { credential } = await f.pairings.rotate(workerId);
+  const grace = await f.authorize();
+  const active = await f.authorize(credential);
+  expect(grace.credentialId).not.toBe(active.credentialId);
+  expect(grace.activeCredentialId).toBe(active.activeCredentialId);
+  await f.settle(f.proof, f.candidate, f.result, grace);
+  await f.cleanup(f.proof, f.candidate, active);
+  // Expiry of a grace signer after its vote does not change the active pairing.
+  await redis.del(credentialDigestKey(grace.credentialId));
+  await tick(f.requests);
+  expect(await redis.hget(f.receipt, 'checkpointCertificateV1')).not.toBeNull();
+  expect(await redis.get(laneFence)).toBeNull();
+});
+
+for (const phase of ['settlement', 'cleanup'] as const) {
+  checkpointTest(`real pairing revocation preserves the ordinary ${phase} fence`, async () => {
+    const f = await checkpointFixture();
+    if (phase === 'cleanup') await f.settle();
+    await beforeCheckpointCas(phase, () => f.pairings.revoke(workerId), async () => {
+      await expect(phase === 'settlement' ? f.settle() : f.cleanup()).rejects.toMatchObject({ code: 'ASSIGNMENT_FENCED' });
+    });
+    expect(await redis.hget(f.receipt, phase === 'settlement' ? 'checkpointCommitment' : 'checkpointCleanupVote')).toBeNull();
+    expect(await redis.hget(f.receipt, 'checkpointCertificateV1')).toBeNull();
+  });
+}

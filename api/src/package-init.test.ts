@@ -100,6 +100,14 @@ for (const oldRuntimeExists of [false, true]) {
                 'original initialization'
             );
 
+            const artifactRuntime = path.join(root, 'artifact runtime');
+            const installed = path.join(root, 'installed');
+            fs.mkdirSync(artifactRuntime);
+            fs.writeFileSync(
+                path.join(artifactRuntime, 'install.sh'),
+                `printf '%s\\n' "$@" >> '${installed}'\n`
+            );
+
             const forbidden = path.join(root, 'forbidden');
             fs.mkdirSync(forbidden);
             for (const binary of [
@@ -134,6 +142,7 @@ for (const oldRuntimeExists of [false, true]) {
                 BUN_VERSION: '1.4.4',
                 BASH_PACKAGE_VERSION: '5.2.0',
                 JS_PACKAGE_MANIFEST: manifest,
+                ARTIFACT_RUNTIME: artifactRuntime,
             };
             for (let pass = 0; pass < 2; pass += 1) {
                 const initialized = Bun.spawnSync({
@@ -148,6 +157,9 @@ for (const oldRuntimeExists of [false, true]) {
                 expect(
                     fs.readFileSync(path.join(packages, '.initialized'), 'utf8')
                 ).toBe('original initialization');
+                expect(fs.readFileSync(installed, 'utf8')).toBe(
+                    `${path.join(packages, 'bun/1.4.4')}\n`.repeat(pass + 1)
+                );
                 for (const runtime of runtimes) {
                     const destination = path.join(packages, runtime.directory);
                     const oldModules = path.join(

@@ -1,6 +1,8 @@
 export const NATIVE_SRT_COMMAND_POLICY_PRESETS = [
   'restricted',
+  'restricted-local',
   'trusted-vm',
+  'full',
 ] as const;
 
 export type NativeSrtCommandPolicyPreset =
@@ -13,7 +15,20 @@ export interface NativeSrtCommandPolicy {
     outbound: 'allowlist' | 'unrestricted';
     allowLocalBinding: boolean;
     allowAllUnixSockets: boolean;
+    /**
+     * Unix sockets only beneath the command's own workspace and private scratch
+     * directory. Enforced by Seatbelt on macOS; the Linux runtime cannot filter
+     * sockets by path, so there they all stay blocked. Absent, never `false`, on
+     * presets without it, so their serialized policy and digest do not change.
+     */
+    allowOwnedUnixSockets?: true;
   };
+  /**
+   * `host`: commands read the whole disk except the credential locations in
+   * `host-access.ts`, instead of having the home directory hidden. Writes stay
+   * confined to the workspace and private scratch. Absent on other presets.
+   */
+  filesystem?: { read: 'host' };
 }
 
 const PRESETS: Record<NativeSrtCommandPolicyPreset, NativeSrtCommandPolicy> = {
@@ -26,6 +41,16 @@ const PRESETS: Record<NativeSrtCommandPolicyPreset, NativeSrtCommandPolicy> = {
       allowAllUnixSockets: false,
     },
   },
+  'restricted-local': {
+    version: 1,
+    preset: 'restricted-local',
+    network: {
+      outbound: 'allowlist',
+      allowLocalBinding: true,
+      allowAllUnixSockets: false,
+      allowOwnedUnixSockets: true,
+    },
+  },
   'trusted-vm': {
     version: 1,
     preset: 'trusted-vm',
@@ -34,6 +59,17 @@ const PRESETS: Record<NativeSrtCommandPolicyPreset, NativeSrtCommandPolicy> = {
       allowLocalBinding: true,
       allowAllUnixSockets: true,
     },
+  },
+  full: {
+    version: 1,
+    preset: 'full',
+    network: {
+      outbound: 'unrestricted',
+      allowLocalBinding: true,
+      allowAllUnixSockets: false,
+      allowOwnedUnixSockets: true,
+    },
+    filesystem: { read: 'host' },
   },
 };
 
@@ -50,11 +86,15 @@ export function resolveNativeSrtCommandPolicy(
 ): NativeSrtCommandPolicy {
   if (!isPreset(preset)) {
     throw new Error(
-      'Native SRT command policy preset must be restricted or trusted-vm',
+      'Native SRT command policy preset must be restricted, restricted-local, trusted-vm, or full',
     );
   }
   const policy = PRESETS[preset];
-  return { ...policy, network: { ...policy.network } };
+  return {
+    ...policy,
+    network: { ...policy.network },
+    ...(policy.filesystem ? { filesystem: { ...policy.filesystem } } : {}),
+  };
 }
 
 /** Validate a programmatic policy and return canonical preset-owned values. */
@@ -71,7 +111,10 @@ export function normalizeNativeSrtCommandPolicy(
       policy.network?.allowLocalBinding !==
         normalized.network.allowLocalBinding ||
       policy.network?.allowAllUnixSockets !==
-        normalized.network.allowAllUnixSockets)
+        normalized.network.allowAllUnixSockets ||
+      policy.network?.allowOwnedUnixSockets !==
+        normalized.network.allowOwnedUnixSockets ||
+      policy.filesystem?.read !== normalized.filesystem?.read)
   ) {
     throw new Error('Native SRT command policy does not match its preset');
   }

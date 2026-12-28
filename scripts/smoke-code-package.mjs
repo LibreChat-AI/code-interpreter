@@ -148,7 +148,7 @@ async function checkConsumer(expected) {
   for (const name of ['lc-code', 'librechat-code']) {
     const binTarget = resolve(packageRoot, manifest.bin[name]);
     assert.ok(binTarget !== packageRoot && within(packageRoot, binTarget), `Missing or invalid ${name} bin`);
-    assert.match(await readFile(binTarget, 'utf8'), /^#!\/usr\/bin\/env node\r?\n/);
+    assert.match(await readFile(binTarget, 'utf8'), /^#!\/bin\/sh\n":"; \/\/ .*exec node "\$0" "\$@"; exec bun /);
     const executable = join(modules, '.bin', name);
     assert.equal(await realpath(executable), await realpath(binTarget));
     if (process.platform !== 'win32') {
@@ -196,7 +196,8 @@ async function checkConsumer(expected) {
     assert.equal(reply.id, 'package-smoke');
     assert.equal(reply.ok, false);
     assert.equal(reply.code, 'COMMAND_UNAVAILABLE');
-    assert.deepEqual(reply.diagnostic, { stage: 'cleanup', reason: 'cleanup_failed' });
+    assert.deepEqual(reply.diagnostic, { stage: 'cleanup', reason: 'cleanup_failed', errorName: 'Error' });
+    assert.equal('errorMessage' in reply, false);
     assert.equal(reply.mutation, false);
     assert.equal(reply.requiresQuarantine, false);
     assert.equal(reply.fatal, false);

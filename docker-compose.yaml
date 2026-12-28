@@ -16,6 +16,8 @@ services:
             - CODEAPI_BRIDGE_MAX_WORKSPACE_LEASE_SLOTS=${CODEAPI_BRIDGE_MAX_WORKSPACE_LEASE_SLOTS:-1}
             - CODEAPI_BRIDGE_LANE_GIT=${CODEAPI_BRIDGE_LANE_GIT:-false}
             - CODEAPI_BRIDGE_DETACHED_COMMANDS=${CODEAPI_BRIDGE_DETACHED_COMMANDS:-true}
+            - CODEAPI_BRIDGE_COMMAND_RESOURCES=${CODEAPI_BRIDGE_COMMAND_RESOURCES:-true}
+            - CODEAPI_BRIDGE_COMMAND_SECRETS=${CODEAPI_BRIDGE_COMMAND_SECRETS:-true}
             - CODEAPI_BRIDGE_IMPORT_FILE_MAX_BYTES=${CODEAPI_BRIDGE_IMPORT_FILE_MAX_BYTES:-104857600}
             - CODEAPI_BRIDGE_WORKER_ID=${CODEAPI_BRIDGE_WORKER_ID:-}
             - CODEAPI_BRIDGE_RECOVERY_SERVER_ID=${CODEAPI_BRIDGE_RECOVERY_SERVER_ID:-}
@@ -54,7 +56,7 @@ services:
             - CODEAPI_INTERNAL_SERVICE_TOKEN=${CODEAPI_INTERNAL_SERVICE_TOKEN:-localdev-internal-service-token}
             - REDIS_HOST=redis
             - REDIS_PORT=6379
-            - REDIS_PASSWORD=localdev
+            - REDIS_PASSWORD=${CODEAPI_REDIS_PASSWORD:-localdev}
         depends_on:
             - redis
             - tool_call_server
@@ -74,6 +76,8 @@ services:
             - CODEAPI_BRIDGE_MAX_WORKSPACE_LEASE_SLOTS=${CODEAPI_BRIDGE_MAX_WORKSPACE_LEASE_SLOTS:-1}
             - CODEAPI_BRIDGE_LANE_GIT=${CODEAPI_BRIDGE_LANE_GIT:-false}
             - CODEAPI_BRIDGE_DETACHED_COMMANDS=${CODEAPI_BRIDGE_DETACHED_COMMANDS:-true}
+            - CODEAPI_BRIDGE_COMMAND_RESOURCES=${CODEAPI_BRIDGE_COMMAND_RESOURCES:-true}
+            - CODEAPI_BRIDGE_COMMAND_SECRETS=${CODEAPI_BRIDGE_COMMAND_SECRETS:-true}
             - CODEAPI_BRIDGE_WORKER_ID=${CODEAPI_BRIDGE_WORKER_ID:-}
             - CODEAPI_BRIDGE_RECOVERY_SERVER_ID=${CODEAPI_BRIDGE_RECOVERY_SERVER_ID:-}
             - CODEAPI_BRIDGE_ENROLLMENT_TTL_SECONDS=${CODEAPI_BRIDGE_ENROLLMENT_TTL_SECONDS:-0}
@@ -94,7 +98,7 @@ services:
             - CODEAPI_INTERNAL_SERVICE_TOKEN=${CODEAPI_INTERNAL_SERVICE_TOKEN:-localdev-internal-service-token}
             - REDIS_HOST=redis
             - REDIS_PORT=6379
-            - REDIS_PASSWORD=localdev
+            - REDIS_PASSWORD=${CODEAPI_REDIS_PASSWORD:-localdev}
             - PYTHON_CONCURRENCY=${PYTHON_CONCURRENCY:-1}
             - OTHER_CONCURRENCY=${OTHER_CONCURRENCY:-8}
             - WORKER_HEALTH_PORT=3113
@@ -111,7 +115,7 @@ services:
             target: production
         container_name: egress_gateway
         ports:
-            - 3190:3190
+            - 127.0.0.1:3190:3190
         environment:
             - SERVICE_NAME=egress-gateway
             - CODEAPI_HARDENED_SANDBOX_MODE=${CODEAPI_HARDENED_SANDBOX_MODE:-true}
@@ -124,7 +128,7 @@ services:
             - CODEAPI_INTERNAL_SERVICE_TOKEN=${CODEAPI_INTERNAL_SERVICE_TOKEN:-localdev-internal-service-token}
             - REDIS_HOST=redis
             - REDIS_PORT=6379
-            - REDIS_PASSWORD=localdev
+            - REDIS_PASSWORD=${CODEAPI_REDIS_PASSWORD:-localdev}
         depends_on:
             - file_server
             - tool_call_server
@@ -142,7 +146,7 @@ services:
             - TOOL_CALL_SESSION_EXPIRY=600
             - REDIS_HOST=redis
             - REDIS_PORT=6379
-            - REDIS_PASSWORD=localdev
+            - REDIS_PASSWORD=${CODEAPI_REDIS_PASSWORD:-localdev}
             - CODEAPI_INTERNAL_SERVICE_TOKEN=${CODEAPI_INTERNAL_SERVICE_TOKEN:-localdev-internal-service-token}
         depends_on:
             - redis
@@ -158,7 +162,7 @@ services:
         devices:
             - ${KVM_DEVICE_PATH:-/dev/kvm}:/dev/kvm
         ports:
-            - 2000:2000
+            - 127.0.0.1:2000:2000
         volumes:
             - ${SANDBOX_PACKAGES_PATH:-./data/pkgs}:/host-packages:ro
         environment:
@@ -210,18 +214,18 @@ services:
             target: production
         container_name: file_server
         ports:
-            - ${CODEAPI_FILE_SERVER_PORT:-13000}:3000
+            - 127.0.0.1:${CODEAPI_FILE_SERVER_PORT:-13000}:3000
         environment:
             - MINIO_BUCKET=test-bucket
             - MINIO_ENDPOINT=minio
             - MINIO_PORT=9000
             - MINIO_USE_SSL=false
-            - MINIO_ACCESS_KEY=minioadmin
-            - MINIO_SECRET_KEY=minioadmin
+            - MINIO_ACCESS_KEY=${CODEAPI_MINIO_ROOT_USER:-minioadmin}
+            - MINIO_SECRET_KEY=${CODEAPI_MINIO_ROOT_PASSWORD:-minioadmin}
             - FILE_SERVER_PORT=3000
             - REDIS_HOST=redis
             - REDIS_PORT=6379
-            - REDIS_PASSWORD=localdev
+            - REDIS_PASSWORD=${CODEAPI_REDIS_PASSWORD:-localdev}
             - CODEAPI_INTERNAL_SERVICE_TOKEN=${CODEAPI_INTERNAL_SERVICE_TOKEN:-localdev-internal-service-token}
         depends_on:
             - minio
@@ -230,9 +234,9 @@ services:
     redis:
         image: redis:7-alpine
         container_name: redis
-        command: redis-server --requirepass localdev --appendonly yes
+        command: ["redis-server", "--requirepass", "${CODEAPI_REDIS_PASSWORD:-localdev}", "--appendonly", "yes"]
         ports:
-            - ${CODEAPI_REDIS_PORT:-16379}:6379
+            - 127.0.0.1:${CODEAPI_REDIS_PORT:-16379}:6379
         volumes:
             - redis_data:/data
 
@@ -240,13 +244,13 @@ services:
         image: quay.io/minio/minio
         container_name: minio
         ports:
-            - ${CODEAPI_MINIO_PORT:-19000}:9000
-            - ${CODEAPI_MINIO_CONSOLE_PORT:-19001}:9001
+            - 127.0.0.1:${CODEAPI_MINIO_PORT:-19000}:9000
+            - 127.0.0.1:${CODEAPI_MINIO_CONSOLE_PORT:-19001}:9001
         volumes:
             - minio_data:/data
         environment:
-            - MINIO_ROOT_USER=minioadmin
-            - MINIO_ROOT_PASSWORD=minioadmin
+            - MINIO_ROOT_USER=${CODEAPI_MINIO_ROOT_USER:-minioadmin}
+            - MINIO_ROOT_PASSWORD=${CODEAPI_MINIO_ROOT_PASSWORD:-minioadmin}
         command: server /data --console-address ":9001"
 
 volumes:

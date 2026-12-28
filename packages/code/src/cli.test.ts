@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,6 +18,15 @@ test('CLI help presents lc-code as primary and retains the compatibility alias',
   assert.match(result.stdout, /^Usage: lc-code <command>/);
   assert.match(result.stdout, /Run lc-code setup --help/);
   assert.match(result.stdout, /librechat-code remains available as a compatibility alias/);
+});
+
+test('CLI prints the version of the package', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
+  for (const flag of ['--version', '-v']) {
+    const result = spawnSync(process.execPath, [fileURLToPath(new URL('./cli.js', import.meta.url)), flag], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, `${manifest.version}\n`);
+  }
 });
 
 test('CLI rejects an invalid worker ID before entering the run loop', () => {
@@ -127,7 +137,7 @@ test('CLI rejects an unknown native SRT command policy preset', () => {
   );
 
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /must be restricted or trusted-vm/);
+  assert.match(result.stderr, /must be restricted, restricted-local, trusted-vm, or full/);
 });
 
 test('CLI refuses a permissive policy when native commands are unavailable', () => {
@@ -387,6 +397,14 @@ test('CLI permits installation-scoped GitHub tokens only for a trusted VM with r
   };
   const restricted = spawnSync(process.execPath, [cli], { encoding: 'utf8', env: base });
   assert.match(restricted.stderr, /Installation-scoped GitHub tokens require the trusted-vm/);
+  const local = spawnSync(process.execPath, [cli], {
+    encoding: 'utf8',
+    env: { ...base, LIBRECHAT_CODE_COMMAND_POLICY_PRESET: 'restricted-local' },
+  });
+  assert.match(local.stderr, /Installation-scoped GitHub tokens require the trusted-vm/);
+  const notice = /restricted-local adds nothing to restricted on this platform/;
+  if (process.platform === 'darwin') assert.doesNotMatch(local.stderr, notice);
+  else assert.match(local.stderr, notice);
   const trusted = spawnSync(process.execPath, [cli], {
     encoding: 'utf8',
     env: { ...base, LIBRECHAT_CODE_COMMAND_POLICY_PRESET: 'trusted-vm' },
@@ -617,4 +635,35 @@ test('CLI host-only enterprise configuration sends App JWTs to GHES, never GitHu
   assert.equal(result.status, 1, result.stderr);
   assert.match(result.stderr, /GITHUB_REQUEST:https:\/\/github\.example\.test\/api\/v3\/app/);
   assert.doesNotMatch(result.stderr, /GITHUB_REQUEST:https:\/\/api\.github\.com/);
+});
+
+test('lc-code starts on a supported Node, and otherwise on Bun without project configuration', {
+  skip: process.platform === 'win32',
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'librechat-code-launch-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
+  const command = join(root, 'lc code');
+  await symlink(cli, command);
+  /** The fake Node answers the version check by running it on this version. */
+  const start = async (runtimes: { node?: string; bun?: boolean }) => {
+    const directory = await mkdtemp(join(root, 'bin-'));
+    const print = (name: string) => `printf '%s\\n' ${name} "$@"\n`;
+    if (runtimes.node) {
+      const check = `Object.defineProperty(process.versions, "node", { value: "${runtimes.node}" }); `;
+      await writeFile(join(directory, 'node'),
+        `#!/bin/sh\n[ "$1" = -e ] && exec '${process.execPath}' -e '${check}'"$2"\n${print('node')}`, { mode: 0o755 });
+    }
+    if (runtimes.bun) await writeFile(join(directory, 'bun'), `#!/bin/sh\n${print('bun')}`, { mode: 0o755 });
+    return spawnSync('/bin/sh', [command, 'run', 'two words'], { encoding: 'utf8', env: { PATH: directory } });
+  };
+  const node = `node\n${command}\nrun\ntwo words\n`;
+  const bun = `bun\n--no-env-file\n--config=/dev/null\n${command}\nrun\ntwo words\n`;
+  for (const version of ['22.21.0', '24.0.0']) assert.equal((await start({ node: version, bun: true })).stdout, node);
+  for (const version of ['18.20.4', '22.20.0']) assert.equal((await start({ node: version, bun: true })).stdout, bun);
+  assert.equal((await start({ bun: true })).stdout, bun);
+  assert.equal((await start({ node: '20.19.0' })).stdout, node);
+  const missing = await start({});
+  assert.equal(missing.status, 127);
+  assert.match(missing.stderr, /bun: .*not found/);
 });

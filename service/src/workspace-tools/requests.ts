@@ -1,8 +1,11 @@
 import { createHash, randomBytes } from 'crypto';
 import type Redis from 'ioredis';
-import type { WorkspaceToolRequest, WorkspaceToolResult } from '../../../packages/code/src/protocol';
-import type { RedisBridgeStore, RegisteredBridgeWorker, DurableWorkspaceAssignment, CodeBridgeWorkspaceSettlement } from '../bridge/store';
+import type { WorkspaceCommandResources, WorkspaceToolRequest, WorkspaceToolResult } from '../../../packages/code/src/protocol';
+import type {
+  RedisBridgeStore, RegisteredBridgeWorker, DurableWorkspaceAssignment, DurableWorkspaceError, CodeBridgeWorkspaceSettlement,
+} from '../bridge/store';
 import { BridgeAdmissionQueue } from '../bridge/admission';
+import { readCommandResources } from '../bridge/command-resources';
 import { BridgeStoreError, workspaceToolAdmissionId } from '../bridge/store';
 
 const PREFIX = 'codeapi:workspace-requests:v1';
@@ -16,6 +19,7 @@ export class WorkspaceRequestConflict extends Error {}
 export interface WorkspaceRequestOwner {
   tenantId: string;
   userId: string;
+  principalSource?: string;
 }
 
 export interface StoredWorkspaceRequest {
@@ -24,6 +28,7 @@ export interface StoredWorkspaceRequest {
   fingerprint: string;
   workerId: string;
   tenantId: string;
+  worktreeOwnerScope?: string;
   requireTenantBinding: boolean;
   request: WorkspaceToolRequest;
   registration: RegisteredBridgeWorker;
@@ -32,12 +37,15 @@ export interface StoredWorkspaceRequest {
   executionTimeoutMs: number;
   assignment?: DurableWorkspaceAssignment;
   settlement?: CodeBridgeWorkspaceSettlement;
+  checkpointSettlementDigest?: string;
+  rawOutcome?: string;
+  rawAssignment?: string;
   admittedAtMs?: number;
   finishedAtMs?: number;
   state: 'queued' | 'admitted' | 'completed' | 'failed' | 'cancelled';
   cancelRequested?: boolean;
   result?: WorkspaceToolResult;
-  error?: { code: string; message: string };
+  error?: DurableWorkspaceError;
 }
 
 export interface WorkspaceRequestStatus {
@@ -52,6 +60,8 @@ export interface WorkspaceRequestStatus {
   executionDeadlineAt?: string;
   cancelRequested: boolean;
   result?: WorkspaceToolResult;
+  /** What a completed command used. The router moves it into `result` for a caller that accepts it. */
+  resources?: WorkspaceCommandResources;
   error?: StoredWorkspaceRequest['error'];
 }
 
@@ -127,12 +137,20 @@ export class RedisWorkspaceRequests {
     const prepared = args.prepare == null ? undefined : await args.prepare();
     const release = async (): Promise<void> => { await prepared?.release?.().catch(() => undefined); };
     const request = prepared?.request ?? args.request;
+    // Local auth mode accepts a caller-supplied User-Id; it cannot establish ownership.
+    const worktreeOwnerScope = args.request.operation === 'create_worktree' &&
+      (args.owner.principalSource === 'librechat_jwt' || args.owner.principalSource === 'openid_reuse')
+      ? createHash('sha256').update(canonical([
+        'codeapi-worktree-owner-v1', args.owner.tenantId, args.owner.userId,
+      ])).digest('hex')
+      : undefined;
     const now = Date.now();
     const record: StoredWorkspaceRequest = {
       id: `durable-${randomBytes(18).toString('base64url')}`, key, fingerprint,
       workerId: args.workerId, tenantId: args.owner.tenantId,
       requireTenantBinding: args.requireTenantBinding,
       request, registration, createdAtMs: now,
+      ...(worktreeOwnerScope == null ? {} : { worktreeOwnerScope }),
       queueDeadlineAtMs: now + args.queueWaitMs,
       executionTimeoutMs: args.executionTimeoutMs, state: 'queued',
     };
@@ -182,6 +200,8 @@ export class RedisWorkspaceRequests {
       ...JSON.parse(fields.record) as StoredWorkspaceRequest,
       ...(fields.outcome == null ? {} : JSON.parse(fields.outcome)),
       state: fields.state as StoredWorkspaceRequest['state'],
+      rawOutcome: fields.outcome,
+      rawAssignment: fields.assignment,
       assignment: fields.assignment == null ? undefined : JSON.parse(fields.assignment),
       admittedAtMs: fields.admittedAtMs == null ? undefined : Number(fields.admittedAtMs),
       cancelRequested: fields.cancelRequested === '1',
@@ -192,6 +212,7 @@ export class RedisWorkspaceRequests {
     const rank = record.state === 'queued'
       ? await new BridgeAdmissionQueue(this.redis).position(record.workerId, record.id)
       : undefined;
+    const resources = record.state === 'completed' ? readCommandResources(record.settlement) : undefined;
     return {
       requestId, state: record.state, workerId: record.workerId,
       workspaceId: record.request.workspaceId,
@@ -200,6 +221,7 @@ export class RedisWorkspaceRequests {
       executionDeadlineAt: record.assignment?.expiresAt,
       cancelRequested: record.cancelRequested === true,
       result: record.result, error: record.error,
+      ...(resources === undefined ? {} : { resources }),
     };
   }
 

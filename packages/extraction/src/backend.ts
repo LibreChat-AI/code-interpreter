@@ -1,182 +1,216 @@
-import { spawn } from 'node:child_process';
-import { constants } from 'node:fs';
-import { mkdtemp, open, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { ExtractionError, policy, validateResult } from './protocol.js';
-import type { Format } from './protocol.js';
+import { constants } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { mkdtemp, open, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { ExtractionError, limits, mimeTypes, readResult } from './protocol.js';
+import type { Content, Path, Request } from './protocol.js';
+import type { Settings } from './config.js';
 
 export interface Backend {
     healthy: boolean;
+    /** A new, empty directory for one job. */
     create(): Promise<string>;
-    run(
-        job: string,
-        format: Format,
-        digest: string,
-        signal: AbortSignal
-    ): Promise<Buffer>;
+    /** Reads the file `input` in the directory of the job. */
+    run(job: string, request: Request, signal: AbortSignal): Promise<Content>;
     cleanup(job: string): Promise<void>;
 }
 export interface Runtime {
+    /** Holds the directories of the jobs and nothing else. */
     jobs: string;
+    /** The service is the first process of a container, which has everything to itself. */
+    container: boolean;
     guard: string;
-    python: string;
-    worker: string;
+    seal: string;
+    /** Ends a job that runs without the seal. */
+    sealed: string;
+    node: string;
+    program: string;
 }
-const parserErrors = new Set([
-    'INVALID_DOCUMENT',
-    'EMPTY_OUTPUT',
-    'OUTPUT_LIMIT',
-    'DECOMPRESSION_LIMIT',
-    'STRUCTURE_LIMIT',
-    'ENCRYPTED_DOCUMENT',
-    'UNSUPPORTED_ENCODING',
-    'UNSUPPORTED_CONTENT',
-    'RESOURCE_LIMIT',
-]);
-export class RestrictedBackend implements Backend {
-    healthy = true;
-    constructor(private readonly runtime: Runtime) {}
-    async create(): Promise<string> {
-        if (!this.healthy) throw new ExtractionError('UNAVAILABLE');
-        return mkdtemp(join(this.runtime.jobs, 'job-'));
-    }
-    private async execute(
-        job: string,
-        mode: string,
-        signal: AbortSignal
-    ): Promise<string> {
-        signal.throwIfAborted();
-        const status = await open(
-            join(job, 'status'),
-            constants.O_CREAT |
-                constants.O_EXCL |
-                constants.O_NOFOLLOW |
-                constants.O_RDWR,
-            0o600
-        );
+
+/** Exit code of the guard when it could not set up a job. */
+const NO_ISOLATION = 125;
+const PREFIX = 'job-';
+const jobOperations: Record<Path, string> = {
+    '/v1/extract-text': 'text',
+    '/v1/preview': 'preview',
+    '/v1/pdf-page-count': 'page-count',
+};
+
+const remove = (path: string) =>
+    rm(path, { recursive: true, force: true, maxRetries: 0 });
+const isMissing = (error: unknown) =>
+    error instanceof Error &&
+    'code' in error &&
+    (error.code === 'ENOENT' || error.code === 'ESRCH');
+
+/**
+ * Whether a process of the same user could look into this one or another one that runs already.
+ * The kernel gives the files of a process to root if its program is not readable, and only then
+ * is it closed to a job that has no Landlock.
+ */
+async function hasOpenProcesses(): Promise<boolean> {
+    const user = process.getuid?.();
+    for (const pid of await readdir('/proc')) {
+        if (!/^\d+$/.test(pid)) continue;
         try {
-            signal.throwIfAborted();
-            const child = spawn(
-                this.runtime.guard,
-                [job, this.runtime.python, this.runtime.worker, mode],
-                {
-                    detached: true,
-                    stdio: ['ignore', status.fd, 'ignore'],
-                    env: {},
-                }
-            );
-            const kill = () => {
-                if (
-                    child.pid &&
-                    child.exitCode === null &&
-                    child.signalCode === null
-                ) {
-                    try {
-                        process.kill(-child.pid, 'SIGKILL');
-                    } catch (error) {
-                        if ((error as NodeJS.ErrnoException).code !== 'ESRCH')
-                            this.healthy = false;
-                    }
-                }
-            };
-            signal.addEventListener('abort', kill, { once: true });
-            if (signal.aborted) kill();
-            let spawnError = false;
-            child.on('error', () => {
-                spawnError = true;
-            });
-            const code = await new Promise<number | null>(resolve =>
-                child.once('close', resolve)
-            );
-            signal.removeEventListener('abort', kill);
-            signal.throwIfAborted();
-            const stat = await status.stat();
-            if (
-                spawnError ||
-                !stat.isFile() ||
-                stat.nlink !== 1 ||
-                stat.size > 1024
-            )
-                throw new ExtractionError('UNAVAILABLE');
-            const buffer = Buffer.alloc(1025);
-            const { bytesRead } = await status.read(
-                buffer,
-                0,
-                buffer.length,
-                0
-            );
-            if (bytesRead > 1024) throw new ExtractionError('UNAVAILABLE');
-            const output = buffer.toString('ascii', 0, bytesRead);
-            if (code !== 0) {
-                const value = output.trim();
-                if (parserErrors.has(value))
-                    throw new ExtractionError(value as 'INVALID_DOCUMENT');
-                throw new ExtractionError(
-                    code === null ? 'RESOURCE_LIMIT' : 'UNAVAILABLE'
-                );
-            }
-            return output;
-        } finally {
-            await status.close();
+            if ((await stat(`/proc/${pid}/environ`)).uid === user) return true;
+        } catch (error) {
+            if (!isMissing(error)) throw error;
         }
     }
-    async probe(): Promise<void> {
+    return false;
+}
+
+export class RestrictedBackend implements Backend {
+    healthy = true;
+    /** Landlock ABI of the kernel, 0 without. Known after `start`. */
+    landlock = 0;
+
+    constructor(
+        private readonly runtime: Runtime,
+        private readonly settings: Settings
+    ) {}
+
+    /** Finds out what the kernel offers and reads a first document. */
+    async start(): Promise<void> {
+        const { signal, code } = await this.spawn(['landlock']);
+        if (signal || code === null || code === NO_ISOLATION)
+            throw new Error('ISOLATION_UNAVAILABLE');
+        this.landlock = code;
+        if (this.settings.requireLandlock && code < 3)
+            throw new Error('LANDLOCK_UNAVAILABLE');
+        if (!code && (await hasOpenProcesses()))
+            throw new Error('SERVICE_PROCESS_READABLE');
+        // A service that ended in the middle of a job left its directory.
+        await this.clear();
         const job = await this.create();
         try {
-            const output = await this.execute(
+            await writeFile(join(job, 'input'), 'a,b\n1,2\n');
+            await this.run(
                 job,
-                'probe',
-                AbortSignal.timeout(policy.deadlineMs)
+                { path: '/v1/preview', format: 'csv' },
+                AbortSignal.timeout(this.settings.deadlineMs)
             );
-            if (output.trim() !== 'READY')
-                throw new ExtractionError('UNAVAILABLE');
         } finally {
             await this.cleanup(job);
         }
     }
+
+    /** Without Landlock a job could read the files of another one, so there is no other one. */
+    get concurrency(): number {
+        return this.landlock ? this.settings.concurrency : 1;
+    }
+
+    async create(): Promise<string> {
+        if (!this.healthy) throw new ExtractionError('UNAVAILABLE');
+        return mkdtemp(join(this.runtime.jobs, PREFIX));
+    }
+
+    private spawn(
+        args: string[],
+        abort?: AbortSignal
+    ): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
+        return new Promise((resolve, reject) => {
+            const child = spawn(this.runtime.guard, args, {
+                stdio: 'ignore',
+                env: {},
+            });
+            const kill = () => child.kill('SIGKILL');
+            abort?.addEventListener('abort', kill, { once: true });
+            if (abort?.aborted) kill();
+            child.once('error', () => {
+                abort?.removeEventListener('abort', kill);
+                reject(new ExtractionError('UNAVAILABLE'));
+            });
+            child.once('close', (code, signal) => {
+                abort?.removeEventListener('abort', kill);
+                resolve({ code, signal });
+            });
+        });
+    }
+
     async run(
         job: string,
-        format: Format,
-        digest: string,
+        { path, format, offline, metafileLimits }: Request,
         signal: AbortSignal
-    ): Promise<Buffer> {
-        await this.execute(job, format, signal);
-        const file = await open(
-            join(job, 'result'),
-            constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+    ): Promise<Content> {
+        const { node, program, seal, sealed } = this.runtime;
+        await writeFile(
+            join(job, 'job.json'),
+            JSON.stringify({
+                operation: jobOperations[path],
+                name: `document.${format}`,
+                mimeType: mimeTypes[format],
+                offline,
+                metafileLimits,
+            }),
+            { flag: 'wx', mode: 0o600 }
         );
+        signal.throwIfAborted();
+        const { code } = await this.spawn(
+            [
+                job,
+                node,
+                program,
+                seal,
+                sealed,
+                String(process.pid),
+                String(this.settings.heapMb),
+                // One job may use several processors.
+                String(Math.ceil(this.settings.deadlineMs / 1000) * 4),
+            ],
+            signal
+        );
+        signal.throwIfAborted();
+        if (code !== 0)
+            throw new ExtractionError(
+                code === NO_ISOLATION ? 'UNAVAILABLE' : 'RESOURCE_LIMIT'
+            );
+        return readResult(await this.read(join(job, 'result.json')), {
+            path,
+            format,
+        });
+    }
+
+    private async read(path: string): Promise<Buffer> {
+        const file = await open(
+            path,
+            constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+        ).catch(() => {
+            throw new ExtractionError('INVALID_DOCUMENT');
+        });
         try {
-            const stat = await file.stat();
-            if (
-                !stat.isFile() ||
-                stat.nlink !== 1 ||
-                stat.size > policy.resultBytes
-            ) {
+            const found = await file.stat();
+            if (!found.isFile() || found.nlink !== 1)
+                throw new ExtractionError('INVALID_DOCUMENT');
+            if (found.size > limits.resultBytes)
                 throw new ExtractionError('OUTPUT_LIMIT');
-            }
-            const buffer = Buffer.alloc(stat.size + 1);
-            const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
-            if (bytesRead > policy.resultBytes)
-                throw new ExtractionError('OUTPUT_LIMIT');
-            const bytes = buffer.subarray(0, bytesRead);
-            signal.throwIfAborted();
-            validateResult(bytes, format, digest);
-            return bytes;
+            const bytes = Buffer.alloc(found.size);
+            const { bytesRead } = await file.read(bytes, 0, found.size, 0);
+            return bytes.subarray(0, bytesRead);
         } finally {
             await file.close();
         }
     }
+
+    /** Empties the places a job may have written to, once no job runs. */
+    private async clear(): Promise<void> {
+        const { jobs, container } = this.runtime;
+        // Without Landlock a job is not limited to its own directory.
+        const everywhere = container && !this.landlock;
+        for (const place of everywhere ? [jobs, '/dev/shm'] : [jobs])
+            for (const name of await readdir(place))
+                if (everywhere || name.startsWith(PREFIX))
+                    await remove(join(place, name));
+    }
+
     async cleanup(job: string): Promise<void> {
         try {
-            await rm(job, { recursive: true, force: true, maxRetries: 0 });
+            await remove(job);
+            if (!this.landlock) await this.clear();
         } catch {
             this.healthy = false;
             throw new ExtractionError('UNAVAILABLE');
         }
     }
-}
-
-/** Used by focused worker tests, not by HTTP callers. */
-export async function writeInput(job: string, input: Buffer): Promise<void> {
-    await writeFile(join(job, 'input'), input, { flag: 'wx', mode: 0o600 });
 }

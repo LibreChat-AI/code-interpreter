@@ -11,7 +11,7 @@ import {
   loadWorkspaceMutationQuarantine,
   loadWorkspaceMutationQuarantines,
 } from './storage.js';
-import { workspaceMutationGuard } from './workspace-guards.js';
+import { pendingMutationReason, workspaceMutationGuard } from './workspace-guards.js';
 
 import type { FileHandle } from 'node:fs/promises';
 import type { TestContext } from 'node:test';
@@ -166,3 +166,76 @@ test('an availability check waits for a marker that is still being armed', async
   await guard(path).detached!.clear('assignment');
   await guard(path).assertAvailable();
 });
+
+test('a restart finds the markers an earlier incarnation left on interrupted mutations and clears only those', async (t) => {
+  const path = await markerPath(t);
+  const earlier = guard(path);
+  await earlier.arm(pendingMutationReason('execute_command'), 'command');
+  await earlier.detached!.arm(pendingMutationReason('execute_command'), 'background');
+  assert.equal(await earlier.findInterrupted!(), undefined, 'a marker of this run is in flight');
+
+  const restarted = guard(path, 'incarnation-2');
+  const found = await restarted.findInterrupted!();
+  assert.equal(found?.operation, 'execute_command');
+  assert.ok(!Number.isNaN(Date.parse(found?.quarantinedAt ?? '')));
+  assert.equal((await loadWorkspaceMutationQuarantines(path)).length, 2, 'finding keeps every marker');
+  await found!.clear();
+  assert.deepEqual(await loadWorkspaceMutationQuarantines(path), []);
+  await restarted.assertAvailable();
+  assert.equal(await restarted.findInterrupted!(), undefined);
+});
+
+test('clearing a found lane never removes a marker armed after it was found', async (t) => {
+  const path = await markerPath(t);
+  await guard(path).arm(pendingMutationReason('write_file'), 'lost');
+  const restarted = guard(path, 'incarnation-2');
+  const found = await restarted.findInterrupted!();
+  await clearWorkspaceMutationQuarantine(path);
+  await restarted.arm(pendingMutationReason('edit_file'), 'newer');
+  await assert.rejects(found!.clear());
+  assert.equal((await loadWorkspaceMutationQuarantines(path))[0]?.ownerId, 'incarnation-2:newer');
+});
+
+for (const reason of [
+  'Environment preparation did not settle',
+  'Workspace programmatic execution is pending settlement',
+  pendingMutationReason('read_file'),
+  pendingMutationReason('remove_worktree'),
+  pendingMutationReason('create_worktree'),
+]) {
+  test(`a restart keeps every marker beside one that is not an interrupted mutation: ${reason}`, async (t) => {
+    const path = await markerPath(t);
+    const earlier = guard(path);
+    await earlier.arm(reason, 'other');
+    await earlier.detached!.arm(pendingMutationReason('execute_command'), 'background');
+    assert.equal(await guard(path, 'incarnation-2').findInterrupted!(), undefined);
+    assert.equal((await loadWorkspaceMutationQuarantines(path)).length, 2);
+  });
+}
+
+test('a live run releases only the markers of its own assignments that it names', async (t) => {
+  const path = await markerPath(t);
+  const running = guard(path);
+  await running.arm(pendingMutationReason('execute_command'), 'killed');
+  await running.detached!.arm(pendingMutationReason('execute_command'), 'background');
+  assert.equal(await running.findInterrupted!(live('killed')), undefined, 'an unnamed marker of this run stays');
+  const found = await running.findInterrupted!(live('killed', 'background'));
+  assert.equal(found?.operation, 'execute_command');
+  assert.equal((await loadWorkspaceMutationQuarantines(path)).length, 2, 'finding keeps every marker');
+  await found!.clear();
+  assert.deepEqual(await loadWorkspaceMutationQuarantines(path), []);
+});
+
+for (const reason of [
+  'Environment preparation did not settle',
+  'Workspace programmatic execution is pending settlement',
+  pendingMutationReason('create_worktree'),
+  pendingMutationReason('remove_worktree'),
+]) {
+  test(`a live run never releases a marker that is not an interrupted mutation: ${reason}`, async (t) => {
+    const path = await markerPath(t);
+    await guard(path).arm(reason, 'named');
+    assert.equal(await guard(path).findInterrupted!(live('named')), undefined);
+    assert.equal((await loadWorkspaceMutationQuarantines(path)).length, 1);
+  });
+}

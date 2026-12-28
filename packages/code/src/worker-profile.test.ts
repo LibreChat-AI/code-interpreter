@@ -95,6 +95,10 @@ test('worker profile arguments enable only explicitly granted permissions', () =
       }
     }
   }
+  assert.deepEqual(
+    workerProfileArguments({ ...profile('/srv'), allowWorkspaceCommands: true, commandPolicy: 'full' }).slice(-2),
+    ['--command-policy-preset', 'full'],
+  );
 });
 
 test('only an absent worker profile returns undefined', async t => {
@@ -149,6 +153,8 @@ test('profiles reject unknown fields, unsupported versions, invalid paths, and i
     ['null', null],
     ['array', []],
     ['unsupported version', { ...value, version: 2 }],
+    ['command policy without commands', { ...value, allowWorkspaceCommands: false, commandPolicy: 'full' }],
+    ['unknown command policy', { ...value, allowWorkspaceCommands: true, commandPolicy: 'trusted-vm' }],
     ['unknown root field', { ...value, credential: 'not-allowed' }],
     [
       'unknown private workspace field',

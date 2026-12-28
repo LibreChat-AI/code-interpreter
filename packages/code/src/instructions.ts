@@ -10,6 +10,24 @@ export interface RepositoryInstructionSnapshot {
     content: string;
 }
 
+/**
+ * Discovery is on unless the machine owner opts out with `--no-repository-instructions`
+ * or `LIBRECHAT_CODE_REPOSITORY_INSTRUCTIONS=false`. The former opt-in flag is accepted
+ * and changes nothing.
+ */
+export function repositoryInstructionsEnabled(input: {
+    optOut: boolean;
+    enabled?: string;
+}): boolean {
+    const enabled = input.enabled?.trim().toLowerCase() ?? '';
+    if (enabled !== '' && enabled !== 'true' && enabled !== 'false') {
+        throw new Error(
+            'LIBRECHAT_CODE_REPOSITORY_INSTRUCTIONS must be true or false',
+        );
+    }
+    return !input.optOut && enabled !== 'false';
+}
+
 /** Fixed-name, root-confined discovery. An unreadable AGENTS.md never selects a fallback. */
 export async function readRepositoryInstructions(
     root: string,

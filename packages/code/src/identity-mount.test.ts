@@ -5,6 +5,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import type { TestContext } from 'node:test';
 
 import { identityIsMountPoint } from './identity-mount.js';
 import { assertIdentityPathIsPrivate, saveBridgeIdentity } from './storage.js';
@@ -19,6 +20,13 @@ const identity = {
   credential: 'secret', expiresAt: '2099-01-01T00:00:00Z', publicKey: 'public', privateKey: 'private',
 };
 
+/** Mount tables are Linux-only: run its check on every host. macOS has its own in macos-storage.test.ts. */
+function useLinux(t: TestContext): void {
+  const platform = process.platform;
+  Object.defineProperty(process, 'platform', { value: 'linux' });
+  t.after(() => { Object.defineProperty(process, 'platform', { value: platform }); });
+}
+
 test('mount parsing detects same-device bind mounts and escaped path names', () => {
   for (const path of ['/home/worker/key.json', '/home/worker/key with\tline\nbreak\\040']) {
     assert.equal(identityIsMountPoint(mount(path), path), true);
@@ -31,6 +39,7 @@ test('mount parsing detects same-device bind mounts and escaped path names', () 
 });
 
 test('preflight and direct saves refuse mounted destinations without altering them', async (t) => {
+  useLinux(t);
   const root = await mkdtemp(join(tmpdir(), 'identity-mount-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const path = join(root, 'identity.json');
@@ -59,6 +68,7 @@ test('preflight and direct saves refuse mounted destinations without altering th
 });
 
 test('unavailable, malformed, and oversized mount tables fail before reserving a new identity', async (t) => {
+  useLinux(t);
   const root = await mkdtemp(join(tmpdir(), 'identity-mount-info-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const fixture = join(root, 'mountinfo');

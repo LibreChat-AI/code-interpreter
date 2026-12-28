@@ -26,6 +26,7 @@ import { captureWorkspaceRootIdentity } from ${JSON.stringify(
 import { WorkspaceRootAccess } from ${JSON.stringify(
     new URL('./root-access.js', import.meta.url).href
 )};
+const WORKERS = Number(process.env.UV_THREADPOOL_SIZE);
 const [root, cause, held] = process.argv.slice(1);
 const tools = await LocalWorkspaceTools.create({ workspaces: [{
     id: 'primary', root,
@@ -64,9 +65,11 @@ mock.method(WorkspaceRootAccess, 'open', async (...args) => {
 mock.method(prototype, 'read', function (...args) {
     physicalFd = this.fd;
     trackClose(this);
-    // This actual pipe read occupies the sole libuv worker until explicitly drained.
-    blocker = new Promise((resolve, reject) => fs.read(pipe, Buffer.alloc(1), 0, 1, null,
-        error => error ? reject(error) : resolve()));
+    // These actual pipe reads occupy every I/O worker until explicitly drained.
+    blocker = Promise.all(Array.from({ length: WORKERS }, () => new Promise((resolve, reject) =>
+        fs.read(pipe, Buffer.alloc(1), 0, 1, null, error => error ? reject(error) : resolve()))));
+    // Let the workers take the pipe reads first; Bun's pool does not promise queue order.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
     // Invoke Node's original FileHandle.read, including its active-I/O references.
     pendingIo = originalRead.apply(this, args).finally(() => { readSettled = true; });
     if (cause === 'deadline') elapsed = 10_000;
@@ -76,7 +79,7 @@ mock.method(prototype, 'read', function (...args) {
 });
 let released = false;
 function drain() {
-    if (!released) { released = true; fs.writeSync(pipe, Buffer.from('x')); }
+    if (!released) { released = true; fs.writeSync(pipe, Buffer.alloc(WORKERS)); }
 }
 const wallStart = Date.now();
 const pending = tools.execute({ protocolVersion: 1, operation: 'read_file', workspaceId: 'primary', path: 'file' }, controller.signal);
@@ -132,7 +135,8 @@ for (const cause of ['abort', 'deadline', 'early-deadline'] as const) {
                     // Node 20 can bypass the pool for regular files via io_uring.
                     env: {
                         ...process.env,
-                        UV_THREADPOOL_SIZE: '1',
+                        // Bun ignores a pool of one and falls back to one worker per CPU.
+                        UV_THREADPOOL_SIZE: '2',
                         UV_USE_IO_URING: '0',
                     },
                     timeout: 10_000,

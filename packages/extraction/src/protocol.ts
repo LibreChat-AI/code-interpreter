@@ -1,107 +1,153 @@
-import { createHash } from 'node:crypto';
+const MiB = 1024 * 1024;
+const spreadsheets = ['xlsx', 'xls', 'xlsb', 'ods'] as const;
 
-export const policy = Object.freeze({
-    inputBytes: 10 * 1024 * 1024,
-    textBytes: 1024 * 1024,
-    resultBytes: 3 * 1024 * 1024,
-    deadlineMs: 10_000,
-    maxSegments: 128,
+export const limits = Object.freeze({
+    textBytes: 15 * MiB,
+    /** A text may take twice its size and more as JSON. */
+    resultBytes: 64 * MiB,
+    maxSegments: 20_000,
 });
-export type Format = 'pdf' | 'docx';
+
+/** What the service does, by path. */
+export const operations = Object.freeze({
+    '/v1/extract-text': {
+        operation: 'document.extract-text',
+        formats: ['pdf', 'docx', 'pptx', 'odt', ...spreadsheets],
+        inputBytes: 15 * MiB,
+    },
+    '/v1/preview': {
+        operation: 'document.preview',
+        formats: ['docx', 'pptx', 'csv', ...spreadsheets],
+        inputBytes: 32 * MiB,
+    },
+    '/v1/pdf-page-count': {
+        operation: 'document.pdf-page-count',
+        formats: ['pdf'],
+        inputBytes: 32 * MiB,
+    },
+} as const);
+export type Path = keyof typeof operations;
+export type Format = typeof operations[Path]['formats'][number];
+
+const office = 'application/vnd.openxmlformats-officedocument';
+export const mimeTypes: Readonly<Record<Format, string>> = Object.freeze({
+    pdf: 'application/pdf',
+    docx: `${office}.wordprocessingml.document`,
+    pptx: `${office}.presentationml.presentation`,
+    xlsx: `${office}.spreadsheetml.sheet`,
+    xls: 'application/vnd.ms-excel',
+    xlsb: 'application/vnd.ms-excel.sheet.binary.macroenabled.12',
+    ods: 'application/vnd.oasis.opendocument.spreadsheet',
+    odt: 'application/vnd.oasis.opendocument.text',
+    csv: 'text/csv',
+});
+
+/** The answers of the document program for a file it cannot read. */
+const documentErrors = [
+    'INPUT_LIMIT',
+    'DECOMPRESSION_LIMIT',
+    'STRUCTURE_LIMIT',
+    'ENCRYPTED_DOCUMENT',
+    'EMPTY_OUTPUT',
+    'UNSUPPORTED_FORMAT',
+    'INVALID_DOCUMENT',
+] as const;
 export type ErrorCode =
+    | typeof documentErrors[number]
     | 'INVALID_REQUEST'
-    | 'INPUT_LIMIT'
+    | 'OUTPUT_LIMIT'
+    | 'RESOURCE_LIMIT'
     | 'BUSY'
     | 'DEADLINE'
     | 'CANCELLED'
-    | 'UNAVAILABLE'
-    | 'INVALID_DOCUMENT'
-    | 'EMPTY_OUTPUT'
-    | 'OUTPUT_LIMIT'
-    | 'DECOMPRESSION_LIMIT'
-    | 'STRUCTURE_LIMIT'
-    | 'ENCRYPTED_DOCUMENT'
-    | 'UNSUPPORTED_ENCODING'
-    | 'UNSUPPORTED_CONTENT'
-    | 'RESOURCE_LIMIT';
+    | 'UNAVAILABLE';
 export class ExtractionError extends Error {
     constructor(readonly code: ErrorCode) {
         super(code);
     }
+}
+
+export interface Request {
+    path: Path;
+    format: Format;
+    /** Preview: load no viewer from a CDN. */
+    offline?: boolean;
+    /** Preview: limits for EMF and WMF pictures in presentations. */
+    metafileLimits?: Record<string, number>;
 }
 export interface Segment {
     kind: 'page' | 'document';
     index: number;
     text: string;
 }
-export interface Result {
-    version: 1;
-    operation: 'document.extract-text';
-    format: Format;
-    inputSha256: string;
-    textBytes: number;
-    segments: Segment[];
+export type Content =
+    | { textBytes: number; segments: Segment[] }
+    | { html: string }
+    | { pages: number };
+
+const invalid = (): never => {
+    throw new ExtractionError('INVALID_DOCUMENT');
+};
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null && !Array.isArray(value);
+
+function readSegments(value: unknown, format: Format): Content {
+    if (!Array.isArray(value) || !value.length) return invalid();
+    if (value.length > (format === 'pdf' ? limits.maxSegments : 1))
+        throw new ExtractionError('STRUCTURE_LIMIT');
+    const kind = format === 'pdf' ? 'page' : 'document';
+    let textBytes = 0;
+    const segments = value.map((segment: unknown, position): Segment => {
+        const index = position + 1;
+        if (
+            !isRecord(segment) ||
+            segment.kind !== kind ||
+            segment.index !== index ||
+            typeof segment.text !== 'string'
+        )
+            return invalid();
+        const text = segment.text.toWellFormed();
+        textBytes += Buffer.byteLength(text);
+        return { kind, index, text };
+    });
+    if (textBytes > limits.textBytes) throw new ExtractionError('OUTPUT_LIMIT');
+    if (!segments.some(({ text }) => text.trim()))
+        throw new ExtractionError('EMPTY_OUTPUT');
+    return { textBytes, segments };
 }
-const keys = (value: object, expected: string[]) =>
-    Object.keys(value).length === expected.length &&
-    expected.every(key => Object.hasOwn(value, key));
-export function validateResult(
+
+/**
+ * Takes over what the document program left. That program read an unknown file, so nothing in its
+ * result counts before it was checked here.
+ */
+export function readResult(
     bytes: Buffer,
-    format: Format,
-    digest: string
-): Result {
-    if (bytes.length > policy.resultBytes)
-        throw new ExtractionError('OUTPUT_LIMIT');
-    let result: Result;
+    { path, format }: Pick<Request, 'path' | 'format'>
+): Content {
+    let result: unknown;
     try {
         result = JSON.parse(
             new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-        ) as Result;
+        );
     } catch {
-        throw new ExtractionError('INVALID_DOCUMENT');
+        return invalid();
     }
-    if (
-        !result ||
-        typeof result !== 'object' ||
-        !keys(result, [
-            'version',
-            'operation',
-            'format',
-            'inputSha256',
-            'textBytes',
-            'segments',
-        ]) ||
-        result.version !== 1 ||
-        result.operation !== 'document.extract-text' ||
-        result.format !== format ||
-        result.inputSha256 !== digest ||
-        !Array.isArray(result.segments) ||
-        !result.segments.length ||
-        result.segments.length > (format === 'pdf' ? policy.maxSegments : 1)
-    ) {
-        throw new ExtractionError('INVALID_DOCUMENT');
+    if (!isRecord(result)) return invalid();
+    if (result.ok !== true) {
+        const code = documentErrors.find(known => known === result.code);
+        throw new ExtractionError(code ?? 'INVALID_DOCUMENT');
     }
-    let size = 0;
-    let nonempty = false;
-    for (const [index, segment] of result.segments.entries()) {
-        if (
-            !segment ||
-            typeof segment !== 'object' ||
-            !keys(segment, ['kind', 'index', 'text']) ||
-            segment.kind !== (format === 'pdf' ? 'page' : 'document') ||
-            segment.index !== index + 1 ||
-            typeof segment.text !== 'string' ||
-            !segment.text.isWellFormed()
-        )
-            throw new ExtractionError('INVALID_DOCUMENT');
-        size += Buffer.byteLength(segment.text);
-        nonempty ||= Boolean(segment.text.trim());
+    if (path === '/v1/extract-text')
+        return readSegments(result.segments, format);
+    if (path === '/v1/preview') {
+        if (typeof result.html !== 'string' || !result.html) return invalid();
+        const html = result.html.toWellFormed();
+        if (Buffer.byteLength(html) > limits.textBytes)
+            throw new ExtractionError('OUTPUT_LIMIT');
+        return { html };
     }
-    if (size > policy.textBytes) throw new ExtractionError('OUTPUT_LIMIT');
-    if (size !== result.textBytes || !nonempty)
-        throw new ExtractionError('INVALID_DOCUMENT');
-    return result;
-}
-export function sha256(bytes: Buffer): string {
-    return createHash('sha256').update(bytes).digest('hex');
+    const { pages } = result;
+    return typeof pages === 'number' && Number.isSafeInteger(pages) && pages > 0
+        ? { pages }
+        : invalid();
 }

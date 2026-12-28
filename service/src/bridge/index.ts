@@ -12,6 +12,12 @@ export const bridgeStore = new RedisBridgeStore(
   env.BRIDGE_MAX_WORKSPACE_LEASE_SLOTS,
   env.BRIDGE_LANE_GIT,
   env.BRIDGE_DETACHED_COMMANDS,
+  undefined,
+  undefined,
+  undefined,
+  undefined,
+  env.BRIDGE_COMMAND_RESOURCES,
+  env.BRIDGE_COMMAND_SECRETS,
 );
 export const bridgePairings = new RedisBridgePairingStore(
   connection,

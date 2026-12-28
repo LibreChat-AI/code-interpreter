@@ -71,3 +71,36 @@ test('mount coordinates retain safe separate filesystems and escaped paths', () 
         /Too many/,
     );
 });
+
+test('mount coordinates accept Linux namespace handles and retain their aliases', () => {
+    const namespace = '2 1 0:5 net:[4026531833] /run/docker/netns/default rw - nsfs nsfs rw';
+    assertEnvironmentMountIsolation(
+        base + namespace,
+        ['/operator/app.yaml'],
+        ['/workspace'],
+    );
+    assertEnvironmentMountIsolation(
+        base + namespace + '\n3 1 0:5 net:[4026531834] /workspace/netns rw - nsfs nsfs rw',
+        ['/run/docker/netns/default'],
+        ['/workspace'],
+    );
+    assert.throws(
+        () =>
+            assertEnvironmentMountIsolation(
+                base + namespace + '\n3 1 0:5 net:[4026531833] /workspace/netns rw - nsfs nsfs rw',
+                ['/run/docker/netns/default'],
+                ['/workspace'],
+            ),
+        /mount alias/,
+    );
+    for (const entry of [
+        namespace.replace('- nsfs nsfs', '- ext4 /dev/root'),
+        namespace.replace('net:[4026531833]', 'net:[invalid]'),
+        namespace.replace('/run/docker/netns/default', 'net:[4026531833]'),
+    ]) {
+        assert.throws(
+            () => assertEnvironmentMountIsolation(base + entry, [], []),
+            /Invalid environment mount table/,
+        );
+    }
+});

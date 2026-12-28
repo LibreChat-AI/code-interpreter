@@ -740,6 +740,81 @@ test('worker continues cancellation polling after a stalled response', async () 
   assert.equal(settlementAttempted, true);
 });
 
+for (const confirmed of [true, false]) {
+  test(`a cancellation a registration lapse may explain is ${confirmed ? 'honored' : 'dropped'} after its confirmation poll, even when the command finished first`, async () => {
+    let polls = 0;
+    let registrations = 0;
+    let firstPoll!: () => void;
+    const polled = new Promise<void>((resolve) => {
+      firstPoll = resolve;
+    });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const settlements: string[] = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/workers/register')) {
+        registrations += 1;
+        // Every registration after the first waits, as on a host that has just thawed.
+        if (registrations > 1) await held;
+        return Response.json({
+          protocolVersion: 1,
+          workerId: 'vm-1',
+          incarnationId: 'incarnation-00000001',
+          registeredAt: new Date().toISOString(),
+          leaseTtlMs: 100,
+        });
+      }
+      if (url.endsWith('/execute')) {
+        // The command finishes while the worker is still registering again.
+        await polled;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        setTimeout(release, 50);
+        return Response.json({ session_id: 'run-1', files: [] });
+      }
+      if (url.endsWith('/cancellation')) {
+        polls += 1;
+        if (polls === 1) firstPoll();
+        return Response.json({ protocolVersion: 1, cancelled: polls === 1 || confirmed });
+      }
+      settlements.push(String((JSON.parse(String(init?.body)) as { status?: string }).status));
+      return Response.json({ protocolVersion: 1, accepted: true });
+    };
+    const worker = new BridgeWorker({
+      codeApiUrl: 'https://code.example/v1',
+      token: 'worker-secret',
+      workerId: 'vm-1',
+      incarnationId: 'incarnation-00000001',
+      sandboxEndpoint: 'http://127.0.0.1:2000/api/v2',
+      capabilities: {
+        statefulWorkspace: false,
+        sandboxProfile: 'nsjail',
+        runtimes: ['bash'],
+      },
+      cancellationPollIntervalMs: 5,
+      fetchImpl,
+    });
+    await worker.register();
+    // Longer than the 100 ms registration: Code API may have expired it.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    await worker.executeAndSettle({
+      protocolVersion: 1,
+      assignmentId: 'cancel-during-lapse',
+      workerId: 'vm-1',
+      incarnationId: 'incarnation-00000001',
+      generation: 1,
+      leaseToken: 'lease-token-that-is-long-enough-for-testing',
+      expiresAt: new Date(Date.now() + 2_000).toISOString(),
+      remainingMs: 2_000,
+      request: { body: { language: 'bash' }, headers: {} },
+    });
+    assert.equal(polls, 2);
+    assert.deepEqual(settlements, [confirmed ? 'rejected' : 'fulfilled']);
+  });
+}
+
 test('worker stops an outstanding cancellation request before settling completed work', async () => {
   let startCancellation!: () => void;
   const cancellationStarted = new Promise<void>((resolve) => {

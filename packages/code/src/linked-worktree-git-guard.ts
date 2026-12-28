@@ -20,7 +20,7 @@ const TRUSTED_GIT_DIRS = [
   '/usr/lib/git-core',
 ];
 
-async function systemGitExecutable(): Promise<string> {
+export async function systemGitExecutable(): Promise<string> {
   for (const directory of GIT_BIN_DIRS) {
     try {
       const executable = await realpath(join(directory, 'git'));

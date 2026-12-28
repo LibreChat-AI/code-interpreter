@@ -1,9 +1,11 @@
 # Repository instructions
 
-After updating Code API and LibreChat to versions supporting repository instruction metadata,
-add `--repository-instructions` to the existing `librechat-code run` command. Keep all existing
-pairing, workspace, sandbox and environment arguments. This is an explicit machine-owner opt-in;
-without it, no instructions are advertised or automatically read.
+The worker advertises each registered workspace's repository instructions by default, the
+way Codex and Claude Code load them without being asked. A machine owner opts out with
+`--no-repository-instructions` or `LIBRECHAT_CODE_REPOSITORY_INSTRUCTIONS=false`; with either,
+no instructions are advertised or automatically read. Any other value of the variable stops the
+worker at startup. The former opt-in flag `--repository-instructions` is still accepted and has
+no effect.
 
 Only each registered workspace root is examined. `AGENTS.md` takes precedence; `CLAUDE.md`
 is considered only when `AGENTS.md` does not exist. Symlinks, directories, unreadable files,
@@ -21,9 +23,9 @@ This mode preserves newlines and is independent of the ordinary line-oriented re
 
 LibreChat caches verified content with bounded capacity and principal/machine/workspace scoping.
 Its per-agent setting selects `prefer`, `defer` or `off`; it cannot enable discovery on a worker
-that did not opt in or widen filesystem, network, or approval permissions.
+that opted out or widen filesystem, network, or approval permissions.
 
-Rollout: update LibreChat and Code API first, then update workers and enable the flag. Older
-workers continue unchanged. An older Code API rejecting the metadata causes the worker to retry
-without it and omit metadata until restart. Do not enable this flag against an older LibreChat
-instance: older clients validate workspace descriptors strictly.
+Rollout: LibreChat has accepted this metadata since `v0.8.8`, and Code API since #226. An
+older Code API rejecting the metadata causes the worker to retry without it and omit metadata
+until restart. A LibreChat instance older than `v0.8.8` validates workspace descriptors strictly;
+run a worker that serves one with `--no-repository-instructions`.
