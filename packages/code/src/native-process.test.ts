@@ -6,10 +6,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { ChildProcess, ForkOptions } from 'node:child_process';
 import {
+  NativeExecutorStoppedError,
   NativeProcessWorkspaceCommandSandbox,
   nativeExecutorEnvironment,
   trustedProgrammaticExecutable,
 } from './native-process.js';
+import { RUNTIME_ARGS } from './runtime-args.js';
 import { WorkspaceToolError } from './workspace.js';
 import { BRIDGE_WORKSPACE_COMMAND_MAX_TIMEOUT_MS } from './protocol.js';
 
@@ -147,7 +149,7 @@ test('executor bootstrap excludes bridge credentials and Node injection variable
     fake.fork,
   );
   await sandbox.prepare();
-  assert.deepEqual(fake.options?.execArgv, []);
+  assert.deepEqual(fake.options?.execArgv, RUNTIME_ARGS);
   assert.deepEqual(fake.options?.env, { PATH: '/bin' });
   assert.equal(JSON.stringify(fake.messages).includes('secret'), false);
   assert.equal('gitSharedObjectDirectory' in fake.messages[0].options, false);
@@ -979,3 +981,54 @@ test('real executor IPC carries a startup errno without including the workspace 
     return true;
   });
 });
+
+/** A silent executor whose tree proof the test decides; real processes are in process-tree.test.ts. */
+class SilentProofSandbox extends ObservedWatchdogSandbox {
+  proofs = 0;
+  constructor(
+    fork: ConstructorParameters<typeof NativeProcessWorkspaceCommandSandbox>[1],
+    private readonly proof: () => Promise<boolean>,
+  ) {
+    super({ workspaceRoot: '/workspace' }, fork);
+  }
+
+  protected override async stopCommandTree(): Promise<boolean> {
+    this.proofs += 1;
+    return await this.proof();
+  }
+}
+
+for (const contained of [true, false]) {
+  for (const proven of contained ? [true, false] : [false]) {
+    test(`a silent executor ${!contained ? 'without a contained command tree' : proven ? 'whose tree is proven stopped' : 'whose tree cannot be proven stopped'} ${proven ? 'settles as an ordinary failure' : 'keeps the quarantine'}`, async () => {
+      let dispatched!: () => void;
+      const dispatch = new Promise<void>(resolve => {
+        dispatched = resolve;
+      });
+      const fake = fixture(
+        () => dispatched(),
+        (child, message) => child.emit('message', { id: message.id, ok: true, ...(contained ? { result: { commandTreeContained: true } } : {}) }),
+      );
+      const sandbox = new SilentProofSandbox(fake.fork, async () => {
+        // A reply that arrives while the tree is being stopped no longer decides the outcome.
+        const command = fake.messages.find(message => message.type === 'execute')!;
+        fake.child.emit('message', { id: command.id, ok: true, result });
+        return proven;
+      });
+      const execution = sandbox.execute(request);
+      await dispatch;
+      sandbox.fireLatestWatchdog();
+      await assert.rejects(execution, (error: unknown) =>
+        error instanceof WorkspaceToolError &&
+        error.code === 'COMMAND_UNAVAILABLE' &&
+        error.commandDiagnostic?.reason === 'rpc_timeout' &&
+        error.mutationMayHaveCommitted &&
+        error.requiresQuarantine === !proven &&
+        (error instanceof NativeExecutorStoppedError) === proven);
+      assert.equal(sandbox.proofs, contained ? 1 : 0);
+      assert.equal(fake.killCalls, 1);
+      await assert.rejects(sandbox.execute(request), /unavailable/);
+      await sandbox.close();
+    });
+  }
+}

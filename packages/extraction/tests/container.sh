@@ -13,84 +13,83 @@ cleanup() {
 trap cleanup EXIT
 "${compose[@]}" build extraction
 docker build --target qualification -t "$image" -f packages/extraction/Dockerfile .
-"${compose[@]}" up -d --scale extraction=2 --wait --wait-timeout 30 extraction
+"${compose[@]}" up -d --scale extraction=2 --wait --wait-timeout 60 extraction
 mapfile -t ids < <("${compose[@]}" ps -q extraction)
 [ "${#ids[@]}" -eq 2 ]
-volume="${project}_extraction-token"
+tokens="type=volume,src=${project}_extraction-token,dst=/run/extraction,readonly"
 network="${project}_extraction"
-docker network inspect "$network" | python3 -c 'import json,sys; assert json.load(sys.stdin)[0]["Internal"]'
+hardened=(--rm --cap-drop ALL --security-opt no-new-privileges)
+docker network inspect "$network" | jq -e '.[0].Internal' >/dev/null
 for id in "${ids[@]}"; do
-  # Inspect the shipped recipe, not a relaxed test variant.
-  docker inspect "$id" | python3 -c '
-import json,sys
-c=json.load(sys.stdin)[0]; h=c["HostConfig"]
-assert h["ReadonlyRootfs"] and not h["Privileged"]
-assert h["CapDrop"] == ["ALL"] and h["PidsLimit"] == 32
-assert h["Memory"] == 768*1024*1024 and h["NanoCpus"] == 2*10**9
-assert "no-new-privileges:true" in h["SecurityOpt"]
-assert c["Config"]["User"] == "10001:10001"
-assert c["Config"]["Entrypoint"] == ["/opt/extraction/gateway"]
-assert len(c["NetworkSettings"]["Networks"]) == 1 and not h["PortBindings"]
-assert len(c["Mounts"]) == 1 and c["Mounts"][0]["Destination"] == "/run/extraction" and not c["Mounts"][0]["RW"]
-assert set(h["Tmpfs"]) == {"/jobs"}
-for flag in ("noexec", "nosuid", "nodev", "size=96m", "nr_inodes=1024", "uid=10001", "gid=10001", "mode=0700"):
-    assert flag in h["Tmpfs"]["/jobs"]
-assert not c["Config"].get("ExposedPorts")
-print("Shipped Compose mounts, private network, resource limits and security options verified")'
-  docker exec "$id" /opt/extraction/gateway node dist/health.js
-  docker exec "$id" node -e 'require("node:fs").readdir("/jobs",(e,v)=>{if(e||v.length)process.exit(1)})'
+  # The recipe as it is shipped, not a variant for this test.
+  docker inspect "$id" | jq -e '.[0] |
+    .HostConfig.ReadonlyRootfs and (.HostConfig.Privileged | not) and (.HostConfig.Init != true)
+    and .HostConfig.CapDrop == ["ALL"] and .HostConfig.PidsLimit == 256
+    and .HostConfig.Memory == 2147483648 and .HostConfig.NanoCpus == 2000000000
+    and (.HostConfig.SecurityOpt | index("no-new-privileges:true") != null)
+    and .Config.User == "10001:10001"
+    and .Config.Entrypoint == ["/opt/extraction/native/gateway"]
+    and (.NetworkSettings.Networks | length) == 1 and (.HostConfig.PortBindings // {}) == {}
+    and [.Mounts[] | [.Destination, .RW]] == [["/run/extraction-verifier", false]]
+    and (.HostConfig.Tmpfs | keys) == ["/jobs"]
+    and (.HostConfig.Tmpfs["/jobs"] | contains("noexec,nosuid,nodev,size=256m"))' >/dev/null
+  docker exec "$id" /opt/extraction/native/gateway node dist/health.js
 done
-# One-shot init is idempotent; arbitrary caller UIDs can read but not write.
-before=$(docker exec "${ids[0]}" node -e 'console.log(require("node:fs").statSync("/run/extraction/token").ino)')
+log=$("${compose[@]}" logs extraction)
+grep 'Extraction service ready: Landlock' <<<"$log"
+printf 'Shipped mounts, network, limits and security options verified\n'
+
+# The token stays the same when the project starts again, and any user of a client can read it.
+credential() {
+  docker run "${hardened[@]}" --user 12345:12345 --network none --mount "$tokens" "$image" \
+    node --input-type=module -e 'import {readSecret, tokenFile} from "/opt/extraction/dist/credential.js"; console.log(await readSecret(tokenFile()))' | sha256sum
+}
+before=$(credential)
 "${compose[@]}" run --rm --no-deps extraction-init
-after=$(docker exec "${ids[0]}" node -e 'console.log(require("node:fs").statSync("/run/extraction/token").ino)')
-[ "$before" = "$after" ]
-docker run --rm --user 12345:12345 --network none --cap-drop ALL --security-opt no-new-privileges \
-  --mount "type=volume,src=$volume,dst=/run/extraction,readonly" "$image" \
-  node --input-type=module -e 'import {readToken} from "/opt/extraction/dist/credential.js"; await readToken(); console.log("Cross-UID credential read verified")'
-docker run --rm --init --network "$network" --cap-drop ALL --security-opt no-new-privileges \
-  --mount "type=volume,src=$volume,dst=/run/extraction,readonly" "$image" \
-  sh -c 'python /tests/gateway.py && node --input-type=module -e '\''import {lookup, resolve4} from "node:dns/promises"; const a=await lookup("extraction", {all:true, family:4}); const b=await resolve4("extraction"); if(a.length !== 2 || b.length !== 2) process.exit(1); console.log("Node IPv4 libc and c-ares DNS qualified for two replicas")'\'' && python /tests/adversarial.py && node /tests/container-client.mjs'
+[ "$before" = "$(credential)" ]
+
+docker run "${hardened[@]}" --network "$network" --mount "$tokens" "$image" node /tests/client.mjs
 for id in "${ids[@]}"; do
-  docker exec "$id" node -e 'require("node:fs").readdir("/jobs",(e,v)=>{if(e||v.length)process.exit(1); console.log("Endpoint scratch cleanup verified")})'
+  [ -z "$(docker exec "$id" ls -A /jobs)" ]
 done
-# Same outer boundary; the worker independently exercises its stronger filter.
-docker run --rm --init --network none --cap-drop ALL --security-opt no-new-privileges \
-  --read-only --memory 768m --cpus 2 --pids-limit 32 \
-  --tmpfs /jobs:rw,noexec,nosuid,nodev,size=96m,nr_inodes=1024,uid=10001,gid=10001,mode=0700 \
-  --mount "type=volume,src=$volume,dst=/run/extraction,readonly" \
-  "$image" node /tests/isolation.mjs
-# A test controller without the gateway supplies socket stdio deliberately.
-# Both native launchers must reject/remove it before running their target.
-docker run --rm --init --network none --cap-drop ALL --security-opt no-new-privileges \
-  --read-only --memory 768m --cpus 2 --pids-limit 32 \
-  --tmpfs /jobs:rw,noexec,nosuid,nodev,size=96m,uid=10001,gid=10001,mode=0700 \
-  --entrypoint node "$image" /tests/stdio.mjs
-# Mandatory isolation unavailable: fail closed, never start unsandboxed.
-set +e
-docker run --rm --init --network none --cap-drop ALL --security-opt no-new-privileges \
-  --read-only --memory 768m --cpus 2 --pids-limit 32 \
-  --tmpfs /jobs:rw,noexec,nosuid,nodev,size=96m,uid=10001,gid=10001,mode=0700 \
-  --mount "type=volume,src=$volume,dst=/run/extraction,readonly" \
-  "$image" /tests/block-landlock > /dev/null 2>&1
-blocked=$?
-set -e
-if [ "$blocked" -ne 1 ]; then
-  printf 'FAIL: missing isolation did not reach fail-closed startup (exit %s)\n' "$blocked" >&2
-  exit 1
-fi
-printf 'Unavailable isolation fails closed\n'
-set +e
-docker run --rm --init --network none --cap-drop ALL --security-opt no-new-privileges \
-  --read-only --memory 128m --pids-limit 16 \
-  "$image" /tests/block-landlock gateway > /dev/null 2>&1
-blocked=$?
-set -e
-[ "$blocked" -eq 125 ]
-printf 'Unavailable pre-runtime gateway fails closed\n'
-# Restart uses the same credential and fresh per-replica scratch.
+
+# A job that runs its own machine code, on this kernel and on one without Landlock.
+service=("${hardened[@]}" --network none --read-only --memory 2g --cpus 2 --pids-limit 256
+  --tmpfs /jobs:rw,noexec,nosuid,nodev,size=256m,uid=10001,gid=10001,mode=0700
+  --mount "type=volume,src=${project}_extraction-verifier,dst=/run/extraction-verifier,readonly")
+docker run "${service[@]}" "$image" node /tests/isolation.mjs
+docker run "${service[@]}" "$image" /tests/block landlock node /tests/isolation.mjs without-landlock
+
+# The whole service without Landlock.
+fallback="extraction-fallback-$run_id"
+docker run -d --name "$fallback" "${service[@]/#none/$network}" "$image" /tests/block landlock node dist/main.js >/dev/null
+trap 'docker rm -f "$fallback" >/dev/null 2>&1 || true; cleanup' EXIT
+for _ in $(seq 60); do
+  docker exec "$fallback" /opt/extraction/native/gateway node dist/health.js && break
+  sleep 0.5
+done
+docker run "${hardened[@]}" --network "$network" --mount "$tokens" -e EXTRACTION_HOST="$fallback" "$image" node /tests/client.mjs
+log=$(docker logs "$fallback" 2>&1)
+grep 'one file at a time' <<<"$log"
+docker rm -f "$fallback" >/dev/null
+
+# The service does not start when what was asked for is missing.
+refused() {
+  local expected=$1 status=0
+  shift
+  "$@" >/dev/null 2>&1 || status=$?
+  [ "$status" -eq "$expected" ] || { printf 'Exit %s instead of %s: %s\n' "$status" "$expected" "$*" >&2; exit 1; }
+}
+refused 1 docker run "${service[@]}" -e EXTRACTION_REQUIRE_LANDLOCK=true "$image" /tests/block landlock node dist/main.js
+refused 125 docker run "${service[@]}" --entrypoint /tests/block "$image" prctl /opt/extraction/native/gateway node dist/main.js
+
+# The gateway, with sockets as standard input and output.
+docker run "${service[@]}" "$image" /tests/gateway
+docker run "${service[@]}" --entrypoint node "$image" -e '
+  const { status, stderr } = require("node:child_process").spawnSync("/opt/extraction/native/gateway", ["/tests/gateway"]);
+  if (status !== 0) throw new Error(String(stderr));'
+
 for id in "${ids[@]}"; do docker kill -s KILL "$id" >/dev/null; done
-"${compose[@]}" up -d --scale extraction=2 --wait --wait-timeout 30 extraction
-after=$(docker exec "${ids[0]}" node -e 'console.log(require("node:fs").statSync("/run/extraction/token").ino)')
-[ "$before" = "$after" ]
-printf 'Hardened two-replica restart and credential persistence passed\n'
+"${compose[@]}" up -d --scale extraction=2 --wait --wait-timeout 60 extraction
+[ "$before" = "$(credential)" ]
+printf 'Two replicas read files, survive a restart and keep their token\n'

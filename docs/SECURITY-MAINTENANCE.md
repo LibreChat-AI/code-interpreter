@@ -155,6 +155,56 @@ on old runners. There is no TCP or Unix-socket fallback. Replay mode is unchange
 Rollback must restore both service and runner versions; retain #309's send and
 io_uring denials. See [ADR 0011](adr/0011-tool-call-pipes.md) for the design.
 
+## BYOM worker command policies
+
+A worker attached to someone's own machine runs commands in the native Sandbox
+Runtime (SRT), not in NsJail. Its `restricted-local` preset relaxes two controls
+of the default `restricted` preset on macOS and keeps the outbound allowlist.
+This is what each relaxation exposes. See the
+[presets](../packages/code/README.md#command-policy-presets) for when to use it.
+
+### Local ports
+
+SRT's `allowLocalBinding` is one switch for three Seatbelt rules: bind any local
+address, accept on it, and connect to `localhost` on any port. No narrower
+setting exists. Therefore:
+
+- Any process and any user on the machine can connect to a server a command
+  starts, and so can a sandboxed command of another workspace on the same
+  machine. The server needs its own authentication if that matters.
+- Nothing limits the listener to loopback. A command that binds `0.0.0.0` is
+  reachable from the network unless the host firewall blocks it, and a peer that
+  connects can read what the server sends. The outbound allowlist does not cover
+  that direction.
+- A command can reach every TCP and UDP service on the host's loopback
+  interface: databases, debug ports, admin consoles, container engines that
+  listen on TCP. Services that trust loopback clients trust the agent.
+- A loopback service that forwards traffic, such as an HTTP or SOCKS proxy or an
+  SSH tunnel, is a way around the outbound allowlist.
+- A daemonized server can outlive its command on macOS, as any descendant can.
+
+Connections to other hosts still go through SRT's filtering proxy or fail.
+On Linux the switch has no effect: every command has its own network namespace,
+so its loopback is private under each preset.
+
+### Unix sockets
+
+Sockets are scoped by path because one host socket can undo the sandbox. A
+container engine socket starts a container with the home directory mounted, and an
+SSH agent signs with the user's keys. `restricted-local` passes SRT two
+directories, the canonical workspace and the worker's private scratch directory,
+and Seatbelt checks the resolved path, so a symlink in the workspace does not
+reach a socket elsewhere.
+
+A socket that an unsandboxed process puts inside the workspace is reachable.
+Examples are a process manager's control socket and Git's file system monitor
+socket in `.git`. Keep control sockets out of registered workspaces.
+
+Seccomp cannot read a socket path, so on Linux SRT offers all Unix sockets or
+none. `restricted-local` keeps none, and refuses to start where SRT has no seccomp
+filter. Speculative programmatic probes run with no network, no local ports and no
+Unix sockets under every preset.
+
 ## Preserve host-side confinement
 
 - Run sandbox runners on isolated nodes, separate from credential-bearing

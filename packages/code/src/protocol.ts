@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { isCommandSecretsPublicKey, isSealedCommandSecrets } from './secrets-protocol.js';
+import type { SealedCommandSecrets } from './secrets-protocol.js';
 
 export const BRIDGE_PROTOCOL_VERSION = 1 as const;
 export const BRIDGE_WORKER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -404,8 +406,23 @@ export function boundedHead(value: unknown): string | null {
 }
 
 export type WorkspaceListFileFeature = 'after_path';
-/** `lane_git`: `execute_command` results may carry `laneGit`. Sent only when Code API echoes it. */
-export type WorkspaceCommandResultFeature = 'lane_git';
+const WORKSPACE_COMMAND_RESULT_FEATURES = ['lane_git', 'resources'] as const;
+/**
+ * `lane_git`: `execute_command` results may carry `laneGit`. `resources`: they may carry
+ * `resources`. Each is sent only when Code API echoes it.
+ */
+export type WorkspaceCommandResultFeature = (typeof WORKSPACE_COMMAND_RESULT_FEATURES)[number];
+const commandResultFeatures = new Set<unknown>(WORKSPACE_COMMAND_RESULT_FEATURES);
+
+/** A non-empty list of known command result features, each at most once. */
+function areWorkspaceCommandResultFeatures(value: unknown): value is WorkspaceCommandResultFeature[] {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every((feature) => commandResultFeatures.has(feature)) &&
+    new Set(value).size === value.length
+  );
+}
 /** `detached`: `execute_command` requests may carry `detached`. Sent only when Code API offers it. */
 export type WorkspaceCommandFeature = 'detached';
 
@@ -427,6 +444,49 @@ export function isWorkspaceLaneGit(value: unknown): value is WorkspaceLaneGit {
     keys.includes('head') &&
     (state.branch === null || (state.branch !== undefined && boundedBranch(state.branch) === state.branch)) &&
     (state.head === null || (state.head !== undefined && boundedHead(state.head) === state.head))
+  );
+}
+
+/**
+ * What one command used on the worker. Every field is optional and is omitted when the host
+ * cannot measure it; nothing here is estimated. Numbers only: no paths, names or command text.
+ */
+export interface WorkspaceCommandResources {
+  /** Wall-clock milliseconds from spawn to exit. */
+  durationMs?: number;
+  /**
+   * User plus system CPU milliseconds of the command's process tree at its last sample: a lower
+   * bound. Linux only.
+   */
+  cpuMs?: number;
+  /**
+   * Highest sampled sum of resident memory across the command's process tree, in bytes. Shared
+   * pages count once per process, and a spike between samples is missed. Linux only.
+   */
+  peakMemoryBytes?: number;
+  /**
+   * True when the kernel's OOM killer ran while the command did and the command ended by a
+   * SIGKILL the worker did not send. False when the kernel killed nothing in that time. Omitted
+   * when the host has no OOM counter or the kill cannot be attributed to this command.
+   */
+  oomKilled?: boolean;
+}
+
+const WORKSPACE_COMMAND_RESOURCE_KEYS = new Set(['durationMs', 'cpuMs', 'peakMemoryBytes', 'oomKilled']);
+
+function isResourceCount(value: unknown): boolean {
+  return value === undefined || (Number.isSafeInteger(value) && Number(value) >= 0);
+}
+
+export function isWorkspaceCommandResources(value: unknown): value is WorkspaceCommandResources {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const resources = value as Record<string, unknown>;
+  return (
+    Object.keys(resources).every((key) => WORKSPACE_COMMAND_RESOURCE_KEYS.has(key) && resources[key] !== undefined) &&
+    isResourceCount(resources.durationMs) &&
+    isResourceCount(resources.cpuMs) &&
+    isResourceCount(resources.peakMemoryBytes) &&
+    (resources.oomKilled === undefined || typeof resources.oomKilled === 'boolean')
   );
 }
 export type WorkspaceProgrammaticLanguage = 'bash';
@@ -464,10 +524,15 @@ export interface BridgeWorkspaceToolCapabilities {
   editFileFeatures?: WorkspaceEditFileFeature[];
   /** Omitted by workers that cannot continue a bounded file listing. */
   listFileFeatures?: WorkspaceListFileFeature[];
-  /** Omitted by workers that do not report lane Git state on command results. */
+  /** Omitted by workers that add nothing to command results, such as lane Git state or resources. */
   commandResultFeatures?: WorkspaceCommandResultFeature[];
   /** Omitted by workers that cannot run a command without holding its worktree. */
   commandFeatures?: WorkspaceCommandFeature[];
+  /**
+   * Present when `execute_command` requests may carry `secrets`: the public key to seal them for.
+   * The worker makes a new key at each start. Announced only when Code API offers it.
+   */
+  commandSecrets?: { version: 1; publicKey: string };
   /** Languages that can execute PTC replay inside a selected workspace. */
   programmaticLanguages?: WorkspaceProgrammaticLanguage[];
 }
@@ -710,6 +775,8 @@ export interface WorkspaceExecuteCommandRequest {
   /** Occupies a worker slot without holding its worktree: other operations there are
    * admitted while it runs. Sent only to workers advertising the `detached` command feature. */
   detached?: true;
+  /** Values the command may use. Sent only to workers advertising `commandSecrets`. */
+  secrets?: SealedCommandSecrets;
 }
 
 export interface WorkspaceExecuteCommandResult {
@@ -724,6 +791,11 @@ export interface WorkspaceExecuteCommandResult {
   timedOut: boolean;
   /** Present only when `commandResultFeatures` negotiated `lane_git` and Git was readable. */
   laneGit?: WorkspaceLaneGit;
+  /**
+   * What the command sandbox measured. The worker moves it onto the settlement before it
+   * settles, so a result sent to Code API never carries it and `isWorkspaceToolResult` refuses it.
+   */
+  resources?: WorkspaceCommandResources;
 }
 
 /** A stored object the caller owns, named exactly as Code API file storage names it. */
@@ -901,6 +973,7 @@ const WORKSPACE_COMMAND_REQUEST_KEYS = new Set([
   'timeoutMs',
   'maxOutputBytes',
   'detached',
+  'secrets',
 ]);
 const WORKSPACE_IMPORT_REQUEST_KEYS = new Set([
   'protocolVersion',
@@ -1048,6 +1121,8 @@ export interface BridgeWorkerRegistrationResponse {
   supportedWorkspaceCommandResultFeatures?: WorkspaceCommandResultFeature[];
   /** Command request features this Code API can schedule for a capability-aware worker. */
   supportedWorkspaceCommandFeatures?: WorkspaceCommandFeature[];
+  /** This Code API forwards sealed `secrets` on command requests. */
+  supportedWorkspaceCommandSecrets?: true;
   /** Added workspace tool error codes this Code API accepts in settlements. */
   supportedWorkspaceToolErrorCodes?: WorkspaceToolErrorCode[];
 }
@@ -1182,6 +1257,12 @@ export interface BridgeFulfilledSettlement<TResult = object> {
   incarnationId: string;
   status: 'fulfilled';
   result: TResult;
+  /**
+   * What an `execute_command` used, when `commandResultFeatures` negotiated `resources`. It
+   * travels beside the result, not inside it: a Code API replica that predates the field keeps
+   * validating the result against its closed key set and ignores this.
+   */
+  resources?: WorkspaceCommandResources;
 }
 
 export interface BridgeRejectedSettlement {
@@ -1217,7 +1298,8 @@ export type WorkspaceToolErrorCode =
   | 'COMMAND_TIMEOUT'
   | 'COMMAND_UNAVAILABLE'
   | 'COMMAND_DISABLED'
-  | 'WORKSPACE_INTERRUPTED';
+  | 'WORKSPACE_INTERRUPTED'
+  | 'SECRETS_UNAVAILABLE';
 
 const WORKSPACE_TOOL_ERROR_CODES = new Set<WorkspaceToolErrorCode>([
   'INVALID_PATH',
@@ -1238,6 +1320,7 @@ const WORKSPACE_TOOL_ERROR_CODES = new Set<WorkspaceToolErrorCode>([
   'COMMAND_UNAVAILABLE',
   'COMMAND_DISABLED',
   'WORKSPACE_INTERRUPTED',
+  'SECRETS_UNAVAILABLE',
 ]);
 
 /**
@@ -1247,7 +1330,7 @@ const WORKSPACE_TOOL_ERROR_CODES = new Set<WorkspaceToolErrorCode>([
  */
 export const WORKSPACE_TOOL_ERROR_CODE_FALLBACKS: Readonly<
   Partial<Record<WorkspaceToolErrorCode, WorkspaceToolErrorCode>>
-> = { NOT_FOUND: 'INVALID_PATH', WORKSPACE_INTERRUPTED: 'EXECUTION_ABORTED' };
+> = { NOT_FOUND: 'INVALID_PATH', WORKSPACE_INTERRUPTED: 'EXECUTION_ABORTED', SECRETS_UNAVAILABLE: 'INVALID_REQUEST' };
 
 export function isWorkspaceToolErrorCode(
   value: unknown,
@@ -1967,6 +2050,7 @@ export function isWorkspaceToolRequest(
       hasOnlyKeys(request, WORKSPACE_COMMAND_REQUEST_KEYS) &&
       (request.detached === undefined ||
         (request.detached === true && request.environmentAction === undefined)) &&
+      (request.secrets === undefined || isSealedCommandSecrets(request.secrets)) &&
       typeof request.command === 'string' &&
       request.command.trim().length > 0 &&
       Buffer.from(request.command).toString('utf8') === request.command &&
@@ -1991,6 +2075,26 @@ export function isWorkspaceToolRequest(
     return isWorkspaceImportFileRequestShape(request);
   }
   return false;
+}
+
+/**
+ * Whether a command sandbox handed the worker a valid result: a wire result that may also carry
+ * the `resources` the sandbox measured, which the worker moves onto the settlement.
+ */
+export function isMeasuredWorkspaceToolResult(
+  request: WorkspaceToolRequest,
+  value: unknown,
+): value is WorkspaceToolResult {
+  if (
+    request.operation !== 'execute_command' ||
+    typeof value !== 'object' ||
+    value === null ||
+    !('resources' in value)
+  ) {
+    return isWorkspaceToolResult(request, value);
+  }
+  const { resources, ...result } = value;
+  return isWorkspaceCommandResources(resources) && isWorkspaceToolResult(request, result);
 }
 
 export function isWorkspaceToolResult(
@@ -2339,10 +2443,8 @@ export function isValidBridgeWorkspaceToolCapabilities(
 
   if (
     capabilities.commandResultFeatures !== undefined &&
-    (!Array.isArray(capabilities.commandResultFeatures) ||
-      capabilities.commandResultFeatures.length !== 1 ||
-      !capabilities.operations.includes('execute_command') ||
-      capabilities.commandResultFeatures[0] !== 'lane_git')
+    (!areWorkspaceCommandResultFeatures(capabilities.commandResultFeatures) ||
+      !capabilities.operations.includes('execute_command'))
   ) {
     return false;
   }
@@ -2355,6 +2457,19 @@ export function isValidBridgeWorkspaceToolCapabilities(
       capabilities.commandFeatures[0] !== 'detached')
   ) {
     return false;
+  }
+
+  if (capabilities.commandSecrets !== undefined) {
+    const secrets = capabilities.commandSecrets;
+    if (
+      typeof secrets !== 'object' ||
+      secrets === null ||
+      !('version' in secrets && secrets.version === 1) ||
+      !('publicKey' in secrets && isCommandSecretsPublicKey(secrets.publicKey)) ||
+      !capabilities.operations.includes('execute_command')
+    ) {
+      return false;
+    }
   }
 
   if (

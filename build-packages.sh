@@ -468,6 +468,16 @@ install_bun_packages() {
     docker exec "$CONTAINER_NAME" bash -c "cd ${pkg_dest} && BUN_INSTALL=${pkg_dest} ./bun pm ls -g 2>/dev/null | head -40" || true
 }
 
+install_artifact_runtime() {
+    if [ "${SKIP_BUN:-}" = "1" ] || [ "${SKIP_JS_PACKAGES:-}" = "1" ]; then
+        echo "Skipping the artifact build program (SKIP_BUN=1 or SKIP_JS_PACKAGES=1)"
+        return 0
+    fi
+
+    docker cp "$SCRIPT_DIR/docker/artifact-runtime" "$CONTAINER_NAME:/tmp/artifact-runtime"
+    docker exec "$CONTAINER_NAME" bash /tmp/artifact-runtime/install.sh "/pkgs/bun/${BUN_VERSION}"
+}
+
 install_bash() {
     local bash_package_version
     bash_package_version="${BASH_PACKAGE_VERSION:-5.2.0}"
@@ -550,6 +560,7 @@ main() {
     install_node_packages
     install_bun
     install_bun_packages
+    install_artifact_runtime
     install_bash
 
     echo "Setting permissions..."

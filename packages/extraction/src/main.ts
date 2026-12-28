@@ -1,34 +1,60 @@
-import { readdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { createRequire } from 'node:module';
+import { readSecret, verifierFile } from './credential.js';
+import { endpoint, settings } from './config.js';
 import { RestrictedBackend } from './backend.js';
-import { endpoint } from './config.js';
-import { readToken } from './credential.js';
 import { extractionServer } from './server.js';
 
-const backend = new RestrictedBackend({
-    jobs: '/jobs',
-    guard: '/opt/extraction/guard',
-    python: '/usr/local/bin/python3.13',
-    worker: '/opt/extraction/extract.py',
-});
+const root = join(import.meta.dirname, '..');
+const jobs = process.env.EXTRACTION_JOBS_DIR || '/jobs';
+
 try {
     const address = endpoint();
-    const token = await readToken();
-    if ((await readdir('/jobs')).length) throw new Error('DIRTY_SCRATCH');
-    await backend.probe();
-    const server = extractionServer(backend, token);
+    const options = settings();
+    const verifier = await readSecret(verifierFile());
+    const backend = new RestrictedBackend(
+        {
+            jobs,
+            container: process.pid === 1,
+            guard: join(root, 'native/guard'),
+            seal: join(root, 'native/seal.so'),
+            sealed: join(root, 'native/sealed.cjs'),
+            node: process.execPath,
+            program: createRequire(import.meta.url).resolve(
+                '@librechat/documents/worker'
+            ),
+        },
+        options
+    );
+    await backend.start();
+    const server = extractionServer(backend, {
+        verifier,
+        concurrency: backend.concurrency,
+        deadlineMs: options.deadlineMs,
+        isolation: { landlock: backend.landlock },
+    });
     server.on('error', () => {
         console.error('EXTRACTION_UNAVAILABLE');
         process.exit(1);
     });
-    server.listen(address, () => console.log('Extraction service ready'));
+    server.listen(address, () => {
+        console.log(
+            backend.landlock
+                ? `Extraction service ready: Landlock ABI ${backend.landlock}, ${backend.concurrency} files at a time`
+                : 'Extraction service ready: this kernel has no Landlock, so it reads one file at a time'
+        );
+    });
     const shutdown = () => {
-        server.close();
+        server.close(() => process.exit(0));
         server.closeAllConnections();
-        setTimeout(() => process.exit(0), 12_000).unref();
+        setTimeout(() => process.exit(0), 5000).unref();
     };
     process.once('SIGTERM', shutdown);
     process.once('SIGINT', shutdown);
-} catch {
-    console.error('EXTRACTION_UNAVAILABLE');
+} catch (error) {
+    console.error(
+        'EXTRACTION_UNAVAILABLE',
+        error instanceof Error ? error.message : ''
+    );
     process.exit(1);
 }

@@ -148,7 +148,7 @@ async function checkConsumer(expected) {
   for (const name of ['lc-code', 'librechat-code']) {
     const binTarget = resolve(packageRoot, manifest.bin[name]);
     assert.ok(binTarget !== packageRoot && within(packageRoot, binTarget), `Missing or invalid ${name} bin`);
-    assert.match(await readFile(binTarget, 'utf8'), /^#!\/usr\/bin\/env node\r?\n/);
+    assert.match(await readFile(binTarget, 'utf8'), /^#!\/bin\/sh\n":"; \/\/ .*exec node "\$0" "\$@"; exec bun /);
     const executable = join(modules, '.bin', name);
     assert.equal(await realpath(executable), await realpath(binTarget));
     if (process.platform !== 'win32') {

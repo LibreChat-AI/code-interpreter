@@ -1,7 +1,8 @@
-import { NativeProcessWorkspaceCommandSandbox } from './native-process.js';
+import { NativeExecutorStoppedError, NativeProcessWorkspaceCommandSandbox } from './native-process.js';
 import { WorkspaceToolError } from './workspace.js';
 import { commandFailureDiagnostic } from './command-diagnostics.js';
 import type { NativeProcessSandboxOptions } from './native-process.js';
+import type { WorkspaceCommandContext } from './workspace.js';
 import type {
   BridgeWorkspaceProgrammaticRequest,
   WorkspaceExecuteCommandRequest,
@@ -252,7 +253,7 @@ export class NativeWorkspaceCommandPool {
   private async executeDetached(
     request: WorkspaceExecuteCommandRequest,
     signal?: AbortSignal,
-    context?: { commandDeadlineAtMs?: number },
+    context?: WorkspaceCommandContext,
   ): Promise<WorkspaceExecuteCommandResult> {
     const { detached: _detached, ...command } = request;
     const key = `${DETACHED_EXECUTOR_KEY_PREFIX}${++this.detachedSequence}`;
@@ -281,7 +282,7 @@ export class NativeWorkspaceCommandPool {
   async execute(
     request: WorkspaceExecuteCommandRequest,
     signal?: AbortSignal,
-    context?: { commandDeadlineAtMs?: number },
+    context?: WorkspaceCommandContext,
   ): Promise<WorkspaceExecuteCommandResult> {
     if (request.detached === true) return this.executeDetached(request, signal, context);
     const entry = await this.allocate(request.workspaceId);
@@ -298,7 +299,7 @@ export class NativeWorkspaceCommandPool {
       if (
         enteredExecutor &&
         error instanceof WorkspaceToolError &&
-        !error.mutationMayHaveCommitted
+        (!error.mutationMayHaveCommitted || error instanceof NativeExecutorStoppedError)
       ) {
         // Never retry the command here. Retire a failed executor only after
         // close succeeds, allowing a later assignment to create a fresh child.

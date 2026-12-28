@@ -1,81 +1,120 @@
+// Runs in the container in the place of the service, as its first process.
 import assert from 'node:assert/strict';
-import {
-    mkdir,
-    mkdtemp,
-    writeFile,
-    rm,
-    readdir,
-    open,
-    readFile,
-} from 'node:fs/promises';
-import { constants } from 'node:fs';
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { RestrictedBackend } from '/opt/extraction/dist/backend.js';
 
-await mkdir('/jobs/other');
-await writeFile('/jobs/other/secret', 'cross-job-canary');
-
-const job = await mkdtemp('/jobs/job-');
-const status = await open(
-    `${job}/status`,
-    constants.O_RDWR |
-        constants.O_CREAT |
-        constants.O_EXCL |
-        constants.O_NOFOLLOW,
-    0o600
-);
-const child = spawn(
-    '/opt/extraction/guard',
-    [job, '/usr/local/bin/python3.13', '/tests/isolation.py', 'probe'],
-    {
-        env: { EXTRACTION_SECRET_CANARY: 'private-canary' },
-        stdio: ['ignore', status.fd, 'ignore'],
-    }
-);
-const [code] = await once(child, 'close');
-await status.close();
-const output = await readFile(`${job}/status`, 'ascii');
-assert.equal(code, 0, output);
-assert.equal(output.trim(), 'ISOLATED');
-await rm(job, { recursive: true });
+assert.equal(process.pid, 1);
+const landlock = process.argv[2] !== 'without-landlock';
+const settings = {
+    concurrency: 2,
+    deadlineMs: 10_000,
+    heapMb: 1024,
+    requireLandlock: false,
+};
 const runtime = {
     jobs: '/jobs',
-    guard: '/opt/extraction/guard',
-    python: '/usr/local/bin/python3.13',
-    worker: '/tests/isolation.py',
+    container: true,
+    guard: '/opt/extraction/native/guard',
+    seal: '/opt/extraction/native/seal.so',
+    sealed: '/opt/extraction/native/sealed.cjs',
+    node: process.execPath,
 };
-const backend = new RestrictedBackend(runtime);
-for (const abort of ['immediate', 'running']) {
-    const job = await backend.create();
-    const signal = new AbortController();
-    const pending = backend.run(job, 'hang', 'a'.repeat(64), signal.signal);
-    if (abort === 'running')
-        await new Promise(resolve => setTimeout(resolve, 100));
-    signal.abort(new Error('CANCELLED'));
-    await assert.rejects(pending);
-    await backend.cleanup(job);
-}
-const flood = await backend.create();
-await assert.rejects(
-    backend.run(flood, 'flood', 'a'.repeat(64), AbortSignal.timeout(1000)),
-    /UNAVAILABLE/
-);
-await backend.cleanup(flood);
-const job2 = await backend.create();
-await assert.rejects(
-    backend.run(job2, 'hang', 'a'.repeat(64), AbortSignal.timeout(100))
-);
-await backend.cleanup(job2);
-await rm('/jobs/other', { recursive: true });
-
+const program =
+    '/opt/extraction/node_modules/@librechat/documents/dist/worker.cjs';
+const start = async (options, changes) => {
+    const backend = new RestrictedBackend(
+        { ...runtime, program, ...changes },
+        options
+    );
+    await backend.start();
+    return backend;
+};
+// What an earlier service left behind does not keep this one from starting.
+await mkdir('/jobs/job-left');
+const { landlock: abi, concurrency } = await start(settings);
 assert.deepEqual(await readdir('/jobs'), []);
-const missing = new RestrictedBackend({ ...runtime, guard: '/nonexistent' });
-const job3 = await missing.create();
-await assert.rejects(
-    missing.run(job3, 'pdf', 'a'.repeat(64), AbortSignal.timeout(1000))
-);
-await missing.cleanup(job3);
-console.log(
-    'Container isolation: cross-job/credential paths, sockets, fork, signals, limits, startup/running cancellation, deadline and missing launcher passed'
-);
+assert.equal(abi > 0, landlock);
+assert.equal(concurrency, landlock ? 2 : 1);
+if (abi < 3)
+    await assert.rejects(
+        start({ ...settings, requireLandlock: true }),
+        /LANDLOCK_UNAVAILABLE/
+    );
+
+/** Runs a program of these tests in the place of the document program. */
+async function run(
+    name,
+    input,
+    signal = AbortSignal.timeout(30_000),
+    changes = {}
+) {
+    const backend = new RestrictedBackend(
+        { ...runtime, program: `/tests/probe/${name}.cjs`, ...changes },
+        settings
+    );
+    backend.landlock = abi;
+    const job = await backend.create();
+    await writeFile(join(job, 'input'), input);
+    const result = await backend
+        .run(job, { path: '/v1/pdf-page-count', format: 'pdf' }, signal)
+        .catch(error => error);
+    const report = await readFile(join(job, 'report'), 'utf8').catch(() => '');
+    await backend.cleanup(job);
+    return { result, report };
+}
+
+// Files a job has no business with. The directory of another job exists with Landlock only.
+const other = '/jobs/other';
+const paths = [
+    'w/opt/extraction/dist/main.js',
+    'w/opt/extraction/native/seal.so',
+    `w${program}`,
+    'w/etc/passwd',
+    'r/etc/shadow',
+];
+if (landlock) {
+    await writeFile(other, 'of another job');
+    paths.push(
+        `r${other}`,
+        `w${other}`,
+        'r/opt/extraction/package.json',
+        'r/run/extraction-verifier/token.sha256'
+    );
+}
+const { report } = await run('worker', [abi, ...paths, ''].join('\n'));
+assert.equal(report, 'done\n');
+if (landlock) assert.equal(await readFile(other, 'utf8'), 'of another job');
+// The token is not in the reach of a job because it is not in the container.
+assert.equal(existsSync('/run/extraction/token'), false);
+
+// The dynamic loader starts a program also without a library that it cannot load. No job may run then.
+for (const seal of [
+    '/opt/extraction/native/missing.so',
+    '/tests/unreadable.so',
+    '/tests/client.mjs',
+]) {
+    await assert.rejects(start(settings, { seal }), { code: 'UNAVAILABLE' });
+    const { result, report } = await run('mark', '', undefined, { seal });
+    assert.equal(result.code, 'UNAVAILABLE', seal);
+    assert.equal(report, '', seal);
+}
+assert.equal((await run('mark', '')).report, 'ran');
+
+for (const attempt of ['heap', 'memory', 'file']) {
+    const { result } = await run('limits', attempt);
+    assert.equal(result.code, 'RESOURCE_LIMIT', attempt);
+}
+for (const delay of [0, 300]) {
+    const reason = new Error('CANCELLED');
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(reason), delay);
+    const { result } = await run('limits', 'hang', controller.signal);
+    assert.equal(result, reason);
+}
+assert.deepEqual((await run('limits', 'leave')).result, { pages: 1 });
+assert.deepEqual(await readdir('/dev/shm'), []);
+assert.deepEqual(await readdir('/jobs'), landlock ? ['other'] : []);
+console.log(`Isolation verified, Landlock ABI ${abi}`);
+process.exit(0);

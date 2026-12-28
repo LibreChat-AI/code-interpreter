@@ -18,6 +18,7 @@ services:
             disable: true
         volumes:
             - extraction-token:/run/extraction
+            - extraction-verifier:/run/extraction-verifier
     extraction:
         image: ${EXTRACTION_IMAGE:-librechat-extraction:local}
         build:
@@ -27,21 +28,28 @@ services:
         depends_on:
             extraction-init:
                 condition: service_completed_successfully
-        init: true
+        # No `init: true`. The service is the first process, the only one beside its jobs.
         user: '10001:10001'
         read_only: true
         cap_drop: [ALL]
         security_opt: [no-new-privileges:true]
         networks: [extraction]
-        mem_limit: 768m
+        environment:
+            EXTRACTION_CONCURRENCY: ${EXTRACTION_CONCURRENCY:-}
+            EXTRACTION_DEADLINE_MS: ${EXTRACTION_DEADLINE_MS:-}
+            EXTRACTION_HEAP_MB: ${EXTRACTION_HEAP_MB:-}
+            EXTRACTION_REQUIRE_LANDLOCK: ${EXTRACTION_REQUIRE_LANDLOCK:-}
+        mem_limit: 2g
         cpus: 2
-        pids_limit: 32
+        pids_limit: 256
         tmpfs:
-            - /jobs:rw,noexec,nosuid,nodev,size=96m,nr_inodes=1024,uid=10001,gid=10001,mode=0700
+            - /jobs:rw,noexec,nosuid,nodev,size=256m,nr_inodes=1024,uid=10001,gid=10001,mode=0700
         volumes:
-            - extraction-token:/run/extraction:ro
+            # The SHA-256 of the token. The token itself is for the clients.
+            - extraction-verifier:/run/extraction-verifier:ro
 networks:
     extraction:
         internal: true
 volumes:
     extraction-token:
+    extraction-verifier:

@@ -11,6 +11,7 @@ import test from 'node:test';
 import {
     PACKAGE_NAME,
     REGISTRY,
+    awaitListing,
     publicationDecision,
     registryValue,
     releasePlan,
@@ -212,6 +213,47 @@ test('registry absence is distinct from transport, authentication, and malformed
     );
 });
 
+test('waits until npm lists the upload, then compares its bytes', async () => {
+    const timing = { limit: 1000, pause: 1 };
+    const answers = replies => {
+        const lookup = () => {
+            lookup.calls += 1;
+            const reply = replies.shift();
+            if (reply instanceof Error) throw reply;
+            return reply;
+        };
+        lookup.calls = 0;
+        return lookup;
+    };
+
+    const late = answers([undefined, new Error('lookup failed'), 'tested']);
+    await awaitListing('tested', late, timing);
+    assert.equal(late.calls, 3);
+
+    const different = answers([undefined, 'other', 'tested']);
+    await assert.rejects(
+        awaitListing('tested', different, timing),
+        /does not match the tested candidate/
+    );
+    assert.equal(different.calls, 2);
+
+    const brief = { limit: 20, pause: 5 };
+    await assert.rejects(
+        awaitListing('tested', () => undefined, brief),
+        /did not list it within/
+    );
+    await assert.rejects(
+        awaitListing(
+            'tested',
+            () => {
+                throw new Error('lookup failed');
+            },
+            brief
+        ),
+        /lookup failed/
+    );
+});
+
 test('manifest declares public provenance metadata and remains lockfile-aligned', async () => {
     validateManifest(manifest);
     const lock = JSON.parse(
@@ -359,7 +401,7 @@ test('rejects candidate version, channel, filename and source mismatches', async
     const { directory, candidate } = await artifact(t);
     for (const override of [
         { name: 'another-package' },
-        { tag: 'latest' },
+        { tag: candidate.tag === 'latest' ? 'next' : 'latest' },
         { filename: '../escape.tgz' },
         { sha: 'not a commit' },
         { version: '0.1.0-rc.2', filename: 'librechat-code-0.1.0-rc.2.tgz' },
@@ -417,7 +459,7 @@ test('workflow keeps publication opt-in, serialized, main-gated and separate fro
     assert.equal(workflow.permissions['id-token'], undefined);
     assert.equal(workflow.jobs.pack.permissions['id-token'], undefined);
     assert.equal(workflow.jobs.verify.permissions, undefined);
-    assert.deepEqual(workflow.jobs.publish.needs, ['pack', 'verify']);
+    assert.deepEqual(workflow.jobs.publish.needs, ['pack', 'verify', 'setup']);
     assert.equal(workflow.jobs.publish.permissions['id-token'], 'write');
     assert.equal(workflow.jobs.publish.environment, 'npm');
     assert.match(workflow.jobs.publish.if, /inputs.publish == true/);

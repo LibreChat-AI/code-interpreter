@@ -1,18 +1,14 @@
 import { request } from 'node:http';
 import { endpoint } from './config.js';
-import { readToken } from './credential.js';
 
 try {
     const { host, port } = endpoint();
+    const local: Record<string, string> = {
+        '::': '::1',
+        '0.0.0.0': '127.0.0.1',
+    };
     const req = request(
-        {
-            host:
-                host === '::' ? '::1' : host === '0.0.0.0' ? '127.0.0.1' : host,
-            port,
-            path: '/v1/capabilities',
-            headers: { Authorization: `Bearer ${await readToken()}` },
-            timeout: 1000,
-        },
+        { host: local[host] ?? host, port, path: '/v1/health', timeout: 1000 },
         res => {
             res.resume();
             res.once('end', () => process.exit(res.statusCode === 200 ? 0 : 1));

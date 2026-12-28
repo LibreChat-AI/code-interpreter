@@ -35,9 +35,13 @@ import {
   removePrivateStorageAcl,
 } from './private-storage.js';
 import { WorkspaceToolError } from './workspace.js';
+import { commandSecretsDigest, SecretRedactor } from './secrets.js';
+import { areCommandSecrets } from './secrets-protocol.js';
 import { OutputBuffer, renderCommandOutput } from './output.js';
+import { meterCommand } from './command-resources.js';
 import { restoreScratchTraversal } from './native-scratch.js';
 import { writeLinkedWorktreeGitGuard } from './linked-worktree-git-guard.js';
+import { sandboxHelperPath } from './sandbox-helper.js';
 
 import type {
   ChildProcessWithoutNullStreams,
@@ -47,13 +51,20 @@ import type {
   SandboxAskCallback,
   SandboxRuntimeConfig,
 } from '@anthropic-ai/sandbox-runtime';
+import {
+  hostCredentialPaths,
+  isAllowedOutboundHost,
+  packageCacheVariables,
+  windowsUserDirectories,
+} from './host-access.js';
 import { normalizeNativeSrtCommandPolicy } from './native-policy.js';
 import type { NativeSrtCommandPolicy } from './native-policy.js';
 import type {
   WorkspaceExecuteCommandRequest,
   WorkspaceExecuteCommandResult,
 } from './protocol.js';
-import type { WorkspaceCommandSandbox } from './workspace.js';
+import type { CommandSecret } from './secrets-protocol.js';
+import type { WorkspaceCommandContext, WorkspaceCommandSandbox } from './workspace.js';
 
 const SAFE_CHILD_ENV_NAMES = new Set([
   'COLORTERM',
@@ -154,6 +165,11 @@ interface NativeSandboxManager {
     ): string;
   cleanupAfterCommand(): void;
   updateConfig?(config: SandboxRuntimeConfig): void;
+  /** Sign-in values are sent in headers only. */
+  getSentinelRegistry(): Pick<
+    ReturnType<(typeof SandboxManager)['getSentinelRegistry']>,
+    'sentinelsForHost'
+  >;
   reset(): Promise<void>;
 }
 
@@ -226,6 +242,8 @@ export interface NativeSrtWorkspaceCommandSandboxOptions {
   environment?: NodeJS.ProcessEnv;
   manager?: NativeSandboxManager;
   spawnCommand?: SpawnCommand;
+  /** Set to false to run commands unmeasured, with no `resources` on their results. */
+  commandResources?: boolean;
   homeDirectory?: string;
   platform?: NodeJS.Platform;
   /** Trusted shell path used by SRT on POSIX hosts. */
@@ -498,7 +516,14 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
   /** A lane's shared Git directory; replay probes of the lane must read it too. */
   private canonicalCommonGitDir?: string;
   private runtimeConfig?: SandboxRuntimeConfig;
+  /** The set of secrets the manager was started with; empty for none. */
+  private secretsDigest = '';
     private denyReadPaths: string[] = [];
+    /** Decides hosts outside the allowlist. Every start of the manager must pass this same one. */
+    private allowHost?: SandboxAskCallback;
+    /** Set when commands can read the host, so its credential locations must stay hidden. */
+    private credentialHome?: string;
+  private privatePackageCaches = false;
     private denyWritePaths: string[] = [];
     /** Worker-owned write denies that precede each command's live Git metadata denies. */
     private baseDenyWritePaths: string[] = [];
@@ -513,6 +538,8 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
   private scratchHandle?: FileHandle;
   /** A private sibling of scratch, readable but never writable by lane commands. */
   private gitGuardDirectory?: string;
+  /** Revealed read-only when the hidden home directory contains it. */
+  private sandboxHelper?: string;
   private execution?: Promise<WorkspaceExecuteCommandResult>;
   private closing?: Promise<void>;
   private resetFailed = false;
@@ -626,10 +653,31 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         'REGISTRATION_INVALID',
       );
     }
+    const commandPolicy = normalizeNativeSrtCommandPolicy(
+      this.options.commandPolicy,
+    );
+    const hostReadable = commandPolicy.filesystem?.read === 'host';
+    // A linked location is hidden where it really is: bubblewrap cannot mount over a link.
+    // People link their shell history to /dev/null, which commands still need.
+    const hiddenPaths = hostReadable ? await this.credentialTargets(home, root) : [home];
+    if (this.platform === 'linux' && commandPolicy.preset !== 'trusted-vm') {
+      hiddenPaths.push(...await windowsUserDirectories());
+    }
     const dependencies = await this.manager.checkDependenciesAsync();
     if (dependencies.errors.length > 0) {
       throw new WorkspaceToolError(
         `Native sandbox dependencies are unavailable: ${dependencies.errors.join('; ')}`,
+        'COMMAND_UNAVAILABLE',
+      );
+    }
+    // Without seccomp, SRT on Linux only warns and leaves every Unix socket open.
+    if (
+      commandPolicy.network.allowOwnedUnixSockets &&
+      this.platform === 'linux' &&
+      dependencies.warnings.some(warning => warning.includes('seccomp'))
+    ) {
+      throw new WorkspaceToolError(
+        `The ${commandPolicy.preset} command policy requires seccomp to block Unix sockets`,
         'COMMAND_UNAVAILABLE',
       );
     }
@@ -718,9 +766,6 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     const rootGitMetadataDenies = lane
       ? []
       : await collectGitMetadataDenies(root);
-    const commandPolicy = normalizeNativeSrtCommandPolicy(
-      this.options.commandPolicy,
-    );
     const unrestrictedNetwork =
       commandPolicy.network.outbound === 'unrestricted';
     const network: SandboxRuntimeConfig['network'] = {
@@ -729,13 +774,30 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         strictAllowlist: !unrestrictedNetwork,
         allowAllUnixSockets: commandPolicy.network.allowAllUnixSockets,
         allowLocalBinding: commandPolicy.network.allowLocalBinding,
+        ...(commandPolicy.network.allowOwnedUnixSockets
+            ? {
+                  allowUnixSockets: [
+                      root,
+                      ...(canonicalScratchDirectory
+                          ? [canonicalScratchDirectory]
+                          : []),
+                  ],
+              }
+            : {}),
         ...(this.options.maskedEnvironment ? { tlsTerminate: {} } : {}),
     };
+    if (this.platform === 'linux' && !commandPolicy.network.allowAllUnixSockets) {
+      const helper = await sandboxHelperPath();
+      this.sandboxHelper = helper && isWithin(home, helper) ? helper : undefined;
+    }
+    const helperPaths = this.sandboxHelper ? [this.sandboxHelper] : [];
     const config: SandboxRuntimeConfig = {
       network,
+      // Start exactly the file that is revealed.
+      ...(this.sandboxHelper ? { seccomp: { applyPath: this.sandboxHelper } } : {}),
       filesystem: {
         denyRead: [
-          home,
+          ...hiddenPaths,
                     ...sharedScratchPaths.filter(path =>
             deniedInheritedWritablePaths.includes(path),
           ),
@@ -743,6 +805,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         ],
         allowRead: [
           root,
+          ...helperPaths,
           ...resources.map(resource => resource.path),
           ...laneGitPaths,
           ...(gitGuardDirectory ? [gitGuardDirectory] : []),
@@ -760,6 +823,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         ],
         denyWrite: [
           ...protectedPaths,
+          ...helperPaths,
           ...resources.filter(resource => resource.access === 'read-only').map(resource => resource.path),
           ...deniedInheritedWritablePaths,
           ...rootGitMetadataDenies,
@@ -817,26 +881,30 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
       enableWeakerNetworkIsolation: false,
       git: { safeDirectories: checkoutRoot ? [root, checkoutRoot] : [root] },
     };
-    await this.manager.initialize(
-      config,
-      unrestrictedNetwork ? async () => true : undefined,
-    );
+    this.allowHost = unrestrictedNetwork
+      ? async ({ host }) => !hostReadable || await isAllowedOutboundHost(host)
+      : undefined;
+    await this.startManager(config);
     this.canonicalRoot = root;
     this.canonicalCommonGitDir = commonGitDir;
     this.runtimeConfig = config;
+    this.privatePackageCaches = hostReadable;
+    this.credentialHome = hostReadable ? home : undefined;
         this.denyReadPaths = [
-            home,
+            ...hiddenPaths,
             ...sharedScratchPaths.filter(path =>
                 deniedInheritedWritablePaths.includes(path),
             ),
         ];
         this.baseDenyWritePaths = [
             ...protectedPaths,
+            ...helperPaths,
             ...resources.filter(resource => resource.access === 'read-only').map(resource => resource.path),
             ...deniedInheritedWritablePaths,
         ];
         this.denyWritePaths = [
             ...protectedPaths,
+            ...helperPaths,
             ...resources.filter(resource => resource.access === 'read-only').map(resource => resource.path),
             ...deniedInheritedWritablePaths,
             ...rootGitMetadataDenies,
@@ -847,7 +915,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
   async execute(
     request: WorkspaceExecuteCommandRequest,
     signal?: AbortSignal,
-    context?: { commandDeadlineAtMs?: number },
+    context?: WorkspaceCommandContext,
   ): Promise<WorkspaceExecuteCommandResult> {
     if (this.execution || this.closing) {
       throw new WorkspaceToolError(
@@ -855,7 +923,9 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         'COMMAND_UNAVAILABLE',
       );
     }
-    const execution = this.executeExclusive(request, signal, undefined, undefined, undefined, undefined, context?.commandDeadlineAtMs);
+    const secrets = context?.secrets ?? [];
+    const execution = this.withSecrets(secrets, () => this.executeExclusive(request, signal, undefined, undefined, undefined,
+      undefined, context?.commandDeadlineAtMs, this.options.commandResources !== false, secrets));
     this.execution = execution;
     try {
       return await execution;
@@ -1034,6 +1104,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         'INVALID_PATH',
       );
     }
+        await this.refreshHiddenCredentials();
         const execute = () => this.executeExclusive(
             request,
             signal,
@@ -1061,6 +1132,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
                 ? {
                       filesystem: {
                           allowRead: [
+                              ...(this.sandboxHelper ? [this.sandboxHelper] : []),
                               ...(this.options.resources ?? []).map(resource => resource.path),
                               canonicalWorkspaceRoot ?? this.canonicalRoot!,
                               canonicalDataDirectory,
@@ -1099,13 +1171,66 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
             canonicalDataDirectory,
             canonicalWorkspaceRoot,
         );
-    const execution = options?.probe ? this.withProbeNetwork(execute) : execute();
+    const execution = this.withSecrets([], () => options?.probe ? this.withProbeNetwork(execute) : execute());
     this.execution = execution;
     try {
       return await execution;
     } finally {
       this.execution = undefined;
     }
+  }
+
+  /**
+   * Commands with the same set of secrets share one start of the manager. Any other set, also none,
+   * begins with a new one: placeholders and proxy endpoints of earlier commands end with the old start.
+   */
+  private async withSecrets<T>(secrets: readonly CommandSecret[], execute: () => Promise<T>): Promise<T> {
+    const digest = commandSecretsDigest(secrets);
+    if (digest === this.secretsDigest) return execute();
+    if (secrets.length > 0) this.assertSecrets(secrets);
+    await this.initialize();
+    const config = this.runtimeConfig!;
+    try {
+      await this.manager.reset();
+      await this.startManager(secrets.length > 0 ? this.secretsConfig(config, secrets) : config);
+      this.secretsDigest = digest;
+    } catch (error) {
+      this.resetFailed = true;
+      throw new WorkspaceToolError('Native sandbox could not change command secrets', 'COMMAND_UNAVAILABLE', false, false,
+        commandFailureDiagnostic('sandbox_startup', 'startup_failed', error));
+    }
+    return execute();
+  }
+
+  private assertSecrets(secrets: readonly CommandSecret[]): void {
+    const taken = new Set([
+      ...(this.options.maskedEnvironment?.variables.map(({ name }) => name) ?? []),
+      ...Object.keys(environmentResourceVariables(this.options.resources ?? [])),
+    ]);
+    if (this.platform === 'win32' || !areCommandSecrets(secrets) || secrets.some(({ name }) => taken.has(name))) {
+      throw new WorkspaceToolError('Command secrets are unavailable in this command sandbox', 'SECRETS_UNAVAILABLE');
+    }
+  }
+
+  private secretsConfig(config: SandboxRuntimeConfig, secrets: readonly CommandSecret[]): SandboxRuntimeConfig {
+    const names = new Set(secrets.map(({ name }) => name));
+    return {
+      ...config,
+      network: { ...config.network, tlsTerminate: config.network.tlsTerminate ?? {} },
+      credentials: {
+        ...config.credentials,
+        envVars: [
+          ...(config.credentials?.envVars?.filter(({ name }) => !names.has(name)) ?? []),
+          ...secrets.map(({ name, hosts }) => ({ name, mode: 'mask' as const, injectHosts: [...hosts] })),
+        ],
+      },
+    };
+  }
+
+  private async startManager(config: SandboxRuntimeConfig): Promise<void> {
+    // Sign-in values are sent in headers only.
+    this.manager.getSentinelRegistry().sentinelsForHost = () => [];
+    await this.manager.initialize(config, this.allowHost);
   }
 
   private async withProbeNetwork<T>(execute: () => Promise<T>): Promise<T> {
@@ -1127,7 +1252,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         // network access. A lingering probe must never inherit the commit's
         // permissive proxy session through a live updateConfig.
         await this.manager.reset();
-        await this.manager.initialize(config, config.network.strictAllowlist ? undefined : async () => true);
+        await this.startManager(config);
       } catch (error) {
         this.resetFailed = true;
         throw new WorkspaceToolError('Native probe network cleanup failed', 'COMMAND_UNAVAILABLE', false, false,
@@ -1144,10 +1269,12 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         sandboxScratchDirectory?: string,
         workspaceRoot?: string,
         commandDeadlineAtMs?: number,
+        measured = false,
+        secrets: readonly CommandSecret[] = [],
   ): Promise<WorkspaceExecuteCommandResult> {
     try {
       return await withWorkspaceRoot(this.options.workspaceRoot, workspaceRoot ? undefined : this.options.workspaceIdentity,
-        () => this.executeBound(request, signal, trustedEnvironment, customConfig, sandboxScratchDirectory, workspaceRoot, commandDeadlineAtMs));
+        () => this.executeBound(request, signal, trustedEnvironment, customConfig, sandboxScratchDirectory, workspaceRoot, commandDeadlineAtMs, measured, secrets));
     } catch (error) {
       if (error instanceof WorkspaceRootAccessError) throw new WorkspaceToolError(error.message, 'REGISTRATION_INVALID');
       throw error;
@@ -1164,6 +1291,36 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
    * initialization snapshot, because `srt-win` rejects the per-command
    * `allowRead`/`allowWrite` a full filesystem override carries.
    */
+  /** Where the credential locations really are now. */
+  private async credentialTargets(home: string, root: string): Promise<string[]> {
+    const targets = [...new Set(await Promise.all(hostCredentialPaths(home, this.platform).map(canonicalPath)))]
+      .filter(path => !isWithin('/dev', path));
+    if (targets.some(path => isWithin(path, root) || isWithin(root, path))) {
+      throw new WorkspaceToolError(
+        'Native sandbox workspace overlaps a location that keeps saved credentials',
+        'REGISTRATION_INVALID',
+      );
+    }
+    return targets;
+  }
+
+  /**
+   * A linked credential location can be pointed elsewhere while the worker runs. New targets
+   * are hidden too, and earlier ones stay hidden.
+   */
+  private async refreshHiddenCredentials(): Promise<void> {
+    const config = this.runtimeConfig;
+    if (!this.credentialHome || !this.canonicalRoot || !config) return;
+    const hidden = new Set(this.denyReadPaths);
+    const added = (await this.credentialTargets(this.credentialHome, this.canonicalRoot)).filter(path => !hidden.has(path));
+    if (added.length === 0) return;
+    this.denyReadPaths = [...this.denyReadPaths, ...added];
+    this.runtimeConfig = {
+      ...config,
+      filesystem: { ...config.filesystem, denyRead: [...config.filesystem.denyRead, ...added] },
+    };
+  }
+
   private async rootCommandConfig(): Promise<
     Partial<SandboxRuntimeConfig> | undefined
   > {
@@ -1172,11 +1329,12 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     if (
       !config ||
       !root ||
-      this.options.linkedWorktree ||
       this.platform === 'win32'
     ) {
       return undefined;
     }
+    // A lane keeps the write rules it started with.
+    if (this.options.linkedWorktree) return this.credentialHome ? { filesystem: config.filesystem } : undefined;
     return {
       filesystem: {
         ...config.filesystem,
@@ -1196,6 +1354,8 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     sandboxScratchDirectory?: string,
     workspaceRoot?: string,
     commandDeadlineAtMs?: number,
+    measured = false,
+    secrets: readonly CommandSecret[] = [],
   ): Promise<WorkspaceExecuteCommandResult> {
     if (this.options.workspaceIdentity && !await matchesWorkspaceRoot(this.options.workspaceRoot, this.options.workspaceIdentity)) {
       throw new WorkspaceToolError('Selected project changed after sandbox admission', 'REGISTRATION_INVALID');
@@ -1219,6 +1379,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     await assertEnvironmentResourcesStable(this.options.resources ?? []).catch(() => {
       throw new WorkspaceToolError('Environment resource changed before command dispatch', 'REGISTRATION_INVALID');
     });
+    await this.refreshHiddenCredentials();
     const root = workspaceRoot ?? this.canonicalRoot!;
     let cwd: string;
     try {
@@ -1251,6 +1412,8 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         : request.command;
       wrapped = await this.withTemporaryHostEnvironment(
         {
+          ...Object.fromEntries(secrets.map(({ name, value }) => [name, value])),
+          ...this.packageCacheEnvironment(),
           ...environmentResourceVariables(this.options.resources ?? []),
           ...this.gitEnvironment,
           ...(credentialEnvironment ?? {}),
@@ -1299,6 +1462,8 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         signal,
         trustedEnvironment,
         commandDeadlineAtMs,
+        measured,
+        secrets,
       );
     } finally {
       // A successful wrap owns command state even when no child is spawned.
@@ -1344,6 +1509,8 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     signal?: AbortSignal,
     trustedEnvironment?: NodeJS.ProcessEnv,
     commandDeadlineAtMs?: number,
+    measured = false,
+    secrets: readonly CommandSecret[] = [],
   ): Promise<WorkspaceExecuteCommandResult> {
     const outputLimit =
             request.maxOutputBytes ??
@@ -1363,6 +1530,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
             cwd,
             env: {
               ...wrapped.env,
+              ...this.packageCacheEnvironment(),
               ...environmentResourceVariables(this.options.resources ?? []),
               ...this.scratchEnvironment(),
               ...trustedEnvironment,
@@ -1398,10 +1566,16 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         }
         let settled = false;
         let timedOut = false;
+        const meter = measured ? meterCommand(child.pid, { platform: this.platform }) : undefined;
         const stdout = new OutputBuffer(outputLimit);
         const stderr = new OutputBuffer(outputLimit);
-        child.stdout.on('data', (chunk: Buffer) => stdout.append(chunk));
-        child.stderr.on('data', (chunk: Buffer) => stderr.append(chunk));
+        // Values are replaced before the output is cut to its budget, so no cut can leave a part of one.
+        const redactors = secrets.length > 0
+          ? { stdout: new SecretRedactor(secrets, chunk => stdout.append(chunk)),
+              stderr: new SecretRedactor(secrets, chunk => stderr.append(chunk)) }
+          : undefined;
+        child.stdout.on('data', (chunk: Buffer) => (redactors?.stdout ?? stdout).append(chunk));
+        child.stderr.on('data', (chunk: Buffer) => (redactors?.stderr ?? stderr).append(chunk));
         const abort = (): void => {
           if (settled) return;
           this.killCommandTree(child);
@@ -1415,6 +1589,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         }, timeoutMs);
         const cleanup = (): void => {
           clearTimeout(timer);
+          meter?.stop();
           signal?.removeEventListener('abort', abort);
         };
         child.once('error', error => {
@@ -1436,6 +1611,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         child.once('close', (code, childSignal) => {
           if (settled) return;
           settled = true;
+          const resources = meter?.finish({ exitCode: code, signal: childSignal, timedOut });
           this.killCommandTree(child);
           cleanup();
           if (signal?.aborted) {
@@ -1452,6 +1628,8 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
             );
             return;
           }
+          redactors?.stdout.end();
+          redactors?.stderr.end();
           try {
             // SRT appends violations to its input. Capture them in the same bounded stderr window.
             stderr.append(
@@ -1474,6 +1652,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
             ...(childSignal ? { signal: childSignal } : {}),
             ...output,
             timedOut,
+            ...(resources ? { resources } : {}),
           });
         });
       },
@@ -1566,6 +1745,12 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
           TMP: scratchDirectory,
         }
       : { TMPDIR: scratchDirectory };
+  }
+
+  private packageCacheEnvironment(): NodeJS.ProcessEnv {
+    return this.privatePackageCaches && this.scratchDirectory
+      ? packageCacheVariables(this.scratchDirectory)
+      : {};
   }
 
   private scratchSelectorEnvironment(

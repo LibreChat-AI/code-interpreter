@@ -4,6 +4,9 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BridgeWorker } from './worker.js';
+import { NativeExecutorStoppedError } from './native-process.js';
+import { WorkspaceToolError } from './workspace.js';
+import { commandFailureDiagnostic } from './command-diagnostics.js';
 import { loadWorkspaceMutationQuarantines } from './storage.js';
 import { pendingMutationReason, workspaceMutationGuard } from './workspace-guards.js';
 import type { TestContext } from 'node:test';
@@ -484,3 +487,35 @@ test('a run that ends before the reset leaves the marker in place', async (t) =>
   assert.deepEqual(actions(lane.exchanges), []);
   assert.deepEqual(await loadWorkspaceMutationQuarantines(path), [before]);
 });
+
+for (const proven of [true, false]) {
+  test(`a command whose executor went silent ${proven ? 'and was proven stopped settles as an ordinary failure and releases its lane' : 'without proof still quarantines its lane'}`, async () => {
+    const drain = new AbortController();
+    let quarantined = 0;
+    let cleared = 0;
+    const lane = laneWorker({
+      operation: 'execute_command',
+      guard: {
+        async quarantine() { quarantined += 1; },
+        async clear() { cleared += 1; },
+      },
+      execute: async () => {
+        throw proven
+          ? new NativeExecutorStoppedError()
+          : new WorkspaceToolError('Native executor is unavailable', 'COMMAND_UNAVAILABLE', true, true,
+            commandFailureDiagnostic('executor_transport', 'rpc_timeout'));
+      },
+      receipt: (action) => {
+        if (action === 'workspace-cleanup' || action === 'quarantine') drain.abort();
+      },
+    });
+    await lane.run(drain.signal).done;
+    assert.equal(quarantined, proven ? 0 : 1);
+    assert.deepEqual(actions(lane.exchanges), proven ? ['settle', 'workspace-cleanup'] : ['quarantine']);
+    if (!proven) return;
+    const settle = receipt(lane.exchanges, 'settle');
+    assert.equal(settle?.status, 'rejected');
+    assert.match(String(settle?.error), /confirmed that every process it started has exited/);
+    assert.equal(cleared, 1);
+  });
+}

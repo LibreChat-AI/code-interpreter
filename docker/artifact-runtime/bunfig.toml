@@ -1,0 +1,6 @@
+[install]
+# Nothing published in the last two weeks, also among the packages these bring along.
+minimumReleaseAge = 1209600
+exact = true
+linker = "hoisted"
+saveTextLockfile = true

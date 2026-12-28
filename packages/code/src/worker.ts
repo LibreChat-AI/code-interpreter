@@ -10,6 +10,7 @@ import {
   bridgeWorkerPath,
   isBridgeWorkspaceProgrammaticRequest,
   isValidLinkedWorktreeName,
+  isWorkspaceCommandResources,
   isWorkspaceMutationOperation,
   isWorkspaceToolResult,
   readBridgeCommandFailure,
@@ -28,6 +29,7 @@ import { pendingMutationReason } from './workspace-guards.js';
 import type { CommandFailureEvent } from './command-diagnostics.js';
 
 import type {
+  WorkspaceCommandResources,
   WorkspaceCommandResultFeature,
   BridgeAssignment,
   BridgeCommandFailure,
@@ -44,6 +46,8 @@ import type {
   WorkspaceToolErrorCode,
 } from './protocol.js';
 import type { RuntimeLease, RuntimeSupervisor } from './runtime.js';
+import type { CommandSecretsKey } from './secrets.js';
+import type { CommandSecret } from './secrets-protocol.js';
 import type { WorkspaceToolExecutor } from './workspace.js';
 
 export interface BridgeWorkerOptions {
@@ -56,6 +60,8 @@ export interface BridgeWorkerOptions {
   runtimeSupervisor?: RuntimeSupervisor;
   capabilities: BridgeWorkerCapabilities;
   workspaceTools?: WorkspaceToolExecutor;
+  /** Opens sealed command secrets. Required when `capabilities.workspaceTools.commandSecrets` announces its key. */
+  commandSecrets?: CommandSecretsKey;
   instructionDescriptors?: () => Promise<ReadonlyMap<string, readonly RepositoryInstructionDescriptor[]> | undefined>;
   workspaceProgrammatic?: {
     /**
@@ -289,6 +295,7 @@ function workspaceCapabilitiesMatch(
       (feature, index) => feature === executor.commandFeatures?.[index],
     ) ??
       executor.commandFeatures == null) &&
+    advertised.commandSecrets?.publicKey === executor.commandSecrets?.publicKey &&
     advertised.programmaticLanguages?.length ===
       executor.programmaticLanguages?.length &&
     (advertised.programmaticLanguages?.every(
@@ -387,6 +394,7 @@ function registrationCompatibleCapabilities(
     listFileFeatures: _listFileFeatures,
     commandResultFeatures: _commandResultFeatures,
     commandFeatures: _commandFeatures,
+    commandSecrets: _commandSecrets,
     programmaticLanguages: _programmaticLanguages,
     worktreeOwnerScope: _worktreeOwnerScope,
     ...compatibleWorkspaceTools
@@ -489,6 +497,9 @@ function supportedWorkspaceCapabilities(
   const commandFeatures = desired.commandFeatures?.filter((feature) =>
     registration.supportedWorkspaceCommandFeatures?.includes(feature),
   );
+  const commandSecrets = registration.supportedWorkspaceCommandSecrets === true && operations.includes('execute_command')
+    ? desired.commandSecrets
+    : undefined;
   const programmaticLanguages = desired.programmaticLanguages?.filter(
     (language) =>
       registration.supportedWorkspaceProgrammaticLanguages?.includes(language),
@@ -504,6 +515,7 @@ function supportedWorkspaceCapabilities(
     listFileFeatures: _listFileFeatures,
     commandResultFeatures: _commandResultFeatures,
     commandFeatures: _commandFeatures,
+    commandSecrets: _commandSecrets,
     programmaticLanguages: _programmaticLanguages,
     worktreeOwnerScope: _worktreeOwnerScope,
     ...compatibleDesired
@@ -515,6 +527,7 @@ function supportedWorkspaceCapabilities(
       operations,
       workspaces,
       ...(supportsWorktreeOwnerScope ? { worktreeOwnerScope: true } : {}),
+      ...(commandSecrets ? { commandSecrets } : {}),
       ...(operations.includes('write_file') && writeFileModes?.length
         ? { writeFileModes }
         : {}),
@@ -648,6 +661,11 @@ export class BridgeWorker {
     ) {
       throw new BridgeProtocolError(
         'Workspace tool capabilities require a matching executor',
+      );
+    }
+    if (options.commandSecrets?.publicKey !== options.capabilities.workspaceTools?.commandSecrets?.publicKey) {
+      throw new BridgeProtocolError(
+        'Command secrets capability requires the matching key',
       );
     }
     if (
@@ -792,7 +810,8 @@ export class BridgeWorker {
           throw error;
         }
         throw new BridgeProtocolError(
-          'Workspace mutation quarantine state could not be verified',
+          'Workspace mutation quarantine state could not be verified' +
+            (error instanceof BridgeProtocolError ? `: ${error.message}` : ''),
           undefined,
           'WORKER_QUARANTINED',
         );
@@ -2101,6 +2120,8 @@ export class BridgeWorker {
         executionController.abort();
       });
       let payload: object = {};
+      /** Sent beside the result, where a Code API replica that predates the field ignores it. */
+      let resources: WorkspaceCommandResources | undefined;
       if (assignment.executionKind === 'workspace_tool') {
         if (this.options.workspaceTools == null) {
           throw new BridgeProtocolError(
@@ -2232,6 +2253,21 @@ export class BridgeWorker {
             'Detached commands require a per-command durable guard',
           );
         }
+        // Opened before the guard is armed: a refusal leaves the workspace untouched.
+        let openedRequest = workspaceRequest;
+        let secrets: CommandSecret[] | undefined;
+        if (workspaceRequest.operation === 'execute_command' && workspaceRequest.secrets !== undefined) {
+          if (advertised.commandSecrets == null || this.options.commandSecrets == null) {
+            throw new WorkspaceToolError('Command secrets are not advertised', 'SECRETS_UNAVAILABLE');
+          }
+          secrets = this.options.commandSecrets.open(workspaceRequest, {
+            workerId: this.options.workerId,
+            assignmentId: assignment.assignmentId,
+            now: Date.now() + serverClockOffsetMs,
+          });
+          const { secrets: _sealed, ...commandRequest } = workspaceRequest;
+          openedRequest = commandRequest;
+        }
         const isMutation = isWorkspaceMutationOperation(
           workspaceRequest.operation,
         );
@@ -2263,12 +2299,12 @@ export class BridgeWorker {
           commandNotStarted = true;
           throw new WorkspaceToolError('Insufficient time to start workspace command safely', 'COMMAND_TIMEOUT');
         }
-        const executionRequest = workspaceRequest.operation === 'execute_command' && assignment.commandSettlementReserveMs != null
-          ? { ...workspaceRequest, timeoutMs: Math.min(
-              workspaceRequest.timeoutMs ?? BRIDGE_WORKSPACE_COMMAND_DEFAULT_TIMEOUT_MS,
+        const executionRequest = openedRequest.operation === 'execute_command' && assignment.commandSettlementReserveMs != null
+          ? { ...openedRequest, timeoutMs: Math.min(
+              openedRequest.timeoutMs ?? BRIDGE_WORKSPACE_COMMAND_DEFAULT_TIMEOUT_MS,
               commandBudgetMs,
             ) }
-          : workspaceRequest;
+          : openedRequest;
         payload = await this.options.workspaceTools.execute(
           executionRequest,
           executionController.signal,
@@ -2279,6 +2315,7 @@ export class BridgeWorker {
             ...(assignment.commandSettlementReserveMs == null ? {} : {
               commandDeadlineAtMs: localDeadlineAtMs - assignment.commandSettlementReserveMs,
             }),
+            ...(secrets ? { secrets } : {}),
           },
         );
         if (
@@ -2297,6 +2334,16 @@ export class BridgeWorker {
         ) {
           const { laneGit: _laneGit, ...compatiblePayload } = payload;
           payload = compatiblePayload;
+        }
+        if (workspaceRequest.operation === 'execute_command' && 'resources' in payload) {
+          const { resources: measured, ...compatiblePayload } = payload;
+          payload = compatiblePayload;
+          if (
+            advertised.commandResultFeatures?.includes('resources') &&
+            isWorkspaceCommandResources(measured)
+          ) {
+            resources = measured;
+          }
         }
         workspaceMutationApplied = isMutation;
         if (isMutation && !isWorkspaceToolResult(workspaceRequest, payload)) {
@@ -2488,6 +2535,7 @@ export class BridgeWorker {
         incarnationId: this.incarnationId,
         status: 'fulfilled',
         result: payload,
+        ...(resources === undefined ? {} : { resources }),
       };
     } catch (error) {
       let commandFailure: BridgeCommandFailure | undefined;

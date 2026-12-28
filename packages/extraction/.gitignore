@@ -1,1 +1,6 @@
 native/guard
+native/gateway
+native/seal.so
+tests/block
+tests/gateway
+tests/probe/probe.so

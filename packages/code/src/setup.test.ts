@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {
   mkdir,
   mkdtemp,
+  realpath,
   readFile,
   readdir,
   rm,
@@ -26,7 +27,7 @@ import type { PairBridgeWorkerOptions } from './pairing.js';
 const code = 'one-time-code-value-123456789';
 
 async function fixture(t: test.TestContext) {
-  const root = await mkdtemp(join(tmpdir(), 'worker-setup-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'worker-setup-')));
   t.after(() => rm(root, { recursive: true, force: true }));
   const options: SetupWorkerOptions = {
     codeApiUrl: 'https://code.example/v1/',
@@ -337,6 +338,8 @@ test('setup CLI parsing rejects ambiguity and requires explicit non-interactive 
     ['--worker-dir', '/project', '--default-workspace'],
     ['--non-interactive'],
     ['--code-stdin'],
+    ['--access', 'run', '--allow-workspace-writes'],
+    ['--service', '--no-service'],
   ]) {
     assert.throws(() => parseSetupArguments(args));
   }
