@@ -578,6 +578,18 @@ describe('walkDir / regular file handling', () => {
     expect(dedupInternals.sessionFiles).toHaveLength(0);
   });
 
+  it('keeps Typst sources', async () => {
+    await fsp.writeFile(path.join(tmpDir, 'figure.typ'), '= Title');
+
+    const job = makeJob();
+    const internals = asInternals(job);
+    internals.submissionDir = tmpDir;
+
+    await internals.walkDir(tmpDir, 0, new Map());
+
+    expect(internals.generatedFiles.map(f => f.name)).toEqual(['figure.typ']);
+  });
+
   it('filters out unsupported extensions', async () => {
     await fsp.writeFile(path.join(tmpDir, 'keep.py'), 'print(1)');
     await fsp.writeFile(path.join(tmpDir, 'skip.exe'), 'binary');
