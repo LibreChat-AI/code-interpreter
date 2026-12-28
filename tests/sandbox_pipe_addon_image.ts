@@ -52,14 +52,15 @@ const artifact = JSON.stringify({
   }],
 });
 
-// One page that names Arial without embedding it. Poppler rebuilds the missing xref table.
-const arialPdf = [
+// One page that names three fonts without embedding them. Poppler rebuilds the missing xref table.
+const names = ['Arial', 'TimesNewRoman', 'CourierNew'];
+const namesPdf = [
   '%PDF-1.4',
   '1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj',
   '2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj',
-  '3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 99 99]/Resources<</Font<</F 4 0 R>>>>>> endobj',
-  '4 0 obj <</Type/Font/Subtype/TrueType/BaseFont/Arial/Encoding/WinAnsiEncoding>> endobj',
-  'trailer <</Root 1 0 R/Size 5>>',
+  '3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 99 99]/Resources<</Font<</F0 4 0 R/F1 5 0 R/F2 6 0 R>>>>>> endobj',
+  ...names.map((name, i) => `${i + 4} 0 obj <</Type/Font/Subtype/TrueType/BaseFont/${name}/Encoding/WinAnsiEncoding>> endobj`),
+  'trailer <</Root 1 0 R/Size 7>>',
   '%%EOF',
   '',
 ].join('\n');
@@ -107,7 +108,7 @@ try {
     }],
   };
   // pdffonts names the installed file fontconfig picks for a font the PDF does not embed.
-  // Without a configuration the same lookup must miss, or this would pass without the mount.
+  // Without a configuration every name falls back to one file, so three files prove the mount.
   const fonts = {
     ...pipes,
     files: [
@@ -116,17 +117,18 @@ try {
         content: [
           'for f in /etc/fonts/conf.d/*.conf; do [ -r "$f" ] || echo "unreadable $f"; done',
           'touch /etc/fonts/probe 2>/dev/null && echo "/etc/fonts is writable"',
-          "pdffonts -subst arial.pdf 2>/dev/null | grep -o 'Liberation[A-Za-z-]*[.]ttf'",
-          'FONTCONFIG_FILE=/nonexistent pdffonts -subst arial.pdf 2>/dev/null | grep -c Liberation',
+          "installed() { pdffonts -subst names.pdf 2>/dev/null | grep -o '[A-Za-z-]*[.]ttf'; }",
+          'installed',
+          '[ "$(FONTCONFIG_FILE=/nonexistent installed)" != "$(installed)" ] || echo "same without a configuration"',
           'printf "pipe stderr\\n" >&2',
         ].join('\n'),
       },
-      { name: 'arial.pdf', content: arialPdf },
+      { name: 'names.pdf', content: namesPdf },
     ],
   };
   const cases = {
     artifact: { body: build, stdout: '{"ok":true\n' },
-    fonts: { body: fonts, stdout: 'LiberationSans-Regular.ttf\n0\n' },
+    fonts: { body: fonts, stdout: 'LiberationSans-Regular.ttf\nLiberationSerif-Regular.ttf\nLiberationMono-Regular.ttf\n' },
   };
   const { body, stdout } = cases[mode as keyof typeof cases] ?? { body: pipes, stdout: pipes.stdin };
   const request = (manifest?: string) => fetch(`${base}/execute`, {
