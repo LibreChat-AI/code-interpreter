@@ -289,6 +289,19 @@ jobs:
               --entrypoint bun guest-api-test \
               /work/tests/sandbox_pipe_addon_image.ts "$mode"
           done
+      - name: Resolve fonts when started without KVM
+        # The direct runner keeps the launcher's root and takes only some folders from the guest.
+        run: |
+          docker build --target nsjail-builder -t rootfs-setup-test -f "${{ matrix.dockerfile }}" .
+          docker build -t direct-test - <<'EOF'
+          FROM fedora:43
+          COPY --from=guest-api-test / /sandbox-rootfs/
+          COPY --from=rootfs-setup-test /usr/local/bin/sandbox-rootfs-setup /sandbox-rootfs-setup
+          EOF
+          docker run --rm --privileged --network none \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/work,readonly" \
+            --entrypoint unshare direct-test --mount /sandbox-rootfs-setup /sandbox-rootfs \
+            /usr/local/bin/bun /work/tests/sandbox_pipe_addon_image.ts fonts
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
