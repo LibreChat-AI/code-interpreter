@@ -66,6 +66,43 @@ container/NsJail profile. The worker connects outbound to Code API,
 long-polls for assignments, sends them to the local runtime, and returns fenced
 results. The VM does not need an inbound public port.
 
+## What changed in 0.3.0
+
+What you will notice if you run a worker:
+
+- **Pairing over `http://` with another host stops.** `librechat-code pair`
+  needs an `https://` address, or `--allow-http` on a network you trust, such as
+  your own home network. `http://localhost` is unchanged, and a worker that is
+  already paired keeps working with the address it was paired with. Without the
+  code as an argument, `pair` asks for it or reads it from standard input.
+- **`PATH` entries inside a folder are left out.** A worker started with
+  `librechat-code run` drops `PATH` entries that are relative or lead into one of
+  its folders, such as an activated virtualenv in the project, and prints one
+  line that names them. Commands reach those tools by their path, or activate
+  the environment inside the command (`. .venv/bin/activate && pytest`). A
+  worker installed as a service already did this.
+- **More hidden files with Full access.** Commands no longer read shell start
+  files in your home directory (`.bashrc`, `.profile`, `.zshrc`, `.zshenv`,
+  fish's configuration, `.envrc`, `.env` and their siblings), nor the key,
+  password and history files of more tools. The full list is in
+  [`src/host-access.ts`](src/host-access.ts).
+- **Linux without seccomp refuses commands under `restricted`.**
+  `restricted-local` and `full` already did; `trusted-vm` is unchanged.
+
+Also in this version:
+
+- On Linux a command cannot move a workspace's `.git` aside or put another in
+  its place, as on macOS. This holds for the `.git` directory that is there when
+  the worker starts.
+- With a GitHub App and no fixed installation, a folder keeps the repository the
+  worker first saw there. If `origin` names another repository later, commands
+  there get no token until you accept it once with
+  `--github-accept-repository '<folder>=<owner>/<name>'`. The worker prints the
+  finished option. The first start after the update remembers each folder's
+  repository and prints one line. See [GitHub authentication](#github-authentication).
+- A staged file is removed after a refused write, and an import refused for its
+  path answers "invalid path".
+
 ## Internal host file root admission
 
 Trusted in-process callers may pass `admitRoot` to `LocalWorkspaceTools.create`.
