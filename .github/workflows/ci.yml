@@ -34,6 +34,12 @@ jobs:
       - name: Python runtime package-init rollout
         run: tests/package_init_runtime_rollout.sh
 
+      - name: Runtime archives are checked before they are unpacked
+        run: tests/runtime_checksums.sh
+
+      - name: Every listed runtime archive has its listed SHA-256
+        run: tests/runtime_checksums.sh --fetch
+
       - name: KVM guest resolver handoff
         run: tests/kvm_guest_dns.sh
 

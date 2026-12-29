@@ -319,6 +319,16 @@ workerSandbox:
       nodeVersion: "24.22.1"
       bunVersion: "1.4.4"
       bashPackageVersion: "5.2.0"
+      # The downloaded Python, Node and Bun archives are checked against a
+      # SHA-256 before they are unpacked. The image holds the values for the
+      # default versions above. For another version give the SHA-256 of the
+      # archive for the CPU type of your nodes; without one the archive is
+      # unpacked with a warning, or refused when `required` is true.
+      checksums:
+        python: ""
+        node: ""
+        bun: ""
+        required: false
       backoffLimit: 2
       ttlSecondsAfterFinished: 3600
       resources:
