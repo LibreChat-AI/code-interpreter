@@ -119,6 +119,14 @@ assert.deepEqual((await send(text, 'pdf', pages)).value.segments, [
     { kind: 'page', index: 1, text: 'First page text' },
     { kind: 'page', index: 2, text: 'Second page text' },
 ]);
+// The document program opens the character maps of this text while it reads.
+const maps = (await send(text, 'pdf', fixture('maps.pdf'))).value.segments;
+assert.deepEqual(
+    maps.map(segment => segment.text),
+    ['請求書', '发票', '계산서', '株式会社'].map(
+        word => `${word}  Total 12,800`
+    )
+);
 const page = await send('/v1/preview', 'docx', fixture('sample.docx'), {
     'X-Extraction-Offline': '1',
 });
