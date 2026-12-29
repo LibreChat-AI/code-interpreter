@@ -133,7 +133,9 @@ services:
       dockerfile: service/Dockerfile.api
       target: production
     ports:
-      - "3112-3119:3112"  # Port range for multiple instances
+      # With LOCAL_MODE=true (the default) the API asks for no sign-in, so it is
+      # published on this host only. See "Published ports" in the README.
+      - "${CODEAPI_API_BIND:-127.0.0.1}:3112-3119:3112"  # Port range for multiple instances
     environment:
       - LOCAL_MODE=${LOCAL_MODE:-true}
       - FILE_SERVER_URL=http://file_server:3000

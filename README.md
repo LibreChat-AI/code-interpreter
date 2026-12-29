@@ -304,17 +304,29 @@ the value in single quotes.
 
 ### Published ports
 
-The Compose files publish only the API port (3112) on every host interface.
-Redis, MinIO, the file server, the egress gateway, the sandbox runner and the
-tool call server are published on `127.0.0.1`. The services reach each other over
-the Compose network and do not need these ports.
+The Compose files publish every port on `127.0.0.1`: the API (3112), Redis,
+MinIO, the file server, the egress gateway, the sandbox runner and the tool call
+server. The services reach each other over the Compose network and do not need
+these ports.
+
+The API is on `127.0.0.1` because the Compose files start it with
+`LOCAL_MODE=true`, which accepts every request without sign-in: whoever reaches
+port 3112 can run code and read every stored file. To let other machines reach
+the API, turn sign-in on first (`LOCAL_MODE=false` and the `CODEAPI_JWT_*`
+settings for the keys LibreChat signs with), then set the address in `.env`:
+
+```bash
+LOCAL_MODE=false
+CODEAPI_API_BIND=0.0.0.0
+```
 
 - **From another machine**, use an SSH tunnel, or a reverse proxy on the Compose
   host. Remote workers that use the file relay need the egress gateway this way,
   over HTTPS.
 - **From another container on a Linux host**, `host.docker.internal` does not
   reach a port on `127.0.0.1`. Attach that container to the Compose network and
-  use the service name, for example `http://egress_gateway:3190`.
+  use the service name, for example `http://api:3112` or
+  `http://egress_gateway:3190`.
 - **To publish a port on another address**, replace the list in an override file
   (`!override` needs Docker Compose 2.24.4 or later):
 
@@ -327,6 +339,7 @@ the Compose network and do not need these ports.
 
 `CODEAPI_FILE_SERVER_PORT`, `CODEAPI_REDIS_PORT`, `CODEAPI_MINIO_PORT` and
 `CODEAPI_MINIO_CONSOLE_PORT` take a port number only, without an address.
+`CODEAPI_API_BIND` takes an address only.
 
 ## Health Checks
 

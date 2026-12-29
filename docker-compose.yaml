@@ -6,7 +6,9 @@ services:
             target: api
         container_name: api
         ports:
-            - 3112:3112
+            # With LOCAL_MODE=true (the default) the API asks for no sign-in, so it is
+            # published on this host only. See "Published ports" in the README.
+            - ${CODEAPI_API_BIND:-127.0.0.1}:3112:3112
         environment:
             - LOCAL_MODE=${LOCAL_MODE:-true}
             - CODEAPI_HARDENED_SANDBOX_MODE=${CODEAPI_HARDENED_SANDBOX_MODE:-true}

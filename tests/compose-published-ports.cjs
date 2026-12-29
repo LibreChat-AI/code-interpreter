@@ -33,8 +33,14 @@ for (const [file, publicService] of Object.entries(files)) {
   assert.ok(services[publicService].ports.length > 0, `${file}: the API port is published`);
   for (const [name, { ports = [] }] of Object.entries(services)) {
     for (const port of ports) {
-      const expected = name === publicService ? undefined : '127.0.0.1';
-      assert.equal(port.host_ip, expected, `${file}: ${name} port ${port.target}`);
+      assert.equal(port.host_ip, '127.0.0.1', `${file}: ${name} port ${port.target}`);
+    }
+  }
+  /** The API starts without sign-in, so only the operator opens it to other machines. */
+  for (const [name, { ports = [] }] of Object.entries(render(file, { CODEAPI_API_BIND: '0.0.0.0' }))) {
+    for (const port of ports) {
+      const expected = name === publicService ? '0.0.0.0' : '127.0.0.1';
+      assert.equal(port.host_ip, expected, `${file}: ${name} port ${port.target} with CODEAPI_API_BIND`);
     }
   }
   assertLogins(services, 'localdev', 'minioadmin', 'minioadmin');
@@ -44,4 +50,4 @@ for (const [file, publicService] of Object.entries(files)) {
     CODEAPI_MINIO_ROOT_PASSWORD: 'own-password',
   }), 'own redis-password', 'own-user', 'own-password');
 }
-console.log('Compose ports and logins passed (loopback except the API, configurable logins).');
+console.log('Compose ports and logins passed (loopback by default, configurable API address and logins).');
