@@ -1,6 +1,5 @@
 import IORedis from 'ioredis';
 import { nanoid } from 'nanoid';
-import type * as tls from 'tls';
 import {
   httpLatencyElapsedSeconds,
   httpLatencyStartMs,
@@ -11,10 +10,11 @@ import {
   toolCallActiveSessions,
 } from './metrics';
 import {
+  INTERNAL_SERVICE_TOKEN_ENV,
   constantTimeEquals,
-  internalServiceAuthEnabled,
   isAuthorizedInternalServiceRequest,
 } from './internal-service-auth';
+import { checkDefaults, redisTls } from './defaults';
 import { isRegisteredToolName } from './tool-scope';
 import { normalizeTracePath, shutdownTelemetry, withSpan, withTraceContext } from './telemetry';
 import logger from './toolCallServerLogger';
@@ -28,9 +28,8 @@ const SESSION_EXPIRY = Number(process.env.TOOL_CALL_SESSION_EXPIRY) || 600; // 1
 const EXECUTION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const SESSION_KEY_KINDS = ['session', 'pending', 'complete', 'error'] as const;
 
-if (!internalServiceAuthEnabled()) {
-  logger.warn('CODEAPI_INTERNAL_SERVICE_TOKEN is not set; tool-call session management routes are unauthenticated');
-}
+// Session management routes answer every caller without the internal token.
+checkDefaults({ warn: (message) => logger.warn(message), required: [INTERNAL_SERVICE_TOKEN_ENV] });
 
 // Redis connection
 const useAltDnsLookup = process.env.REDIS_USE_ALTERNATIVE_DNS_LOOKUP === 'true';
@@ -40,9 +39,7 @@ const redis = new IORedis({
   port: Number(process.env.REDIS_PORT) || 6379,
   password: process.env.REDIS_PASSWORD,
   enableReadyCheck: false,
-  tls: process.env.REDIS_TLS === 'true' ? {
-    rejectUnauthorized: false
-  } as tls.ConnectionOptions : undefined,
+  tls: redisTls(),
   connectTimeout: 10000,
   ...redisKeepAliveOptions(),
   maxRetriesPerRequest: 3,

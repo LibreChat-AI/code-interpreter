@@ -34,6 +34,29 @@ jobs:
       - name: Python runtime package-init rollout
         run: tests/package_init_runtime_rollout.sh
 
+      - name: Runtime archives are checked before they are unpacked
+        run: tests/runtime_checksums.sh
+
+      # The archives are downloaded only when what names or checks them changed,
+      # so an outage at a download site does not fail other changes. Without a
+      # commit to compare with, they are downloaded.
+      - name: Runtime archive inputs changed
+        id: runtimes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          changed=true
+          if [ -n "$BASE" ] && git fetch --quiet --depth=1 origin "$BASE" 2>/dev/null &&
+            git diff --quiet "$BASE" HEAD -- \
+              docker/runtime-checksums.txt tests/runtime_checksums.sh docker/package-init.sh build-packages.sh; then
+            changed=false
+          fi
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+
+      - name: Every listed runtime archive has its listed SHA-256
+        if: steps.runtimes.outputs.changed == 'true'
+        run: tests/runtime_checksums.sh --fetch
+
       - name: KVM guest resolver handoff
         run: tests/kvm_guest_dns.sh
 

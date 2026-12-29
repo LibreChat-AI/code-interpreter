@@ -21,6 +21,17 @@ render | grep -A 1 'name: BUN_VERSION' | grep -q 'value: "1.4.4"'
 # Explicit runtime selections still override the chart default.
 render --set workerSandbox.packages.initJob.nodeVersion=24.22.0 \
     | grep -A 1 'name: NODE_VERSION' | grep -q 'value: "24.22.0"'
+# No SHA-256 is passed by default: the image holds those of the default versions.
+if render | grep -q 'SHA256\|REQUIRE_RUNTIME_CHECKSUMS'; then
+    echo "FAIL: the hook passes a SHA-256 nobody set" >&2
+    exit 1
+fi
+# An operator's version comes with the SHA-256 of its archive.
+render --set workerSandbox.packages.initJob.nodeVersion=24.22.0 \
+    --set workerSandbox.packages.initJob.checksums.node=abc123 \
+    | grep -A 1 'name: NODE_SHA256' | grep -q 'value: "abc123"'
+render --set workerSandbox.packages.initJob.checksums.required=true \
+    | grep -A 1 'name: REQUIRE_RUNTIME_CHECKSUMS' | grep -q 'value: "true"'
 # Default mutable image must refresh on every pre-install/pre-upgrade hook.
 render | grep -q 'imagePullPolicy: Always'
 # Reused historical values must not bypass the runtime migration.

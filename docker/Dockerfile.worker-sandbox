@@ -87,6 +87,7 @@ COPY docker/python-runtime /python-runtime
 COPY docker/artifact-runtime /artifact-runtime
 COPY docker/package-init.sh /package-init.sh
 COPY javascript-packages.txt /javascript-packages.txt
+COPY docker/runtime-checksums.txt /runtime-checksums.txt
 RUN chmod +x /package-init.sh && FORCE_REBUILD=true /package-init.sh
 
 # ============================================================================
@@ -108,7 +109,7 @@ RUN bun build ./src/worker-server.ts --minify --outdir .build --target bun --ext
 # ============================================================================
 FROM oven/bun:1.4.4 AS sandbox-builder
 WORKDIR /app
-COPY api/package.json ./
+COPY api/package.json api/bun.lock ./
 RUN bun install --frozen-lockfile
 COPY api/src ./src
 COPY shared /shared

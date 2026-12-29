@@ -11,6 +11,9 @@
 global:
   # Image pull secrets (if using private registry)
   imagePullSecrets: []
+  # The API, tool-call-server and egress-gateway pods never call the Kubernetes
+  # API, so they mount no service account token. Set to true to mount it again.
+  automountServiceAccountToken: false
   # Storage class for persistent volumes
   storageClass: ""
 
@@ -319,6 +322,16 @@ workerSandbox:
       nodeVersion: "24.22.1"
       bunVersion: "1.4.4"
       bashPackageVersion: "5.2.0"
+      # The downloaded Python, Node and Bun archives are checked against a
+      # SHA-256 before they are unpacked. The image holds the values for the
+      # default versions above. For another version give the SHA-256 of the
+      # archive for the CPU type of your nodes; without one the archive is
+      # unpacked with a warning, or refused when `required` is true.
+      checksums:
+        python: ""
+        node: ""
+        bun: ""
+        required: false
       backoffLimit: 2
       ttlSecondsAfterFinished: 3600
       resources:
@@ -519,6 +532,14 @@ metrics:
   enabled: false    # Set to true to create PodMonitors for Prometheus scraping
   interval: "30s"
   scrapeTimeout: "10s"
+  # The API serves /metrics on its public port. Set CODEAPI_METRICS_TOKEN on the
+  # API (api.extraEnv) to answer only that bearer token, and name the Secret
+  # that holds it here so the PodMonitor sends it:
+  #   apiAuthorization:
+  #     credentials:
+  #       name: codeapi-metrics
+  #       key: token
+  apiAuthorization: {}
   sandboxRunner:
     # Explicit NetworkPolicy peers allowed to scrape the runner when metrics and
     # networkPolicy are enabled. Empty preserves worker-only ingress. This port

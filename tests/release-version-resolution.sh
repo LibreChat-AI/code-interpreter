@@ -257,6 +257,24 @@ expect_output version v1.0.1
 expect_output prerelease false
 expect_output latest false
 
+new_case 'a pushed tag on a commit outside main releases nothing'
+git_repo tag v1.0.0
+git_repo checkout -q -b topic
+commit api/runtime.ts topic 'fix: change that main does not contain'
+resolve EVENT_NAME=push REF_TYPE=tag REF_NAME=v1.0.1
+expect_status 1
+expect_log 'Release tags must point at a commit on main'
+
+new_case 'a pushed tag on an older commit of main is released'
+git_repo tag v1.0.0
+FIRST="$(head_sha)"
+commit api/runtime.ts second 'fix: a later change'
+publish_main
+git_repo checkout -q --detach "$FIRST"
+resolve EVENT_NAME=push REF_TYPE=tag REF_NAME=v1.0.0
+expect_status 0
+expect_output version v1.0.0
+
 if [ "$FAILURES" -ne 0 ]; then
   echo "$FAILURES release version resolution assertion(s) failed" >&2
   exit 1

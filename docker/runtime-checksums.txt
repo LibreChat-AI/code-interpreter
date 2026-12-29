@@ -1,0 +1,12 @@
+# SHA-256 of the runtime archives that docker/package-init.sh and
+# build-packages.sh download, for the default versions and both CPU types.
+# An archive is checked against its line before it is unpacked.
+#
+# Columns: SHA-256, name of the archive, address it is fetched from.
+# A new default version needs its lines here; CI fetches every address in
+# this file and checks it (tests/runtime_checksums.sh --fetch).
+d923c51303e38e249136fc1bdf3568d56ecb03214efdef48516176d3d7faaef8  Python-3.14.4.tar.xz  https://www.python.org/ftp/python/3.14.4/Python-3.14.4.tar.xz
+6c172a9ab6718f7b801fb5a7bd486af2ee5e32758086a04b84fcce2aa77095e6  node-v24.22.1-linux-x64.tar.xz  https://nodejs.org/dist/v24.22.1/node-v24.22.1-linux-x64.tar.xz
+dbabf7a1cbf947e6059ffad2c27b80041db97dea1e553b62afdee7f13fca336e  node-v24.22.1-linux-arm64.tar.xz  https://nodejs.org/dist/v24.22.1/node-v24.22.1-linux-arm64.tar.xz
+bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c  bun-v1.4.4-linux-x64.zip  https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-linux-x64.zip
+baa6bb36f51d6e58561e02bbea825038a9df454f673d6d776e8bbf86f8c7850e  bun-v1.4.4-linux-aarch64.zip  https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-linux-aarch64.zip

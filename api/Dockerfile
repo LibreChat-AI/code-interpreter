@@ -84,6 +84,7 @@ COPY docker/python-runtime /python-runtime
 COPY docker/artifact-runtime /artifact-runtime
 COPY docker/package-init.sh /package-init.sh
 COPY javascript-packages.txt /javascript-packages.txt
+COPY docker/runtime-checksums.txt /runtime-checksums.txt
 RUN chmod +x /package-init.sh && FORCE_REBUILD=true /package-init.sh
 
 # ============================================================================
