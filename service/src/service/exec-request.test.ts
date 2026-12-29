@@ -24,7 +24,7 @@ test('/exec answers a request without a usable language or code, and starts noth
     mock.module('./src/queue', () => ({
       pyQueue: queue(), otherQueue: queue(),
       pyQueueEvents: {}, otherQueueEvents: {}, queueNames: { python: 'python', other: 'other' },
-      connection: { set: async () => { writes++; return 'OK'; } },
+      connection: { set: async () => { writes++; return 'OK'; }, eval: async () => 1, zrem: async () => 1 },
     }));
     const { env } = await import('./src/config');
     env.RUNTIME_SESSION_MODE = 'stateless';

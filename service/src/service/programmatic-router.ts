@@ -47,6 +47,8 @@ import {
 import { getCredentialId, getPrincipalOrReject } from '../auth/principal';
 import { principalWorkspaceInstanceId } from '../bridge/workspace-instance';
 import { getExecutionIdentity } from '../execution-identity';
+import { admit, leaveFailed, refuseLargeCode } from './shares';
+import { leaving } from '../active';
 import { PROGRAMMATIC_RUNTIME_SESSION_EXEMPTION } from '../runtime-session/job-policy';
 import {
   jobsSubmitted,
@@ -436,7 +438,6 @@ async function runReplayIteration(
     job = await queue.add(
       Jobs.execute,
       {
-        code: state.userCode ?? '',
         userId,
         payload: sandboxSecurity.payload,
         apiKeyId,
@@ -1279,7 +1280,7 @@ router.post(
 router.post(
     '/exec/programmatic',
     executionLimiter,
-    async (req: t.AuthenticatedRequest, res) => {
+    (req: t.AuthenticatedRequest, res) => leaving(async (entered) => {
   const principal = getPrincipalOrReject(req, res);
   if (!principal) return;
   const apiKeyId = getCredentialId(req);
@@ -1302,10 +1303,13 @@ router.post(
   }
   const requestedLanguage: unknown = rawBody.language ?? rawBody.lang;
   let bridgeWorkerId: string | undefined;
+  // A run on the person's own connected computer uses none of the shared sandboxes.
+  let ownComputer = false;
   let workspaceId: string | undefined;
   let workspaceInstanceId: string | undefined;
   let workspaceWorktree: string | undefined;
   if (continuation_token == null || continuation_token === '') {
+    if (typeof rawBody.code === 'string' && refuseLargeCode(rawBody.code, res)) return;
     try {
       const bridgeSelection = resolveBridgeWorkerSelection({
         backend: env.SANDBOX_BACKEND,
@@ -1319,6 +1323,7 @@ router.post(
         (bridgeSelection != null && !env.BRIDGE_DYNAMIC_WORKERS)
           ? bridgeSelection.workerId
           : undefined;
+      ownComputer = bridgeSelection?.explicit === true;
       const requestedWorkspaceId = req
         .header(CODEAPI_BRIDGE_WORKSPACE_HEADER)
         ?.trim();
@@ -1455,6 +1460,11 @@ router.post(
                         .json({ error: 'Invalid continuation token' });
       }
       const existing = await getExecutionState(decoded.execution_id);
+      /* The next step of a run that was admitted is counted and never refused:
+       * a refusal here would fail the whole run. With dynamic workers a stored
+       * worker is always the caller's own. */
+      const own = existing?.bridgeWorkerId != null && env.BRIDGE_DYNAMIC_WORKERS;
+      if (!own && !(await admit(req, res, userId, entered, true))) return;
       if (existing?.mode === 'replay') {
         return await handleReplayContinuation(req, res, {
           apiKeyId,
@@ -1474,6 +1484,7 @@ router.post(
         error: 'language "bash" is only supported when PTC_MODE=replay',
       });
     }
+    if (!ownComputer && !(await admit(req, res, userId, entered))) return;
     if (env.PTC_MODE === 'replay') {
       return await handleReplayInitial(req, res, {
         apiKeyId,
@@ -1515,7 +1526,7 @@ router.post(
       });
     }
   }
-    },
+    }, leaveFailed),
 );
 
 // ---------------------------------------------------------------------------
@@ -1851,7 +1862,6 @@ async function handleBlocking(
         const job = await pyQueue.add(
             Jobs.execute,
             {
-      code,
       userId,
       payload: sandboxSecurity.payload,
       apiKeyId,

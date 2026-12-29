@@ -25,7 +25,7 @@ test('/exec validates timeout before enqueue and forwards its cap to both langua
     mock.module('./src/queue', () => ({
       pyQueue: queue('python'), otherQueue: queue('other'),
       pyQueueEvents: {}, otherQueueEvents: {}, queueNames: { python: 'python', other: 'other' },
-      connection: { set: async () => { writes++; return 'OK'; } },
+      connection: { set: async () => { writes++; return 'OK'; }, eval: async () => 1, zrem: async () => 1 },
     }));
     const { env } = await import('./src/config');
     env.JOB_TIMEOUT = 15000;

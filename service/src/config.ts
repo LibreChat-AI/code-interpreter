@@ -260,6 +260,12 @@ function configuredNumber(raw: string | undefined, fallback: number): number {
   return raw == null || raw.trim() === '' ? fallback : Number(raw);
 }
 
+/** A count or size limit from the environment. 0 turns the limit off. */
+export function configuredLimit(raw: string | undefined, fallback: number): number {
+  const value = configuredNumber(raw, fallback);
+  return Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
+}
+
 function configuredChoice<T extends string>(
   raw: string | undefined,
   name: string,
@@ -352,6 +358,12 @@ export const env = {
   // Execution Rate Limits
   EXEC_LIMIT_WINDOW: Number(process.env.RATE_LIMIT_WINDOW) || 30 * 1000, // 30 seconds
   EXEC_MAX_REQUESTS: Number(process.env.MAX_REQUESTS) || 20, // execution requests per window
+  /** Runs one user may have waiting or running at once on the shared sandboxes. */
+  EXEC_MAX_ACTIVE_PER_USER: configuredLimit(process.env.CODEAPI_EXEC_MAX_ACTIVE_PER_USER, 100),
+  /** Largest `code` of one run, in bytes. A 10 MiB file written through a script is about 18 MiB. */
+  EXEC_MAX_CODE_BYTES: configuredLimit(process.env.CODEAPI_EXEC_MAX_CODE_BYTES, 24 * 1024 * 1024),
+  /** Files one upload request may carry. */
+  UPLOAD_MAX_FILES: configuredLimit(process.env.CODEAPI_UPLOAD_MAX_FILES, 200),
   // Upload Rate Limits
   UPLOAD_LIMIT_WINDOW: Number(process.env.UPLOAD_LIMIT_WINDOW) || 5 * 60 * 1000, // 5 minutes
   UPLOAD_MAX_REQUESTS: Number(process.env.UPLOAD_MAX_REQUESTS) || 30, // 30 uploads per 5 minutes

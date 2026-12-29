@@ -24,6 +24,9 @@ import { summarizeRequestedFiles } from '../execution-log';
 import { getCredentialId, getPrincipalOrReject } from '../auth/principal';
 import { isSyntheticPrincipalSource } from '../auth/synthetic';
 import { getExecutionIdentity } from '../execution-identity';
+import { admit, leaveFailed, refuseLargeCode } from './shares';
+import { leaving } from '../active';
+import type { Leave } from '../active';
 import { resolveRuntimeSessionIdForExecRequest, RuntimeSessionHintError } from '../runtime-session/id';
 import { jobsSubmitted } from '../metrics';
 import { captureTraceCarrier, withSpan } from '../telemetry';
@@ -86,12 +89,11 @@ async function putFileToFileServer(
   }
   return (await response.json()) as t.UploadResult;
 }
-/* Batch cap sized for skill-priming uploads: a single skill (e.g. pptx)
+/* Files per upload request, on both upload routes (`CODEAPI_UPLOAD_MAX_FILES`).
+ * The default is sized for skill-priming uploads: a single skill (e.g. pptx)
  * can carry 60+ resource files including .xsd schemas, helper scripts,
- * docs, and Python __init__.py markers. The previous cap of 20 silently
- * dropped most files past the limit, surfacing as "missing files" in the
- * caller. */
-const MAX_BATCH_FILES = 200;
+ * docs, and Python __init__.py markers. 0 means no limit. */
+const MAX_FILES = env.UPLOAD_MAX_FILES > 0 ? env.UPLOAD_MAX_FILES : Infinity;
 
 function validateUploadRequest(req: t.AuthenticatedRequest, res: Response): string | null {
   const principal = getPrincipalOrReject(req, res);
@@ -168,7 +170,14 @@ function sendSessionKeyResolutionError(
 
 const router = Router();
 
-router.post('/exec', executionLimiter, async (req: t.AuthenticatedRequest, res) => {
+router.post('/exec', executionLimiter, (req: t.AuthenticatedRequest, res) =>
+  leaving((entered) => exec(req, res, entered), leaveFailed));
+
+async function exec(
+  req: t.AuthenticatedRequest,
+  res: Response,
+  entered: (leave: Leave) => void,
+): Promise<unknown> {
   const principal = getPrincipalOrReject(req, res);
   if (!principal) return;
   const apiKeyId = getCredentialId(req);
@@ -199,6 +208,7 @@ router.post('/exec', executionLimiter, async (req: t.AuthenticatedRequest, res) 
   if (typeof code !== 'string') {
     return res.status(400).json({ error: 'Missing required field: code' });
   }
+  if (refuseLargeCode(code, res)) return;
 
   // An omitted cap keeps the worker's existing language-specific default.
   let timeout: number | undefined;
@@ -245,6 +255,9 @@ router.post('/exec', executionLimiter, async (req: t.AuthenticatedRequest, res) 
   const runtimeSessionMode: t.RuntimeSessionMode = runtimeSessionId == null
     ? 'stateless'
     : env.RUNTIME_SESSION_MODE;
+
+  // A run on the person's own connected computer uses none of the shared sandboxes.
+  if (bridgeWorkerId == null && !(await admit(req, res, userId, entered))) return;
 
   let authorizedFiles: t.RequestFile[];
   try {
@@ -333,7 +346,6 @@ router.post('/exec', executionLimiter, async (req: t.AuthenticatedRequest, res) 
     }, () => {
       const traceCarrier = captureTraceCarrier();
       return queue.add(Jobs.execute, {
-        code,
         userId,
         payload: sandboxSecurity.payload,
         apiKeyId,
@@ -399,7 +411,7 @@ router.post('/exec', executionLimiter, async (req: t.AuthenticatedRequest, res) 
     }
     return res.status(500).json({ error: 'Internal server error' });
   }
-});
+}
 
 router.get('/download/:session_id/:fileId', downloadLimiter, sessionAuth, async (req: t.AuthenticatedRequest, res: Response) => {
   const { session_id, fileId } = req.params;
@@ -468,13 +480,20 @@ router.post('/upload', uploadLimiter, async (req: t.AuthenticatedRequest, res: R
      * lookups (skill files look "missing" even when uploaded). */
     const bb = busboy({
       headers: req.headers,
-      limits: { fileSize: planFileSize },
+      limits: { fileSize: planFileSize, files: MAX_FILES },
       defCharset: 'utf8',
       defParamCharset: 'utf8',
       preservePath: true,
     });
 
     const uploadPromises: Promise<t.UploadResult>[] = [];
+
+    bb.on('filesLimit', () => {
+      if (hasResponded) return;
+      hasResponded = true;
+      logger.warn(`[${INSTANCE_ID}] Upload files limit reached (${MAX_FILES}) for session ${session_id}`);
+      res.status(413).json({ error: `Too many files in one upload; the limit is ${MAX_FILES}`, maxFiles: MAX_FILES });
+    });
 
     bb.on('field', (fieldname: string, val: string) => {
       if (fieldname === 'kind') {
@@ -676,7 +695,7 @@ router.post('/upload/batch', uploadLimiter, async (req: t.AuthenticatedRequest, 
     /* See note on the single-upload busboy above for why preservePath is set. */
     const bb = busboy({
       headers: req.headers,
-      limits: { fileSize: planFileSize, files: MAX_BATCH_FILES },
+      limits: { fileSize: planFileSize, files: MAX_FILES },
       defCharset: 'utf8',
       defParamCharset: 'utf8',
       preservePath: true,
@@ -701,7 +720,7 @@ router.post('/upload/batch', uploadLimiter, async (req: t.AuthenticatedRequest, 
 
     bb.on('filesLimit', () => {
       filesLimitReached = true;
-      logger.warn(`[${INSTANCE_ID}] Batch upload files limit reached (${MAX_BATCH_FILES}) for session ${session_id}`);
+      logger.warn(`[${INSTANCE_ID}] Batch upload files limit reached (${MAX_FILES}) for session ${session_id}`);
     });
 
     bb.on('file', (_fieldname: string, file: Readable, info: busboy.FileInfo) => {
@@ -882,7 +901,7 @@ router.post('/upload/batch', uploadLimiter, async (req: t.AuthenticatedRequest, 
           files: results,
           succeeded,
           failed,
-          ...(filesLimitReached ? { filesLimitReached: true, maxFiles: MAX_BATCH_FILES } : {}),
+          ...(filesLimitReached ? { filesLimitReached: true, maxFiles: MAX_FILES } : {}),
         };
         res.status(statusCode).json(response);
       } catch (error) {
