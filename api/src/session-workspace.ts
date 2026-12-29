@@ -127,8 +127,9 @@ export class SessionWorkspace {
    *  writable parent dir), so they re-download to restore pristine content +
    *  protection. `hash` is the ORIGINAL upload hash, kept as the modification
    *  baseline on reuse so a writable input mutated by a prior turn is reported
-   *  as modified-from-original rather than re-hashed as if it were pristine. */
-  private readonly primed = new Map<string, { id: string; readOnly: boolean; hash?: string }>();
+   *  as modified-from-original rather than re-hashed as if it were pristine.
+   *  `version` does the same for files too large to hash. */
+  private readonly primed = new Map<string, { id: string; readOnly: boolean; hash?: string; version?: string }>();
   /** A failed multi-file prime may have committed only part of the request.
    * Keep the runner fail-closed until the control plane recycles it and restores
    * the last committed checkpoint. This is intentionally in-memory only: a
@@ -193,13 +194,13 @@ export class SessionWorkspace {
     return this.primed.get(relPath)?.readOnly === true;
   }
 
-  markPrimed(relPath: string, storageFileId: string, readOnly = false, hash?: string): void {
+  markPrimed(relPath: string, storageFileId: string, readOnly = false, hash?: string, version?: string): void {
     /* A successful prime replaces whatever previously occupied this path.
      * Any surfaced signature therefore belongs to an older output lineage:
      * retaining it could suppress a later modification of the new input when
      * its bytes happen to match that prior output. */
     this.forget(relPath);
-    this.primed.set(relPath, { id: storageFileId, readOnly, hash });
+    this.primed.set(relPath, { id: storageFileId, readOnly, hash, version });
   }
 
   /** Clears input lineage after execution proves that the path was deleted. */
@@ -226,11 +227,17 @@ export class SessionWorkspace {
     return this.primed.get(relPath)?.hash;
   }
 
+  /** The file as it was when `relPath` was primed (`Job.fileVersion`), or
+   *  undefined after a restore, which writes every file anew. */
+  primedVersion(relPath: string): string | undefined {
+    return this.primed.get(relPath)?.version;
+  }
+
   /** Serializes the priming + output-diff state into checkpoint control
    *  metadata so a relaunched VM restores the same in-memory state. */
   snapshotMeta(): SessionMetaSnapshot {
     return {
-      primed: [...this.primed.entries()],
+      primed: [...this.primed].map(([relPath, { id, readOnly, hash }]) => [relPath, { id, readOnly, hash }]),
       surfaced: [...this.surfaced.entries()],
     };
   }

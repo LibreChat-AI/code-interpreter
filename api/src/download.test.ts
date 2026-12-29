@@ -25,7 +25,8 @@ import {
 interface DownloadInternals {
   submissionDir: string;
   files: TFile[];
-  inputFileHashes: Map<string, { hash: string; path: string; originalId?: string; originalSessionId?: string }>;
+  inputFileHashes: Map<string, { hash: string; path: string; originalId?: string; originalSessionId?: string; version?: string }>;
+  fileVersion: (filePath: string) => Promise<string>;
 }
 
 function asInternals(job: Job): DownloadInternals {
@@ -264,6 +265,23 @@ describe('downloadAndWriteFile destinations', () => {
 
     expect(writtenName).toBe('readonly.txt');
     expect((await fsp.stat(path.join(tmpDir, 'readonly.txt'))).mode & 0o777).toBe(SANDBOX_READONLY_FILE_MODE);
+  });
+
+  it.each([undefined, 'true'])('records the placed file after its permissions are set (read-only: %s)', async readOnly => {
+    const file: TFile = { id: 'version-id', storage_session_id: 'prev-session', name: 'version.txt' };
+    routes.set('/sessions/prev-session/objects/version-id', {
+      status: 200,
+      ...(readOnly ? { headers: { 'x-read-only': readOnly } } : {}),
+      body: 'bytes',
+    });
+    const job = makeJob([file]);
+    const internals = asInternals(job);
+    internals.submissionDir = tmpDir;
+
+    await job.downloadAndWriteFile(file);
+
+    expect(internals.inputFileHashes.get('version.txt')?.version)
+      .toBe(await internals.fileVersion(path.join(tmpDir, 'version.txt')));
   });
 
   it('downloads when a legacy filename header matches the requested name', async () => {
