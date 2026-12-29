@@ -730,7 +730,7 @@ function generateBashToolStub(tool: LCTool): string {
         .map(l => `# ${l}`)
         .join('\n');
     const nameComment =
-        fnName !== tool.name ? `# Original tool name: ${tool.name}\n` : '';
+        fnName !== tool.name ? `# Original tool name: ${JSON.stringify(tool.name)}\n` : '';
   const escapedToolName = escapeForBashDoubleQuote(tool.name);
   return `${nameComment}${desc ? desc + '\n' : ''}${fnName}() {
     local _default_input='{}'

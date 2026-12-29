@@ -10,7 +10,11 @@ import {
   toolCallTimeouts,
   toolCallActiveSessions,
 } from './metrics';
-import { internalServiceAuthEnabled, isAuthorizedInternalServiceRequest } from './internal-service-auth';
+import {
+  constantTimeEquals,
+  internalServiceAuthEnabled,
+  isAuthorizedInternalServiceRequest,
+} from './internal-service-auth';
 import { isRegisteredToolName } from './tool-scope';
 import { normalizeTracePath, shutdownTelemetry, withSpan, withTraceContext } from './telemetry';
 import logger from './toolCallServerLogger';
@@ -20,6 +24,9 @@ const INSTANCE_ID = process.env.INSTANCE_ID ?? nanoid();
 const PORT = Number(process.env.TOOL_CALL_SERVER_PORT) || 3033;
 const REQUEST_TIMEOUT = Number(process.env.TOOL_CALL_REQUEST_TIMEOUT) || 300000; // 5 minutes
 const SESSION_EXPIRY = Number(process.env.TOOL_CALL_SESSION_EXPIRY) || 600; // 10 minutes in seconds
+/** An execution id names Redis keys, so it is letters, digits, `_` and `-` only. */
+const EXECUTION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+const SESSION_KEY_KINDS = ['session', 'pending', 'complete', 'error'] as const;
 
 if (!internalServiceAuthEnabled()) {
   logger.warn('CODEAPI_INTERNAL_SERVICE_TOKEN is not set; tool-call session management routes are unauthenticated');
@@ -138,6 +145,9 @@ async function handleCreateSession(req: Request): Promise<Response> {
 
     if (!execution_id || !session_id) {
       return errorResponse('Missing required fields: execution_id, session_id', 400);
+    }
+    if (typeof execution_id !== 'string' || !EXECUTION_ID_PATTERN.test(execution_id)) {
+      return errorResponse('Invalid execution id', 400);
     }
 
     const callback_token = nanoid(32);
@@ -377,17 +387,18 @@ async function handleDeleteSession(executionId: string): Promise<Response> {
     const session = await getSession(executionId);
     const wasActive = session != null && session.status !== 'completed' && session.status !== 'error';
 
-    const keys = await redis.keys(`tool_call:*:${executionId}*`);
-    if (keys.length > 0) {
-      await redis.del(...keys);
-    }
+    /* The session's own keys, by name. A result nobody collected is left to
+     * its expiry (`SESSION_EXPIRY`), so no delete walks the shared keyspace. */
+    const cleaned = await redis.del(
+      ...SESSION_KEY_KINDS.map(kind => `tool_call:${kind}:${executionId}`),
+    );
 
     if (wasActive) {
       toolCallActiveSessions.dec();
     }
-    logger.info(`[${INSTANCE_ID}] Session deleted: ${executionId}, cleaned ${keys.length} keys`);
+    logger.info(`[${INSTANCE_ID}] Session deleted: ${executionId}, cleaned ${cleaned} keys`);
 
-    return jsonResponse({ success: true, cleaned_keys: keys.length });
+    return jsonResponse({ success: true, cleaned_keys: cleaned });
   } catch (error) {
     logger.error('Error deleting session:', { error });
     return errorResponse('Internal server error', 500);
@@ -409,7 +420,7 @@ async function handleToolCall(req: Request): Promise<Response> {
       return errorResponse('Session not found', 404);
     }
 
-    if (session.callback_token !== callbackToken) {
+    if (!constantTimeEquals(callbackToken, session.callback_token)) {
       return errorResponse('Invalid callback token', 401);
     }
 
@@ -546,6 +557,9 @@ async function routeToolCallRequest(req: Request): Promise<{ response: Response;
   if (sessionMatch) {
     const executionId = sessionMatch[1];
     const subPath = sessionMatch[3];
+    if (!EXECUTION_ID_PATTERN.test(executionId)) {
+      return { response: errorResponse('Invalid execution id', 400), route: '/sessions/:executionId' };
+    }
 
     // GET /sessions/:id
     if (!subPath && method === 'GET') {

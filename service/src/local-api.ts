@@ -7,7 +7,7 @@
  *
  * NOT FOR PRODUCTION USE
  */
-import express, { json, Router } from 'express';
+import express, { Router } from 'express';
 import serviceRouter from './service/router';
 import programmaticRouter from './service/programmatic-router';
 import bridgeRouter from './bridge';
@@ -15,6 +15,7 @@ import workspaceToolsRouter from './workspace-tools';
 import { requestErrorLogger, requestNotFoundLogger } from './middleware/request-error-logger';
 import { executionProfileMiddleware } from './middleware/execution-profile';
 import { localAuth } from './auth/local';
+import { signedInBody } from './middleware/body';
 import { pyQueue, otherQueue, connection, closeQueueConnections } from './queue';
 import { setStartupComplete } from './lifecycle';
 // Workers are imported to ensure they're started with the process
@@ -38,7 +39,6 @@ const v1 = Router();
 
 app.use(traceHttpRequest('codeapi.local_api.request'));
 app.use(executionProfileMiddleware);
-app.use(json({ limit: env.HTTP_JSON_LIMIT }));
 
 // Health check
 app.get('/v1/health', async (_, res) => {
@@ -52,7 +52,7 @@ app.get('/v1/health', async (_, res) => {
 });
 
 v1.use('/bridge', bridgeRouter);
-v1.use(localAuth);
+v1.use(signedInBody(localAuth, env.HTTP_JSON_LIMIT));
 v1.use(workspaceToolsRouter);
 v1.use(serviceRouter);
 v1.use(programmaticRouter);

@@ -76,6 +76,88 @@ export {
 export const PTC_SENTINEL_START = PTC_SENTINEL_START_PREFIX;
 export const PTC_SENTINEL_END = PTC_SENTINEL_END_PREFIX;
 
+const pythonKeywords = new Set([
+  'False',
+  'None',
+  'True',
+  'and',
+  'as',
+  'assert',
+  'async',
+  'await',
+  'break',
+  'class',
+  'continue',
+  'def',
+  'del',
+  'elif',
+  'else',
+  'except',
+  'finally',
+  'for',
+  'from',
+  'global',
+  'if',
+  'import',
+  'in',
+  'is',
+  'lambda',
+  'nonlocal',
+  'not',
+  'or',
+  'pass',
+  'raise',
+  'return',
+  'try',
+  'while',
+  'with',
+  'yield',
+]);
+
+/** Text as a Python string literal: every escape JSON writes is one Python reads the same way. */
+function pythonString(value: string): string {
+  return JSON.stringify(value);
+}
+
+/** Keyword arguments that carry the properties whose names cannot be parameters. */
+const MORE_ARGUMENTS = '_more';
+
+/** Whether a schema property can be a parameter of the generated function under its own name. */
+function isPythonParameter(name: string): boolean {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !pythonKeywords.has(name) && name !== MORE_ARGUMENTS;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isText(value: unknown): boolean {
+  return value == null || typeof value === 'string';
+}
+
+/**
+ * The first tool definition that cannot be written into a script, as a
+ * message for the caller, or `undefined`. Names and descriptions are written
+ * as data, so this refuses only what has no meaning as a tool: a name that is
+ * missing or holds control characters, and fields of the wrong type.
+ */
+export function toolDefinitionError(tools: readonly unknown[]): string | undefined {
+  const index = tools.findIndex((tool) => {
+    if (!isRecord(tool) || typeof tool.name !== 'string' || !isText(tool.description)) return true;
+    if (tool.name === '' || /[\u0000-\u001f\u007f]/.test(tool.name)) return true;
+    if (tool.parameters == null) return false;
+    if (!isRecord(tool.parameters)) return true;
+    const { properties, required } = tool.parameters;
+    if (required != null && !(Array.isArray(required) && required.every(name => typeof name === 'string'))) return true;
+    if (properties == null) return false;
+    return !isRecord(properties) ||
+      !Object.values(properties).every(property => isRecord(property) && isText(property.description));
+  });
+  return index === -1
+    ? undefined
+    : `tools[${index}] is not a tool definition: its name must be text without control characters, and its description and parameters must have their documented types`;
+}
+
 /**
  * Normalize a tool name to be a valid Python identifier
  * - Replace hyphens with underscores
@@ -94,45 +176,6 @@ function normalizePythonFunctionName(name: string): string {
   if (/^[0-9]/.test(normalized)) {
     normalized = '_' + normalized;
   }
-
-  // Python keywords to avoid
-  const pythonKeywords = new Set([
-        'False',
-        'None',
-        'True',
-        'and',
-        'as',
-        'assert',
-        'async',
-        'await',
-        'break',
-        'class',
-        'continue',
-        'def',
-        'del',
-        'elif',
-        'else',
-        'except',
-        'finally',
-        'for',
-        'from',
-        'global',
-        'if',
-        'import',
-        'in',
-        'is',
-        'lambda',
-        'nonlocal',
-        'not',
-        'or',
-        'pass',
-        'raise',
-        'return',
-        'try',
-        'while',
-        'with',
-        'yield',
-  ]);
 
   if (pythonKeywords.has(normalized)) {
     normalized = normalized + '_tool';
@@ -204,7 +247,7 @@ function schemaToParams(schema?: JsonSchema): string {
 
   const params: string[] = [];
 
-  for (const name of sortedNames) {
+  for (const name of sortedNames.filter(isPythonParameter)) {
     const propSchema = schema.properties[name];
     const pyType = jsonSchemaToPythonType(propSchema);
 
@@ -214,6 +257,7 @@ function schemaToParams(schema?: JsonSchema): string {
       params.push(`${name}: Optional[${pyType}] = None`);
     }
   }
+  if (!sortedNames.every(isPythonParameter)) params.push(`**${MORE_ARGUMENTS}: Any`);
 
   return params.join(', ');
 }
@@ -224,9 +268,11 @@ function schemaToParams(schema?: JsonSchema): string {
 function generateInputDict(schema?: JsonSchema): string {
   if (!schema?.properties) return '';
 
-  return Object.keys(schema.properties)
-    .map(name => `"${name}": ${name}`)
-    .join(', ');
+  const names = Object.keys(schema.properties);
+  return [
+    ...names.filter(isPythonParameter).map(name => `${pythonString(name)}: ${name}`),
+    ...(names.every(isPythonParameter) ? [] : [`**${MORE_ARGUMENTS}`]),
+  ].join(', ');
 }
 
 /**
@@ -307,15 +353,15 @@ function generateToolStub(tool: LCTool): string {
   // If name was changed, add a comment
     const nameComment =
         pythonFunctionName !== tool.name
-    ? `    # Original tool name: ${tool.name}\n`
+    ? `    # Original tool name: ${pythonString(tool.name)}\n`
     : '';
 
   return `
 async def ${pythonFunctionName}(${params}) -> ${returnType}:
-    """${docstring}"""
+    ${pythonString(docstring)}
 ${nameComment}    _input = {${inputDict}}
     _input = {k: v for k, v in _input.items() if v is not None}
-    return await _execute_tool_internal_async("${tool.name}", _input)
+    return await _execute_tool_internal_async(${pythonString(tool.name)}, _input)
 `.trim();
 }
 

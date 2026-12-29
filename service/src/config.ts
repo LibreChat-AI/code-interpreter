@@ -45,8 +45,13 @@ const languageAliases: Record<string, Languages> = {
   sh: Languages.bash,
 };
 
-export function resolveLanguage(lang: string): Languages | undefined {
-  return languageAliases[lang.toLowerCase()];
+/** `undefined` for anything that is not a known language name, whatever its type. */
+export function resolveLanguage(lang: unknown): Languages | undefined {
+  if (typeof lang !== 'string') return undefined;
+  const alias = lang.toLowerCase();
+  return Object.prototype.hasOwnProperty.call(languageAliases, alias)
+    ? languageAliases[alias]
+    : undefined;
 }
 
 const defaultJobTimeoutMs = Number(process.env.JOB_TIMEOUT) || 300000;

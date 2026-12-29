@@ -24,3 +24,8 @@ export function getAuthProviderMode(): CodeApiAuthProviderMode {
   }
   throw new AuthProviderConfigError(`Invalid CODEAPI_AUTH_PROVIDER: ${mode}`);
 }
+
+/** Without a sign-in provider a request may name its user in the body. */
+export function userFromBody(): boolean {
+  return process.env.CODEAPI_AUTH_PROVIDER === 'none';
+}
