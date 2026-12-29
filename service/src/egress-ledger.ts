@@ -1,10 +1,10 @@
 import IORedis from 'ioredis';
 import type { CommonRedisOptions } from 'ioredis';
-import type * as tls from 'tls';
 import { env } from './config';
 import type { EgressGrantClaims } from './egress-grant';
 import { EgressGrantError } from './egress-grant';
 import logger from './logger';
+import { redisTls } from './defaults';
 import { redisKeepAliveOptions } from './redis-options';
 import { EGRESS_LEDGER_SCRIPT } from './egress-ledger-script';
 
@@ -68,9 +68,7 @@ function redisConnection(): IORedis {
     enableReadyCheck: true,
     connectTimeout: 10000,
     ...redisKeepAliveOptions(),
-    tls: process.env.REDIS_TLS === 'true'
-      ? { rejectUnauthorized: false } as tls.ConnectionOptions
-      : undefined,
+    tls: redisTls(),
     ...(env.REDIS_USE_ALTERNATIVE_DNS_LOOKUP
       ? { dnsLookup: (address: string, callback: (err: Error | null, addr: string) => void): void => callback(null, address) }
       : {}),
