@@ -741,7 +741,29 @@ test('restricted-local scopes sockets to owned paths and keeps the outbound allo
   assert.equal(fake.askCallback, undefined);
 });
 
-test('restricted-local refuses a Linux host where SRT cannot block Unix sockets', async t => {
+for (const preset of ['restricted', 'restricted-local', 'full'] as const) {
+  test(`${preset} refuses a Linux host where SRT cannot block Unix sockets`, async t => {
+    const root = await mkdtemp(join(tmpdir(), 'librechat-code-native-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const fake = fakeManager();
+    fake.manager.checkDependenciesAsync = async () => ({
+      warnings: ['seccomp not available - unix socket access not restricted'],
+      errors: [],
+    });
+    const sandbox = new NativeSrtWorkspaceCommandSandbox({
+      workspaceRoot: root,
+      platform: 'linux',
+      commandPolicy: resolveNativeSrtCommandPolicy(preset),
+      manager: fake.manager,
+    });
+    t.after(() => sandbox.close());
+
+    await assert.rejects(sandbox.prepare(), new RegExp(`${preset} command policy requires seccomp`));
+    assert.equal(fake.config, undefined);
+  });
+}
+
+test('trusted-vm, which allows every Unix socket, starts on a Linux host without seccomp', async t => {
   const root = await mkdtemp(join(tmpdir(), 'librechat-code-native-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const fake = fakeManager();
@@ -752,13 +774,13 @@ test('restricted-local refuses a Linux host where SRT cannot block Unix sockets'
   const sandbox = new NativeSrtWorkspaceCommandSandbox({
     workspaceRoot: root,
     platform: 'linux',
-    commandPolicy: resolveNativeSrtCommandPolicy('restricted-local'),
+    commandPolicy: resolveNativeSrtCommandPolicy('trusted-vm'),
     manager: fake.manager,
   });
   t.after(() => sandbox.close());
 
-  await assert.rejects(sandbox.prepare(), /restricted-local command policy requires seccomp/);
-  assert.equal(fake.config, undefined);
+  await sandbox.prepare();
+  assert.equal(fake.config?.network.allowAllUnixSockets, true);
 });
 
 test('recreated executors never grant reads through a replaced Git object directory', async t => {
@@ -2217,8 +2239,10 @@ test('ordinary root commands deny Git metadata created after initialization', as
   ]) {
     assert.ok(filesystem?.denyWrite.includes(join(root, relativePath)), relativePath);
   }
-  // Only denyWrite differs from the session filesystem policy.
-  assert.deepEqual({ ...filesystem, denyWrite: session.denyWrite }, session);
+  // The repository's directory joins the writable paths as an entry of its
+  // own. Besides that, only denyWrite differs from the session policy.
+  assert.deepEqual(filesystem?.allowWrite, [...session.allowWrite, gitDir]);
+  assert.deepEqual({ ...filesystem, denyWrite: session.denyWrite, allowWrite: session.allowWrite }, session);
 });
 
 test('a root command fails closed when its Git metadata cannot be inspected', async t => {

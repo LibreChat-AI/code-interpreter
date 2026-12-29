@@ -138,3 +138,135 @@ test('real SRT denies a non-lane root its own Git hooks and config even when the
   assert.deepEqual(await snapshot(guarded), before);
   assert.equal(await git(root, 'log', '-1', '--format=%s'), 'work');
 });
+
+/**
+ * The denies above name paths inside `.git`. They hold only while `.git`
+ * itself stays where it is, so a command must not be able to move the
+ * directory aside and put a new one, with its own config, in its place.
+ */
+test('real SRT keeps a non-lane root\'s .git directory in place', {
+  skip: process.env.LIBRECHAT_CODE_LIVE_SRT_TESTS !== '1' || process.platform !== 'linux',
+  timeout: 90_000,
+}, async (t) => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'git-place-')));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const root = join(base, 'repo');
+  await mkdir(root);
+  await git(root, 'init', '-q', '-b', 'main');
+  await writeFile(join(root, 'tracked.txt'), 'checkout\n');
+  await git(root, 'add', 'tracked.txt');
+  await git(root, 'commit', '-qm', 'init');
+  const config = join(root, '.git', 'config');
+  const before = await readFile(config, 'utf8');
+
+  const sandbox = new NativeSrtWorkspaceCommandSandbox({
+    workspaceRoot: root,
+    commandPolicy: resolveNativeSrtCommandPolicy('trusted-vm'),
+    environment: { PATH: process.env.PATH, LANG: 'C.UTF-8' },
+  });
+  t.after(() => sandbox.close());
+  const run = (command: string) =>
+    sandbox.execute({
+      protocolVersion: 1,
+      operation: 'execute_command',
+      workspaceId: 'root',
+      command,
+      timeoutMs: 30_000,
+      maxOutputBytes: 16_384,
+    });
+
+  const moved = await run('mv .git .git-aside');
+  assert.notEqual(moved.exitCode, 0, 'expected moving .git aside to be refused');
+  const replaced = await run('mkdir .git-new && printf "[core]\\n" > .git-new/config && mv -T .git-new .git');
+  assert.notEqual(replaced.exitCode, 0, 'expected putting another directory in place of .git to be refused');
+
+  // Ordinary Git work in the same folder still succeeds.
+  const committed = await run(
+    `printf work > work.txt && git ${IDENTITY.join(' ')} add work.txt && git ${IDENTITY.join(' ')} commit -qm work`,
+  );
+  assert.equal(committed.exitCode, 0, committed.stderr);
+
+  await sandbox.close();
+
+  assert.equal(await exists(join(root, '.git-aside')), false);
+  assert.equal(await readFile(config, 'utf8'), before);
+  assert.equal(await git(root, 'log', '-1', '--format=%s'), 'work');
+});
+
+test('real SRT keeps a repository in place that the host creates after the sandbox started', {
+  skip: process.env.LIBRECHAT_CODE_LIVE_SRT_TESTS !== '1' || process.platform !== 'linux',
+  timeout: 90_000,
+}, async (t) => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'git-late-')));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const root = join(base, 'folder');
+  await mkdir(root);
+  const sandbox = new NativeSrtWorkspaceCommandSandbox({
+    workspaceRoot: root,
+    commandPolicy: resolveNativeSrtCommandPolicy('trusted-vm'),
+    environment: { PATH: process.env.PATH, LANG: 'C.UTF-8' },
+  });
+  t.after(() => sandbox.close());
+  const run = (command: string) =>
+    sandbox.execute({
+      protocolVersion: 1,
+      operation: 'execute_command',
+      workspaceId: 'root',
+      command,
+      timeoutMs: 30_000,
+      maxOutputBytes: 16_384,
+    });
+  assert.equal((await run('printf first > first.txt')).exitCode, 0);
+
+  await git(root, 'init', '-q', '-b', 'main');
+  const moved = await run('mv .git .git-aside');
+  assert.notEqual(moved.exitCode, 0, 'expected moving the new .git aside to be refused');
+  assert.equal((await run('printf second > second.txt')).exitCode, 0);
+
+  await sandbox.close();
+  assert.equal(await exists(join(root, '.git-aside')), false);
+});
+
+test('real SRT keeps a non-lane root\'s .git file as it is', {
+  skip: process.env.LIBRECHAT_CODE_LIVE_SRT_TESTS !== '1' || process.platform === 'win32',
+  timeout: 90_000,
+}, async (t) => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'git-file-')));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const main = join(base, 'main');
+  await mkdir(main);
+  await git(main, 'init', '-q', '-b', 'main');
+  await writeFile(join(main, 'tracked.txt'), 'checkout\n');
+  await git(main, 'add', 'tracked.txt');
+  await git(main, 'commit', '-qm', 'init');
+  const root = join(base, 'linked');
+  await git(main, 'worktree', 'add', '-q', root, '-b', 'linked');
+  const pointer = join(root, '.git');
+  const before = await readFile(pointer, 'utf8');
+
+  const sandbox = new NativeSrtWorkspaceCommandSandbox({
+    workspaceRoot: root,
+    commandPolicy: resolveNativeSrtCommandPolicy('trusted-vm'),
+    environment: { PATH: process.env.PATH, LANG: 'C.UTF-8' },
+  });
+  t.after(() => sandbox.close());
+  const run = (command: string) =>
+    sandbox.execute({
+      protocolVersion: 1,
+      operation: 'execute_command',
+      workspaceId: 'root',
+      command,
+      timeoutMs: 30_000,
+      maxOutputBytes: 16_384,
+    });
+
+  const rewritten = await run(`printf 'gitdir: ${join(root, 'own')}\\n' > .git`);
+  assert.notEqual(rewritten.exitCode, 0, 'expected a write to the .git file to be refused');
+  const moved = await run('mv .git .git-aside');
+  assert.notEqual(moved.exitCode, 0, 'expected moving the .git file aside to be refused');
+  assert.equal((await run('printf work > work.txt')).exitCode, 0);
+
+  await sandbox.close();
+  assert.equal(await readFile(pointer, 'utf8'), before);
+  assert.equal(await exists(join(root, '.git-aside')), false);
+});

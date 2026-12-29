@@ -51,7 +51,8 @@ const MENU = `What may LibreChat do on this computer?
                     your home folder stays hidden from them.
   4  Full access    Commands can also use the internet and read most of this
                     computer. They still change files only in that folder.
-                    Saved keys, passwords and browser data stay hidden.
+                    The known places for saved keys, passwords, shell
+                    history and browser data stay hidden.
 
 `;
 

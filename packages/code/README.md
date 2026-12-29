@@ -20,7 +20,9 @@ computer needs no open port. It runs on macOS and Linux; on Windows, use WSL2.
 
 With `full`, a command can read a file outside the folder and send it over the
 internet. A password in an ordinary file, such as another project's `.env`, is
-not hidden.
+not hidden. Shell start files in your home directory, such as `.zshrc` and
+`.bashrc`, are among the hidden locations, because tokens are often exported
+there.
 
 ```bash
 lc-code status      # is it connected, and what may it do
@@ -177,9 +179,17 @@ Hardened deployments use a one-time code instead of copying a long-lived
 worker secret onto the VM. After an administrator creates a code, run:
 
 ```bash
-librechat-code pair https://code.example.com/v1 '<one-time-code>' \
-  --worker-id my-vm
+librechat-code pair https://code.example.com/v1 --worker-id my-vm
 ```
+
+The command asks for the one-time code. In a script, send the code on standard
+input. The code is also accepted as the argument after the URL, which leaves it
+in the process list and the shell history.
+
+Pairing needs an `https://` address. `http://` is accepted for this computer
+(`localhost`, `127.0.0.1`), and for another host only with `--allow-http`, for
+example on your own home network. A worker that is already paired keeps working
+with the address it was paired with.
 
 The CLI generates an Ed25519 key locally and writes its paired identity to
 `~/.config/librechat/code/my-vm.json` with owner-only permissions. The private
@@ -247,6 +257,15 @@ selected. It uses `@anthropic-ai/sandbox-runtime`: Seatbelt on macOS,
 bubblewrap plus seccomp on Linux, and the SRT restricted-account helper on
 Windows. Startup fails before worker registration when the platform or its
 dependencies are unavailable. There is no unsandboxed command fallback.
+On Linux, every policy except `trusted-vm` needs seccomp to keep commands away
+from Unix sockets, and refuses commands where it is unavailable.
+
+A worker started with `librechat-code run` keeps no `PATH` entry that is
+relative or leads into one of its folders, as a worker installed as a service
+already does: the worker and its sandbox start programs by name, and commands
+can write to those folders. It names the entries it leaves out when it starts.
+Commands reach tools there by their path, or by activating the environment
+inside the command, for example `. .venv/bin/activate && pytest`.
 
 The native SRT manager owns process-global policy, proxy, and cleanup state.
 Only one sandbox instance may own a manager, and that instance accepts one

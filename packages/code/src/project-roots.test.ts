@@ -89,51 +89,7 @@ test(
     { timeout: 10000 },
     async t => {
         const root = await fixture(t);
-        let accept: (capabilities: BridgeWorkerCapabilities) => void = () => {};
-        const registered = new Promise<BridgeWorkerCapabilities>(resolve => {
-            accept = resolve;
-        });
-        const server = createServer((request, response) => {
-            const chunks: Buffer[] = [];
-            request.on('data', (chunk: Buffer) => chunks.push(chunk));
-            request.on('end', () => {
-                response.setHeader('Content-Type', 'application/json');
-                if (request.url?.endsWith('/bridge/workers/register')) {
-                    const body = JSON.parse(
-                        Buffer.concat(chunks).toString(),
-                    ) as {
-                        workerId: string;
-                        incarnationId: string;
-                        capabilities: BridgeWorkerCapabilities;
-                    };
-                    accept(body.capabilities);
-                    response.end(
-                        JSON.stringify({
-                            protocolVersion: 1,
-                            workerId: body.workerId,
-                            incarnationId: body.incarnationId,
-                            registeredAt: new Date().toISOString(),
-                            leaseTtlMs: 60000,
-                        }),
-                    );
-                } else
-                    response.end(
-                        JSON.stringify({
-                            protocolVersion: 1,
-                            serverElapsedMs: 0,
-                        }),
-                    );
-            });
-        });
-        await new Promise<void>(resolve =>
-            server.listen(0, '127.0.0.1', resolve),
-        );
-        t.after(() => {
-            server.closeAllConnections();
-            server.close();
-        });
-        const address = server.address();
-        assert.ok(address && typeof address !== 'string');
+        const api = await codeApi(t);
         const child = spawn(
             process.execPath,
             [
@@ -149,7 +105,7 @@ test(
             {
                 env: {
                     PATH: process.env.PATH,
-                    LIBRECHAT_CODE_URL: `http://127.0.0.1:${address.port}/v1`,
+                    LIBRECHAT_CODE_URL: api.url,
                     LIBRECHAT_CODE_WORKER_ID: 'test-worker',
                     LIBRECHAT_CODE_WORKER_TOKEN: 'test-token',
                 },
@@ -159,7 +115,7 @@ test(
         t.after(() => {
             if (child.exitCode === null) child.kill('SIGKILL');
         });
-        const capabilities = await registered;
+        const capabilities = await api.registered;
         child.kill();
         await once(child, 'exit');
         assert.deepEqual(
@@ -174,6 +130,125 @@ test(
             ),
         );
         assert.equal(JSON.stringify(capabilities).includes(root), false);
+    },
+);
+
+/** A Code API that accepts one worker and reports what it registered. */
+async function codeApi(t: TestContext): Promise<{ url: string; registered: Promise<BridgeWorkerCapabilities> }> {
+    let accept: (capabilities: BridgeWorkerCapabilities) => void = () => {};
+    const registered = new Promise<BridgeWorkerCapabilities>(resolve => {
+        accept = resolve;
+    });
+    const server = createServer((request, response) => {
+        const chunks: Buffer[] = [];
+        request.on('data', (chunk: Buffer) => chunks.push(chunk));
+        request.on('end', () => {
+            response.setHeader('Content-Type', 'application/json');
+            if (request.url?.endsWith('/bridge/workers/register')) {
+                const body = JSON.parse(
+                    Buffer.concat(chunks).toString(),
+                ) as {
+                    workerId: string;
+                    incarnationId: string;
+                    capabilities: BridgeWorkerCapabilities;
+                };
+                accept(body.capabilities);
+                response.end(
+                    JSON.stringify({
+                        protocolVersion: 1,
+                        workerId: body.workerId,
+                        incarnationId: body.incarnationId,
+                        registeredAt: new Date().toISOString(),
+                        leaseTtlMs: 60000,
+                    }),
+                );
+            } else
+                response.end(
+                    JSON.stringify({
+                        protocolVersion: 1,
+                        serverElapsedMs: 0,
+                    }),
+                );
+        });
+    });
+    await new Promise<void>(resolve =>
+        server.listen(0, '127.0.0.1', resolve),
+    );
+    t.after(() => {
+        server.closeAllConnections();
+        server.close();
+    });
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    return { url: `http://127.0.0.1:${address.port}/v1`, registered };
+}
+
+test(
+    'a worker started by hand starts no program from a selected project',
+    { timeout: 10000, skip: process.platform === 'win32' },
+    async t => {
+        const root = await fixture(t);
+        const tools = join(root, 'app', 'tools');
+        const started = join(root, 'started');
+        await mkdir(tools);
+        await writeFile(
+            join(tools, 'git'),
+            `#!/bin/sh\nprintf x >> '${started}'\nPATH='${process.env.PATH}' exec git "$@"\n`,
+            { mode: 0o755 },
+        );
+        const api = await codeApi(t);
+        // Records the PATH the worker has when it first reaches the Code API.
+        const seen = join(root, 'path');
+        const preload = join(root, 'preload.mjs');
+        await writeFile(
+            preload,
+            `import { writeFileSync } from 'node:fs';
+const send = globalThis.fetch;
+globalThis.fetch = (...args) => {
+  writeFileSync(${JSON.stringify(seen)}, process.env.PATH ?? '');
+  return send(...args);
+};
+`,
+        );
+        const child = spawn(
+            process.execPath,
+            [
+                '--import',
+                preload,
+                fileURLToPath(new URL('./cli.js', import.meta.url)),
+                'run',
+                '--project-root',
+                root,
+                '--project',
+                'app',
+            ],
+            {
+                cwd: join(root, 'app'),
+                env: {
+                    PATH: `tools:${tools}:${process.env.PATH}`,
+                    LIBRECHAT_CODE_URL: api.url,
+                    LIBRECHAT_CODE_WORKER_ID: 'test-worker',
+                    LIBRECHAT_CODE_WORKER_TOKEN: 'test-token',
+                },
+                stdio: ['ignore', 'ignore', 'pipe'],
+            },
+        );
+        t.after(() => {
+            if (child.exitCode === null) child.kill('SIGKILL');
+        });
+        let notices = '';
+        child.stderr.on('data', (chunk: Buffer) => {
+            notices += chunk.toString();
+        });
+        await api.registered;
+        child.kill();
+        await once(child, 'exit');
+        await assert.rejects(readFile(started), { code: 'ENOENT' });
+        const entries = (await readFile(seen, 'utf8')).split(':');
+        assert.ok(entries.length > 0 && entries.every(entry => entry.startsWith('/')), entries.join(':'));
+        assert.ok(!entries.includes(tools), entries.join(':'));
+        assert.match(notices, /PATH entries that are relative or lead into a workspace are not used: tools, /);
+        assert.ok(notices.includes(tools));
     },
 );
 

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { installService, launchAgent, serviceDefinition, servicePath, serviceState, systemdUnit, uninstallService } from './service.js';
+import { installService, launchAgent, serviceDefinition, servicePath, serviceState, systemdUnit, uninstallService, workerPath } from './service.js';
 import type { ServiceCommandResult, ServiceHost } from './service.js';
 
 const program = {
@@ -78,6 +78,21 @@ test('the service keeps the person\'s PATH without entries that lead where a com
   const entries = ['node_modules/.bin', at('app', 'bin'), at('app'), at('linked'), at('through'), at('links'), at('dangling'), at('chained'), at('absent'), at('app2', 'bin')];
   const saved = (await servicePath(entries.join(':'), at('app'))).split(':');
   assert.deepEqual(saved, [at('tools'), at('app2', 'bin'), '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin']);
+});
+
+test('a running worker keeps no PATH entry that is relative or leads into one of its folders', async t => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'worker-path-')));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const at = (...parts: string[]) => join(base, ...parts);
+  await Promise.all(['one/bin', 'two/.venv/bin', 'tools'].map(path => mkdir(at(path), { recursive: true })));
+  const entries = ['bin', at('one', 'bin'), at('tools'), at('two', '.venv', 'bin'), '.'];
+  const programs = await workerPath(entries.join(':'), [at('one'), at('two')]);
+  assert.deepEqual(programs.path.split(':'), [at('tools'), '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin']);
+  assert.deepEqual([...programs.omitted].sort(), ['.', 'bin', at('one', 'bin'), at('two', '.venv', 'bin')].sort());
+  // Applying it again keeps every entry and reports nothing.
+  const again = await workerPath(programs.path, [at('one'), at('two')]);
+  assert.deepEqual(again.omitted, []);
+  assert.equal(again.path.split(':')[0], at('tools'));
 });
 
 test('the service file is only written where other accounts cannot replace it', async t => {

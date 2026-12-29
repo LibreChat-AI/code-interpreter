@@ -48,4 +48,5 @@ export default createBridgeRouter({
   maxCommandTimeoutMs: env.JOB_TIMEOUT,
   workspaceImportFile: isWorkspaceImportEnabled(),
   bodyLimit: env.HTTP_JSON_LIMIT,
+  resultMaxBytes: env.BRIDGE_RESULT_MAX_BYTES,
 });

@@ -7,6 +7,7 @@ import {
     withWorkspaceRoot,
 } from './root-access.js';
 import { matchesWorkspaceRoot } from './root-identity.js';
+import { servicePath } from './service.js';
 import type { LocalWorkspaceConfig } from './workspace.js';
 
 /** Validate the selected checkout itself, never rediscover it via its pathname. */
@@ -33,6 +34,10 @@ async function validateCheckout(root: string): Promise<void> {
         throw new Error(
             'Selected projects must not share a Git common directory',
         );
+    // Git is found outside the checkout it is asked about.
+    const path = process.platform === 'win32'
+        ? process.env.PATH
+        : await servicePath(process.env.PATH ?? '', root);
     await new Promise<void>((accept, reject) => {
         const child = spawn(
             'git',
@@ -48,7 +53,7 @@ async function validateCheckout(root: string): Promise<void> {
             {
                 cwd: root,
                 env: {
-                    PATH: process.env.PATH,
+                    PATH: path,
                     GIT_CONFIG_NOSYSTEM: '1',
                     GIT_CONFIG_GLOBAL: '/dev/null',
                     GIT_TERMINAL_PROMPT: '0',

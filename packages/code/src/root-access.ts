@@ -116,6 +116,18 @@ function physicalPath(fd: number): string {
     return buffer.subarray(0, buffer.indexOf(0)).toString();
 }
 
+/**
+ * Where an open file is now. That differs from the path it was opened at once
+ * a folder above it was renamed. Unknown when the host cannot tell.
+ */
+export function currentPath(handle: fs.FileHandle): string | undefined {
+    try {
+        return physicalPath(handle.fd);
+    } catch {
+        return undefined;
+    }
+}
+
 function offset(root: string, path: string): string {
     const value = relative(root, path);
     if (isAbsolute(value) || value === '..' || value.startsWith(`..${sep}`)) {

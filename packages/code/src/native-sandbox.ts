@@ -331,7 +331,12 @@ async function canonicalPath(path: string): Promise<string> {
  *
  * The set is recomputed before every ordinary root command, so a repository,
  * submodule, or linked worktree created after initialization is covered from
- * the next command on. Only submodule and linked-worktree Git directories
+ * the next command on. The path-level denies hold only while `.git` itself
+ * stays where it is. macOS refuses to move a denied path's parent directories;
+ * on Linux a directory is refused only when it is a mount of its own, so
+ * {@link rootGitMount} lists the root's `.git` as a writable path, which SRT
+ * binds separately. A `.git` file, which names the Git directory of a linked
+ * worktree or submodule, is denied whole. Only submodule and linked-worktree Git directories
  * that exist at that moment are enumerated: masking a non-existent
  * `.git/modules` would block a later `git submodule add` from creating it
  * during the same command. `.git/info`
@@ -341,7 +346,9 @@ async function canonicalPath(path: string): Promise<string> {
  */
 async function collectGitMetadataDenies(root: string): Promise<string[]> {
   const gitDir = join(root, '.git');
-  if (!(await statIfPresent(gitDir))?.isDirectory()) return [];
+  const entry = await statIfPresent(gitDir);
+  if (entry?.isFile()) return [gitDir];
+  if (!entry?.isDirectory()) return [];
   const denies = [join(gitDir, 'hooks'), join(gitDir, 'config')];
   await pushExistingDenies(denies, gitDir);
   for (const submoduleGitDir of await collectSubmoduleGitDirs(
@@ -357,6 +364,12 @@ async function collectGitMetadataDenies(root: string): Promise<string[]> {
     }
   }
   return denies;
+}
+
+/** The root's `.git` directory, as a writable path of its own. */
+async function rootGitMount(root: string): Promise<string[]> {
+  const gitDir = join(root, '.git');
+  return (await statIfPresent(gitDir))?.isDirectory() ? [gitDir] : [];
 }
 
 /**
@@ -672,7 +685,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     }
     // Without seccomp, SRT on Linux only warns and leaves every Unix socket open.
     if (
-      commandPolicy.network.allowOwnedUnixSockets &&
+      !commandPolicy.network.allowAllUnixSockets &&
       this.platform === 'linux' &&
       dependencies.warnings.some(warning => warning.includes('seccomp'))
     ) {
@@ -766,6 +779,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     const rootGitMetadataDenies = lane
       ? []
       : await collectGitMetadataDenies(root);
+    const rootGitMounts = lane ? [] : await rootGitMount(root);
     const unrestrictedNetwork =
       commandPolicy.network.outbound === 'unrestricted';
     const network: SandboxRuntimeConfig['network'] = {
@@ -815,6 +829,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         ],
         allowWrite: [
           root,
+          ...rootGitMounts,
           ...resources.filter(resource => resource.access === 'read-write').map(resource => resource.path),
           ...writableGitPaths,
                     ...(canonicalScratchDirectory
@@ -1286,7 +1301,8 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
    * the worker outlives that snapshot: a repository, submodule, or linked
    * worktree created on the host afterwards must be protected without a
    * restart, the way SRT recomputes its own mandatory denies on every wrap.
-   * Only `denyWrite` differs from the session filesystem policy. Lanes keep
+   * `denyWrite` differs from the session filesystem policy, and `allowWrite`
+   * lists the root's `.git` once it exists (see {@link rootGitMount}). Lanes keep
    * the whole common Git directory read-only already. Native Windows keeps the
    * initialization snapshot, because `srt-win` rejects the per-command
    * `allowRead`/`allowWrite` a full filesystem override carries.
@@ -1335,9 +1351,14 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     }
     // A lane keeps the write rules it started with.
     if (this.options.linkedWorktree) return this.credentialHome ? { filesystem: config.filesystem } : undefined;
+    const mounts = await rootGitMount(root);
     return {
       filesystem: {
         ...config.filesystem,
+        allowWrite: [
+          ...config.filesystem.allowWrite.filter(path => !mounts.includes(path)),
+          ...mounts,
+        ],
         denyWrite: [
           ...this.baseDenyWritePaths,
           ...(await collectGitMetadataDenies(root)),

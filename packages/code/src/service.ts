@@ -113,20 +113,36 @@ async function passesThrough(root: string, path: string): Promise<boolean> {
  * command could change is never followed later.
  */
 export async function servicePath(value: string, workspace?: string): Promise<string> {
-  const root = workspace === undefined ? undefined : await realpath(workspace).catch(() => resolve(workspace));
+  return (await workerPath(value, workspace === undefined ? [] : [workspace])).path;
+}
+
+/**
+ * {@link servicePath} for every folder commands can write to, as a running worker keeps it for
+ * itself and its commands. `omitted` names the entries that are relative or lead into a folder.
+ */
+export async function workerPath(value: string, folders: readonly string[]): Promise<{ path: string; omitted: string[] }> {
+  const roots = await Promise.all(folders.map(folder => realpath(folder).catch(() => resolve(folder))));
+  const omitted: string[] = [];
   const entries = await Promise.all(value.split(delimiter).map(async entry => {
-    if (!isAbsolute(entry)) return undefined;
+    if (!isAbsolute(entry)) {
+      if (entry !== '') omitted.push(entry);
+      return undefined;
+    }
     // An entry that does not exist would need its links checked again whenever it appears.
     const path = await realpath(entry).catch(() => undefined);
     if (path === undefined || /[\x00-\x1f\x7f]/.test(path)) return undefined;
-    if (root === undefined) return path;
-    const unsafe = await Promise.all(HOST_PROGRAMS.map(name => passesThrough(root, join(path, name))));
-    return unsafe.includes(true) ? undefined : path;
+    const unsafe = await Promise.all(roots.flatMap(root => HOST_PROGRAMS.map(name => passesThrough(root, join(path, name)))));
+    if (!unsafe.includes(true)) return path;
+    omitted.push(entry);
+    return undefined;
   }));
-  return [...new Set([
-    ...entries.filter(entry => entry !== undefined),
-    '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin',
-  ])].join(delimiter);
+  return {
+    path: [...new Set([
+      ...entries.filter(entry => entry !== undefined),
+      '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin',
+    ])].join(delimiter),
+    omitted,
+  };
 }
 
 export interface ServiceProgram {
