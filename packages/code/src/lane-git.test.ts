@@ -582,7 +582,11 @@ test('redirected object storage is not probed, for source and linked checks alik
       await symlink(join(victim, '.git', 'objects'), join(s, '.git', 'objects'));
     }],
     ['fanout symlink', async (s) => {
-      await symlink(join(victim, '.git', 'objects', 'info'), join(s, '.git', 'objects', 'ab'));
+      // The commit's own folder: a fixed name may be taken already, because commit ids differ from run to run.
+      const fanout = join(s, '.git', 'objects', (await sha(s)).slice(0, 2));
+      const moved = join(root, `moved-${Math.random()}`);
+      await rename(fanout, moved);
+      await symlink(moved, fanout);
     }],
     ['pack entry symlink', async (s) => {
       await mkdir(join(s, '.git', 'objects', 'pack'), { recursive: true });
