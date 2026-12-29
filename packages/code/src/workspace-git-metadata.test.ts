@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -81,5 +82,74 @@ for (const held of [true, false]) {
     }
     await tools.execute({ ...base, operation: 'edit_file', path: 'src/app.ts', edits });
     assert.equal(await readFile(join(root, 'src', 'app.ts'), 'utf8'), 'bare = true\n');
+  });
+}
+
+/** Every entry under `directory` with its content, to compare before and after. */
+async function contents(directory: string): Promise<Record<string, string>> {
+  const found: Record<string, string> = {};
+  for (const entry of await readdir(directory, { recursive: true, withFileTypes: true })) {
+    const path = join(entry.parentPath, entry.name);
+    found[path.slice(directory.length)] = entry.isFile() ? await readFile(path, 'utf8') : '';
+  }
+  return found;
+}
+
+for (const held of [true, false]) {
+  test(`nothing under .git changes while a directory is swapped with a link to it (${held ? 'held' : 'pathname-only'} root)`, async (t) => {
+    if (process.platform === 'win32') {
+      t.skip('Roots are held by descriptor on POSIX hosts only');
+      return;
+    }
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'librechat-code-git-metadata-')));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    await mkdir(join(root, '.git', 'hooks'), { recursive: true });
+    await mkdir(join(root, 'folder'));
+    await writeFile(join(root, '.git', 'config'), CONFIG);
+    await writeFile(join(root, '.git', 'hooks', 'pre-commit'), 'kept\n');
+    await writeFile(join(root, 'folder', 'pre-commit'), 'kept\n');
+    await chmod(join(root, 'folder', 'pre-commit'), 0o755);
+    const before = await contents(join(root, '.git'));
+    const tools = await LocalWorkspaceTools.create({
+      workspaces: [{
+        id: 'primary',
+        root,
+        writable: true,
+        ...(held ? { identity: await captureWorkspaceRootIdentity(root) } : {}),
+      }],
+    });
+    /** Swaps `folder` between a directory and a link to `.git/hooks` while requests run. */
+    const renamer = spawn(
+      process.execPath,
+      [
+        '-e',
+        `const { renameSync, symlinkSync } = require('node:fs');
+         const { join } = require('node:path');
+         const root = process.env.RENAME_ROOT;
+         const [live, real, link] = ['folder', 'folder.real', 'folder.link'].map((name) => join(root, name));
+         const move = (from, to) => { try { renameSync(from, to); } catch {} };
+         symlinkSync(join('.git', 'hooks'), link);
+         for (;;) { move(live, real); move(link, live); move(live, link); move(real, live); }`,
+      ],
+      { env: { ...process.env, RENAME_ROOT: root }, stdio: 'ignore' },
+    );
+    const stopped = new Promise<void>((resolve) => renamer.once('close', () => resolve()));
+    const attempt = (request: Record<string, unknown>): Promise<unknown> =>
+      tools.execute({ ...base, ...request } as WorkspaceToolRequest).catch(() => undefined);
+
+    try {
+      const until = Date.now() + 2_000;
+      while (Date.now() < until) {
+        await attempt({ operation: 'write_file', path: 'folder/pre-commit', content: 'kept\n' });
+        await attempt({ operation: 'edit_file', path: 'folder/pre-commit', edits: [{ oldText: 'kept', newText: 'changed' }] });
+        await attempt({ operation: 'write_file', path: 'folder/added/deep.txt', content: 'added\n' });
+        await attempt({ operation: 'write_file', path: 'folder/created', content: 'added\n', overwrite: false });
+      }
+    } finally {
+      /** Ended before the folder is removed, also when an assertion fails. */
+      renamer.kill('SIGKILL');
+      await stopped;
+    }
+    assert.deepEqual(await contents(join(root, '.git')), before);
   });
 }

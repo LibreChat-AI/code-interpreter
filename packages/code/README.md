@@ -934,7 +934,9 @@ before construction, including `replaceAll`; these operations do not create
 directories or execute commands.
 `write_file`, `edit_file` and `preview_edit` refuse a path with a `.git`
 segment, as requested or as resolved, the rule `import_file` has: Git metadata
-changes through git commands. Reading it stays allowed.
+changes through git commands. Under a held root the rule also applies to the
+directory a write, edit or import really uses, whatever the path leads to at
+that moment. Reading it stays allowed.
 
 Register one directory already present on the worker machine with the
 worker-directory option:

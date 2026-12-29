@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { deferWorkspaceRootCleanup, holdsWorkspaceRoot, link, lstat, mkdir, open, realpath, rename, rmdir, stat, unlink, spawn, withWorkspaceRoot, WorkspaceRootAccessError, WorkspaceRootEscapeError } from './root-access.js';
+import { deferWorkspaceRootCleanup, guardGitMetadata, holdsWorkspaceRoot, link, lstat, mkdir, open, realpath, rename, rmdir, stat, unlink, spawn, withWorkspaceRoot, WorkspaceGitMetadataError, WorkspaceRootAccessError, WorkspaceRootEscapeError } from './root-access.js';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 
 import type { FileHandle } from 'node:fs/promises';
@@ -890,18 +890,28 @@ async function withAnchoredParentCreation<T>(
   return withAnchoredRoot(root, action, identity);
 }
 
-const GIT_METADATA_MESSAGE =
-  'Files under .git cannot be changed with file tools; use git commands instead';
+function gitMetadataError(): WorkspaceToolError {
+  return new WorkspaceToolError(
+    'Files under .git cannot be changed with file tools; use git commands instead',
+    'INVALID_PATH',
+  );
+}
+
+/** `resolved` is a canonical path inside `root`; `below` are names that follow it. */
+function assertNoGitSegment(root: string, resolved: string, ...below: string[]): void {
+  if ([...relative(root, resolved).split(sep), ...below].some(isDotGitPathSegment)) {
+    throw gitMetadataError();
+  }
+}
 
 /**
  * Git metadata changes through git commands only, the rule `import_file` has:
  * a write or edit names no `.git` segment, neither as requested nor where the
- * path resolves to. Reading stays allowed.
+ * path resolves to. Reading stays allowed. This first answer is for a clear
+ * message; the write applies the rule again to the directory it uses.
  */
 async function assertOutsideGitMetadata(root: string, path: string): Promise<void> {
-  if (path.split('/').some(isDotGitPathSegment)) {
-    throw new WorkspaceToolError(GIT_METADATA_MESSAGE, 'INVALID_PATH');
-  }
+  if (path.split('/').some(isDotGitPathSegment)) throw gitMetadataError();
   let existing: string;
   try {
     existing = resolveWorkspacePath(root, path);
@@ -920,9 +930,7 @@ async function assertOutsideGitMetadata(root: string, path: string): Promise<voi
       existing = dirname(existing);
       continue;
     }
-    if ([...relative(root, resolved).split(sep), ...missing].some(isDotGitPathSegment)) {
-      throw new WorkspaceToolError(GIT_METADATA_MESSAGE, 'INVALID_PATH');
-    }
+    assertNoGitSegment(root, resolved, ...missing);
     return;
   }
 }
@@ -946,6 +954,7 @@ function assertWithinWriteLimit(content: Buffer): void {
 
 function classifyWritePathValidationError(error: unknown): WorkspaceToolError {
   if (error instanceof WorkspaceToolError) return error;
+  if (error instanceof WorkspaceGitMetadataError) return gitMetadataError();
   const code = (error as NodeJS.ErrnoException).code;
   if (
     error instanceof WorkspaceRootEscapeError ||
@@ -1024,6 +1033,7 @@ async function commitVerifiedEdit(
         'EDIT_CONFLICT',
       );
     }
+    assertNoGitSegment(root, canonicalPath);
     const current = await readBoundedEditFile(handle);
     if (!current.equals(expected.content)) {
       throw new WorkspaceToolError(
@@ -1036,6 +1046,7 @@ async function commitVerifiedEdit(
     await confirmInstalledMutation(root, installTarget, staged);
   } catch (error) {
     if (error instanceof WorkspaceToolError) throw error;
+    if (error instanceof WorkspaceGitMetadataError) throw gitMetadataError();
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== 'ENOENT' && code !== 'ENOTDIR' && code !== 'ELOOP') {
       throw new WorkspaceToolError(
@@ -1072,6 +1083,7 @@ async function atomicWriteConfinedFile(
     if (!isWithinRoot(root, canonicalParent) || !parentIdentity.isDirectory()) {
       throw new WorkspaceToolError('Invalid workspace path', 'INVALID_PATH');
     }
+    assertNoGitSegment(root, canonicalParent, basename(candidate));
   } catch (error) {
     if (isMissingEntry(error)) {
       throw await classifyMissingWorkspacePath(root, parent);
@@ -1231,6 +1243,7 @@ async function atomicWriteConfinedFile(
     return { created: existing == null };
   } catch (error) {
     if (error instanceof WorkspaceToolError) throw error;
+    if (error instanceof WorkspaceGitMetadataError) throw gitMetadataError();
     throw new WorkspaceToolError(
       'Workspace storage is unavailable',
       'WRITE_UNAVAILABLE',
@@ -1455,6 +1468,7 @@ async function installImportedFile(
     if (!isWithinRoot(root, canonicalParent) || !parentIdentity.isDirectory()) {
       throw new WorkspaceToolError('Invalid workspace path', 'INVALID_PATH');
     }
+    assertNoGitSegment(root, canonicalParent, basename(candidate));
   } catch (error) {
     if (isMissingEntry(error)) throw await classifyMissingWorkspacePath(root, parent);
     throw classifyWritePathValidationError(error);
@@ -1568,6 +1582,7 @@ async function installImportedFile(
     return { created: target.state === 'missing' };
   } catch (error) {
     if (error instanceof WorkspaceToolError) throw error;
+    if (error instanceof WorkspaceGitMetadataError) throw gitMetadataError();
     throw new WorkspaceToolError('Workspace storage is unavailable', 'WRITE_UNAVAILABLE');
   } finally {
     await handle?.close().catch(() => undefined);
@@ -2630,7 +2645,7 @@ export class LocalWorkspaceTools implements WorkspaceToolExecutor {
         );
       }
       return withAnchoredParentCreation(root, request.path, () =>
-        importWorkspaceFile(root, request, importer, signal),
+        guardGitMetadata(() => importWorkspaceFile(root, request, importer, signal)),
       );
     }
 
@@ -2654,12 +2669,12 @@ export class LocalWorkspaceTools implements WorkspaceToolExecutor {
       await assertOutsideGitMetadata(root, request.path);
       if (request.operation === 'write_file') {
         return withAnchoredParentCreation(root, request.path, () =>
-          writeWorkspaceFile(root, request, signal),
+          guardGitMetadata(() => writeWorkspaceFile(root, request, signal)),
         );
       }
       return request.operation === 'preview_edit'
         ? previewWorkspaceEdit(root, request, signal)
-        : editWorkspaceFile(root, request, signal);
+        : guardGitMetadata(() => editWorkspaceFile(root, request, signal));
     }
 
     if (request.operation === 'search_text') {
