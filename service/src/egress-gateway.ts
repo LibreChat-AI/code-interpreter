@@ -41,6 +41,7 @@ import { httpMetricsMiddleware } from './middleware/httpMetrics';
 import { injectTraceHeaders, shutdownTelemetry, traceHttpRequest } from './telemetry';
 import { isValidId } from './utils';
 import logger from './logger';
+import { checkDefaults } from './defaults';
 import { parseBoundedContentLength } from './http-limits';
 import { validateEgressGatewayHardenedConfig } from './secure-startup';
 import { isOpaqueObjectContentDisposition } from './file-metadata';
@@ -50,6 +51,7 @@ import { isSupportedBridgeArtifactName } from '../../packages/code/src/protocol'
 export const app: Express = express();
 app.disable('x-powered-by');
 validateEgressGatewayHardenedConfig();
+checkDefaults({ warn: (message) => logger.warn(message) });
 app.use(traceHttpRequest('codeapi.egress_gateway.request'));
 app.use(httpMetricsMiddleware);
 

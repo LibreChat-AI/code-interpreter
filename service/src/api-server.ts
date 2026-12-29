@@ -31,6 +31,7 @@ import { executionProfileMiddleware } from './middleware/execution-profile';
 import { traceHttpRequest } from './telemetry';
 import { env } from './config';
 import logger from './logger';
+import { metricsAuth } from './defaults';
 import hostedAppRouter from './hosted-app/router';
 import { hostedAppPreviewGateway } from './hosted-app/preview-gateway';
 
@@ -47,7 +48,7 @@ app.use(hostedAppPreviewGateway);
 
 const v1 = Router();
 
-app.get('/metrics', metricsHandler);
+app.get('/metrics', metricsAuth(), metricsHandler);
 
 app.get('/v1/health', createHealthHandler({
   ping: () => connection.ping(),

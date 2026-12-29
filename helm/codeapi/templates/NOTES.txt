@@ -92,3 +92,18 @@ View logs:
   kubectl logs -l app.kubernetes.io/component=egress-gateway -f
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+{{- $published := list }}
+{{- if hasPrefix "changeme" (.Values.internalServiceAuth.token | toString) }}{{- $published = append $published "internalServiceAuth.token" }}{{- end }}
+{{- if hasPrefix "changeme" (.Values.egressGrant.secret | toString) }}{{- $published = append $published "egressGrant.secret" }}{{- end }}
+{{- if hasPrefix "changeme" (.Values.redis.auth.password | toString) }}{{- $published = append $published "redis.auth.password" }}{{- end }}
+{{- if hasPrefix "changeme" (.Values.minio.auth.rootPassword | toString) }}{{- $published = append $published "minio.auth.rootPassword" }}{{- end }}
+{{- if $published }}
+
+⚠️  PUBLISHED VALUES IN USE
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+These values still hold what this chart prints as a default, which everyone
+can read: {{ join ", " $published }}
+Set your own (for example `openssl rand -hex 32`). The services warn about
+them at start, and a later release refuses to install and to start with them.
+Setting CODEAPI_REFUSE_PUBLIC_SECRETS=true on the services refuses now.
+{{- end }}

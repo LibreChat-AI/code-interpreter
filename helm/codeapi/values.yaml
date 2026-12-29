@@ -11,6 +11,9 @@
 global:
   # Image pull secrets (if using private registry)
   imagePullSecrets: []
+  # The API, tool-call-server and egress-gateway pods never call the Kubernetes
+  # API, so they mount no service account token. Set to true to mount it again.
+  automountServiceAccountToken: false
   # Storage class for persistent volumes
   storageClass: ""
 
@@ -529,6 +532,14 @@ metrics:
   enabled: false    # Set to true to create PodMonitors for Prometheus scraping
   interval: "30s"
   scrapeTimeout: "10s"
+  # The API serves /metrics on its public port. Set CODEAPI_METRICS_TOKEN on the
+  # API (api.extraEnv) to answer only that bearer token, and name the Secret
+  # that holds it here so the PodMonitor sends it:
+  #   apiAuthorization:
+  #     credentials:
+  #       name: codeapi-metrics
+  #       key: token
+  apiAuthorization: {}
   sandboxRunner:
     # Explicit NetworkPolicy peers allowed to scrape the runner when metrics and
     # networkPolicy are enabled. Empty preserves worker-only ingress. This port
