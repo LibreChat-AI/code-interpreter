@@ -4,7 +4,6 @@ import { Queue, QueueEvents } from 'bullmq';
 import type { Job } from 'bullmq';
 import { setMaxListeners } from 'events';
 import type { CommonRedisOptions } from 'ioredis';
-import type * as tls from 'tls';
 import type * as t from './types';
 import { Jobs } from './enum';
 import { env } from './config';
@@ -18,6 +17,7 @@ import type {
   SandboxBackendName,
 } from './execution-profile';
 import logger from './logger';
+import { redisTls } from './defaults';
 import { redisKeepAliveOptions, redisReconnectDelay } from './redis-options';
 import { bullmqQueueJobs, registerBullmqQueueMetricsCollector } from './metrics';
 import { JobCancellationRegistry } from './job-cancellation';
@@ -47,9 +47,7 @@ const connection = new IORedis({
   connectTimeout: 10000,
   disconnectTimeout: 2000,
   ...redisKeepAliveOptions(),
-  tls: process.env.REDIS_TLS === 'true' ? {
-    rejectUnauthorized: false
-  } as tls.ConnectionOptions : undefined,
+  tls: redisTls(),
   // Alternative DNS lookup for AWS ElastiCache TLS connections
   ...(env.REDIS_USE_ALTERNATIVE_DNS_LOOKUP
     ? { dnsLookup: (address: string, callback: (err: Error | null, addr: string) => void): void => callback(null, address) }
