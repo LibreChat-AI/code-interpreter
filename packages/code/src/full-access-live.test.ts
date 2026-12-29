@@ -21,6 +21,10 @@ test('real SRT: full access reads the disk, hides credentials, and writes only t
         writeFile(join(home, 'notes.txt'), 'ordinary\n'),
         writeFile(join(home, '.ssh', 'id_test'), 'SECRET\n'),
         writeFile(join(home, '.npmrc'), 'SECRET\n'),
+        writeFile(join(home, '.bashrc'), 'export TOKEN=SECRET\n'),
+        writeFile(join(home, '.bash_profile'), 'export TOKEN=SECRET\n'),
+        writeFile(join(home, '.zshenv'), 'export TOKEN=SECRET\n'),
+        writeFile(join(home, '.zshrc'), 'export TOKEN=SECRET\n'),
         writeFile(join(home, '.config', 'librechat', 'code', 'machine.json'), 'SECRET\n'),
         writeFile(join(home, 'vault', 'credentials'), 'SECRET\n'),
         symlink(join(home, 'vault'), join(home, '.aws')),
@@ -55,6 +59,16 @@ test('real SRT: full access reads the disk, hides credentials, and writes only t
     await writeFile(join(home, '.kube', 'config'), 'SECRET\n');
     for (const path of ['.ssh/id_test', '.npmrc', '.config/librechat/code/machine.json', '.aws/credentials', 'vault/credentials', '.kube/config'])
         assert.doesNotMatch((await run(`cat '${home}/${path}'`)).stdout, /SECRET/, path);
+
+    // Shell start files are hidden, and shells started by a command still start without complaint.
+    for (const path of ['.bashrc', '.bash_profile', '.zshenv', '.zshrc'])
+        assert.doesNotMatch((await run(`cat '${home}/${path}'`)).stdout, /SECRET/, path);
+    for (const shell of ['bash -lc', 'bash -ic', 'zsh -c', 'zsh -lic']) {
+        const started = await run(`command -v ${shell.split(' ')[0]} >/dev/null || { echo ok; exit 0; }; ${shell} 'echo ok; echo "token=$TOKEN"' 2>&1`);
+        assert.equal(started.exitCode, 0, shell);
+        assert.match(started.stdout, /^ok$/m, shell);
+        assert.doesNotMatch(started.stdout, /SECRET|denied|not permitted/i, shell);
+    }
 
     // A link that is pointed elsewhere takes the hiding with it, and its old target stays hidden.
     await mkdir(join(home, 'rotated'));

@@ -22,6 +22,7 @@ import {
 } from '../../../packages/code/src/protocol';
 import { BridgePairingError, RedisBridgePairingStore } from './pairing';
 import { BridgeStoreError, RedisBridgeStore } from './store';
+import { aboveLimit, knownFields, tooLarge } from './settlement';
 import { splitCheckpointSettlement } from './checkpoint';
 import { parseCheckpointProofRequest } from './checkpoint-proof';
 
@@ -30,6 +31,8 @@ const MAX_LEASE_WAIT_MS = 30_000;
 /** Pairing, enrollment, recovery and operator requests are a few fields; so is most of what a worker sends. */
 const CONTROL_BODY_BYTES = 64 * 1024;
 const DEFAULT_WORK_BODY_LIMIT = '50mb';
+/** A registration names at most 32 workspaces and a few lists of features. */
+const REGISTRATION_BODY_BYTES = 1024 * 1024;
 const BRIDGE_BINDING_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const PRINCIPAL_TYPES = new Set<BridgePrincipalType>([
   'deployment',
@@ -54,6 +57,8 @@ export interface BridgeRouterOptions {
   workspaceImportFile?: boolean;
   /** Largest body a worker may send, as Express reads it. */
   bodyLimit?: string | number;
+  /** Largest answer kept for a run, in bytes as it is stored. 0 or absent is no limit. */
+  resultMaxBytes?: number;
 }
 
 function sameToken(left: string, right: string): boolean {
@@ -176,6 +181,8 @@ export function createBridgeRouter(options: BridgeRouterOptions): Router {
 
   const control = json({ limit: CONTROL_BODY_BYTES });
   const work = json({ limit: options.bodyLimit ?? DEFAULT_WORK_BODY_LIMIT });
+  const registration = json({ limit: REGISTRATION_BODY_BYTES });
+  const resultMaxBytes = options.resultMaxBytes ?? 0;
 
   const bearerToken = (req: Request): string =>
     req
@@ -294,10 +301,11 @@ export function createBridgeRouter(options: BridgeRouterOptions): Router {
     }, next);
   };
 
-  const workerAuth: RequestHandler[] =
+  const worker = (body: RequestHandler): RequestHandler[] =>
     options.authMode === 'paired'
-      ? [heldCredential, work, pairedWorkerAuth]
-      : [staticWorkerAuth, work];
+      ? [heldCredential, body, pairedWorkerAuth]
+      : [staticWorkerAuth, body];
+  const workerAuth = worker(work);
 
   const browserEnrollmentEnabled = options.authMode === 'paired' &&
     options.pairings.recoveryEnabled && options.allowDynamicWorkers === true &&
@@ -598,7 +606,7 @@ export function createBridgeRouter(options: BridgeRouterOptions): Router {
 
 router.post(
   '/workers/register',
-  workerAuth,
+  worker(registration),
   asyncRoute(async (req, res) => {
     const registration = req.body as unknown;
     if (
@@ -950,7 +958,11 @@ router.post(
       return;
     }
     // Do not forward candidates until the vote CAS can revalidate the paired credential.
-    const { settlement } = splitCheckpointSettlement(body);
+    const answer = knownFields(splitCheckpointSettlement(body).settlement);
+    // An answer above the limit is not kept: the run fails for its caller, and
+    // the worker is answered as for any other outcome this API now holds, so
+    // it neither repeats the answer nor treats its workspace as unconfirmed.
+    const settlement = aboveLimit(answer, resultMaxBytes) ? tooLarge(answer) : answer;
     try {
       const settlementController = new AbortController();
       const abortSettlement = (): void => settlementController.abort();

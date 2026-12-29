@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve, relative, isAbsolute, sep } from 'node:path';
 
-import { pairBridgeWorker } from './pairing.js';
+import { assertPairingAddress, pairBridgeWorker, readPairingCode } from './pairing.js';
 import { commandFailureLogLine } from './command-diagnostics.js';
 import { runSetupCommand } from './setup-cli.js';
 import { isManageCommand, runManageCommand } from './manage-cli.js';
@@ -20,6 +20,8 @@ import { assertWorkerProfileIsolation } from './worker-profile.js';
 import type { WorkerProfile } from './worker-profile.js';
 import { discoverProjects } from './projects.js';
 import { loadProjectRoots, projectRootArguments } from './project-roots.js';
+import { workerPath } from './service.js';
+import { acceptedRepositoryValues, bindRememberedRepositories } from './github-binding.js';
 import {
     loadCodeEnvironment,
     assertEnvironmentDefinitionsOutsideRoots,
@@ -319,10 +321,18 @@ function defaultWorkspaceName(
 
 async function pair(args: string[]): Promise<void> {
   const codeApiUrl = required('instance URL', args[1]);
-  const code = required('one-time pairing code', args[2]);
+  assertPairingAddress(codeApiUrl, args.includes('--allow-http'));
   const workerId = required(
     '--worker-id or LIBRECHAT_CODE_WORKER_ID',
     option(args, '--worker-id') ?? process.env.LIBRECHAT_CODE_WORKER_ID,
+  );
+  // Without the code as an argument it is read from standard input, which
+  // keeps it out of the process list and the shell history.
+  const code = required(
+    'one-time pairing code',
+    args[2] !== undefined && !args[2].startsWith('--')
+      ? args[2]
+      : await readPairingCode(process.stdin, process.stderr),
   );
   const identityPath =
     option(args, '--identity') ??
@@ -816,6 +826,21 @@ async function run(
         );
       }
     }
+  // The worker and its sandbox library start programs by name. Commands can
+  // write to the workspaces, so no PATH entry may lead into one.
+  if (process.platform !== 'win32') {
+    const programs = await workerPath(process.env.PATH ?? '', [
+      ...normalized,
+      ...(conversationWorktreeRoot ? [conversationWorktreeRoot] : []),
+    ]);
+    process.env.PATH = programs.path;
+    if (programs.omitted.length > 0) {
+      process.stderr.write(
+        `librechat-code: PATH entries that are relative or lead into a workspace are not used: ${programs.omitted.join(', ')}. ` +
+          'Commands reach tools there by their path, or by activating the environment inside the command.\n',
+      );
+    }
+  }
   if (
     workspaceLeaseSlots > 1 &&
     (!allowWorkspaceCommands || commandSandboxMode !== 'native-srt')
@@ -924,7 +949,7 @@ async function run(
     `${createHash('sha256').update(JSON.stringify([codeApiUrl, workerId, root])).digest('hex')}.json`);
   // Keep an admission boundary even when trusted-VM checkout routing uses a
   // nested repository's remote for the current command.
-  const admittedGitHubRepositories = github.provider && github.repositoryRouting
+  const originRepositories = github.provider && github.repositoryRouting
     ? new Map(
         await Promise.all(
           roots.map(async root => [
@@ -934,6 +959,23 @@ async function run(
         ),
       )
     : undefined;
+  // A folder keeps the repository this worker first saw there. With checkout
+  // routing each command follows its own checkout, so nothing is remembered.
+  const repositoryState = join(
+    dirname(identityPath ?? defaultBridgeIdentityPath(workerId)),
+    'github-repositories',
+    `${createHash('sha256').update(JSON.stringify([codeApiUrl, workerId, github.host])).digest('hex')}.json`,
+  );
+  const remembered = originRepositories && !github.checkoutRouting
+    ? await bindRememberedRepositories({
+        path: repositoryState,
+        host: github.host,
+        current: originRepositories,
+        accepted: acceptedRepositoryValues(args, process.env),
+      })
+    : undefined;
+  for (const notice of remembered?.notices ?? []) process.stderr.write(`librechat-code: ${notice}\n`);
+  const admittedGitHubRepositories = remembered?.repositories ?? originRepositories;
   const repositoriesByWorkspace = admittedGitHubRepositories
     ? new Map(
         roots.map((root) => [
@@ -1196,6 +1238,7 @@ async function run(
     protectedPaths: [
       identityPath,
       savedProfile?.path,
+      remembered?.directory,
       ...setupProtectedPaths,
       ...(environments.some(environment => environment.definition.setup?.reuse) ? [preparationDirectory] : []),
       ...snapshotStores.map(store => store.store),
@@ -2015,6 +2058,10 @@ other legacy settings or run options is unsupported.
     if (!root || args.slice(1).some((arg, index, rest) =>
         arg !== '--root' && rest[index - 1] !== '--root' && !arg.startsWith('--root='))) {
       throw new Error('Usage: lc-code projects --root <directory>');
+    }
+    // Git is found outside the folder it is asked about.
+    if (process.platform !== 'win32') {
+      process.env.PATH = (await workerPath(process.env.PATH ?? '', [root])).path;
     }
     const inventory = await discoverProjects({ root });
     process.stdout.write(`${JSON.stringify(inventory, null, 2)}\n`);

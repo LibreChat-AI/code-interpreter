@@ -471,6 +471,12 @@ export const env = {
     process.env.CODEAPI_BRIDGE_IMPORT_FILE_MAX_BYTES,
     BRIDGE_WORKSPACE_IMPORT_FILE_DEFAULT_MAX_BYTES,
   ),
+  /**
+   * Largest answer of one run that a worker may hand in, in bytes as it is
+   * stored. A file read or command output stops at 1 MiB, about 6 MiB when
+   * every byte is written as a JSON escape. A larger answer fails the run.
+   */
+  BRIDGE_RESULT_MAX_BYTES: configuredLimit(process.env.CODEAPI_BRIDGE_RESULT_MAX_BYTES, 16 * 1024 * 1024),
   /** Outbound worker selected by the remote-bridge backend. */
   BRIDGE_WORKER_ID: process.env.CODEAPI_BRIDGE_WORKER_ID ?? '',
   /** Static compatibility auth or short-lived proof-of-possession credentials. */

@@ -741,7 +741,29 @@ test('restricted-local scopes sockets to owned paths and keeps the outbound allo
   assert.equal(fake.askCallback, undefined);
 });
 
-test('restricted-local refuses a Linux host where SRT cannot block Unix sockets', async t => {
+for (const preset of ['restricted', 'restricted-local', 'full'] as const) {
+  test(`${preset} refuses a Linux host where SRT cannot block Unix sockets`, async t => {
+    const root = await mkdtemp(join(tmpdir(), 'librechat-code-native-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const fake = fakeManager();
+    fake.manager.checkDependenciesAsync = async () => ({
+      warnings: ['seccomp not available - unix socket access not restricted'],
+      errors: [],
+    });
+    const sandbox = new NativeSrtWorkspaceCommandSandbox({
+      workspaceRoot: root,
+      platform: 'linux',
+      commandPolicy: resolveNativeSrtCommandPolicy(preset),
+      manager: fake.manager,
+    });
+    t.after(() => sandbox.close());
+
+    await assert.rejects(sandbox.prepare(), new RegExp(`${preset} command policy requires seccomp`));
+    assert.equal(fake.config, undefined);
+  });
+}
+
+test('trusted-vm, which allows every Unix socket, starts on a Linux host without seccomp', async t => {
   const root = await mkdtemp(join(tmpdir(), 'librechat-code-native-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const fake = fakeManager();
@@ -752,13 +774,13 @@ test('restricted-local refuses a Linux host where SRT cannot block Unix sockets'
   const sandbox = new NativeSrtWorkspaceCommandSandbox({
     workspaceRoot: root,
     platform: 'linux',
-    commandPolicy: resolveNativeSrtCommandPolicy('restricted-local'),
+    commandPolicy: resolveNativeSrtCommandPolicy('trusted-vm'),
     manager: fake.manager,
   });
   t.after(() => sandbox.close());
 
-  await assert.rejects(sandbox.prepare(), /restricted-local command policy requires seccomp/);
-  assert.equal(fake.config, undefined);
+  await sandbox.prepare();
+  assert.equal(fake.config?.network.allowAllUnixSockets, true);
 });
 
 test('recreated executors never grant reads through a replaced Git object directory', async t => {
@@ -2217,8 +2239,65 @@ test('ordinary root commands deny Git metadata created after initialization', as
   ]) {
     assert.ok(filesystem?.denyWrite.includes(join(root, relativePath)), relativePath);
   }
-  // Only denyWrite differs from the session filesystem policy.
+  // Only denyWrite differs from the session policy: a repository that appears
+  // while the worker runs is not made a writable path of its own.
   assert.deepEqual({ ...filesystem, denyWrite: session.denyWrite }, session);
+});
+
+test('only the .git directory found at initialization is a writable path of its own', async t => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'librechat-code-gitdir-')));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const filesystemFor = async (root: string, change?: () => Promise<void>) => {
+    const fake = fakeManager();
+    const sandbox = new NativeSrtWorkspaceCommandSandbox({
+      workspaceRoot: root,
+      environment: { PATH: '/usr/bin', LANG: 'C.UTF-8' },
+      manager: fake.manager,
+    });
+    t.after(() => sandbox.close());
+    await sandbox.prepare();
+    const session = fake.config!.filesystem.allowWrite;
+    await change?.();
+    assert.equal((await sandbox.execute(request)).exitCode, 0);
+    const first = fake.customConfigSeenDuringWrap?.filesystem?.allowWrite ?? session;
+    assert.equal((await sandbox.execute(request)).exitCode, 0);
+    return { session, first, second: fake.customConfigSeenDuringWrap?.filesystem?.allowWrite ?? session };
+  };
+  const outside = join(base, 'outside');
+  await mkdir(outside);
+
+  const kept = join(base, 'kept');
+  await mkdir(join(kept, '.git'), { recursive: true });
+  const stays = await filesystemFor(kept);
+  assert.ok(stays.session.includes(join(kept, '.git')));
+  assert.deepEqual(stays.first, stays.session);
+
+  // Another directory under the same name is not the one that was mounted.
+  const replaced = join(base, 'replaced');
+  await mkdir(join(replaced, '.git'), { recursive: true });
+  const swapped = await filesystemFor(replaced, async () => {
+    await rename(join(replaced, '.git'), join(replaced, '.git-aside'));
+    await mkdir(join(replaced, '.git'));
+  });
+  assert.ok(swapped.session.includes(join(replaced, '.git')));
+  assert.ok(!swapped.first.includes(join(replaced, '.git')));
+  assert.ok(!swapped.second.includes(join(replaced, '.git')));
+
+  // A link is never bound, at initialization or later: it would make its target writable.
+  const linked = join(base, 'linked');
+  await mkdir(linked);
+  await symlink(outside, join(linked, '.git'));
+  const link = await filesystemFor(linked);
+  assert.ok(!link.session.includes(join(linked, '.git')));
+  assert.ok(!link.first.includes(join(linked, '.git')));
+
+  const later = join(base, 'later');
+  await mkdir(join(later, '.git'), { recursive: true });
+  const relinked = await filesystemFor(later, async () => {
+    await rename(join(later, '.git'), join(later, '.git-aside'));
+    await symlink(outside, join(later, '.git'));
+  });
+  assert.ok(!relinked.first.includes(join(later, '.git')));
 });
 
 test('a root command fails closed when its Git metadata cannot be inspected', async t => {

@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { deferWorkspaceRootCleanup, guardGitMetadata, holdsWorkspaceRoot, link, lstat, mkdir, open, realpath, rename, rmdir, stat, unlink, spawn, withWorkspaceRoot, WorkspaceGitMetadataError, WorkspaceRootAccessError, WorkspaceRootEscapeError } from './root-access.js';
+import { currentPath, deferWorkspaceRootCleanup, guardGitMetadata, holdsWorkspaceRoot, link, lstat, mkdir, open, realpath, rename, rmdir, stat, unlink, spawn, withWorkspaceRoot, WorkspaceGitMetadataError, WorkspaceRootAccessError, WorkspaceRootEscapeError } from './root-access.js';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 
 import type { FileHandle } from 'node:fs/promises';
@@ -1254,11 +1254,46 @@ async function atomicWriteConfinedFile(
       'WRITE_UNAVAILABLE',
     );
   } finally {
+    if (temporaryNeedsCleanup) await removeStaged(root, temporary, handle).catch(() => undefined);
     await handle?.close().catch(() => undefined);
-    if (temporaryNeedsCleanup) {
-      await unlink(temporary).catch(() => undefined);
+  }
+}
+
+/**
+ * Removes a staged file that was not put in place, and says whether nothing of it is left in the
+ * workspace. When a folder above it was renamed meanwhile, the file is no longer at the path it
+ * was created at: it is found through its open handle and removed where it is now. A staged file
+ * that cannot be removed there loses its content.
+ */
+async function removeStaged(root: string, temporary: string, handle?: FileHandle): Promise<boolean> {
+  let missing = false;
+  try {
+    await unlink(temporary);
+    return true;
+  } catch (error) {
+    missing = isMissingEntry(error);
+  }
+  if (handle === undefined) return missing;
+  const now = currentPath(handle);
+  // Another name of the file is one a write has put in place, never the staged one.
+  if (now === undefined || basename(now) !== basename(temporary)) return missing;
+  if (now !== temporary && isWithinRoot(root, now)) {
+    try {
+      const [entry, staged] = await Promise.all([lstat(now), handle.stat()]);
+      if (entry.dev === staged.dev && entry.ino === staged.ino) {
+        await unlink(now);
+        return true;
+      }
+    } catch {
+      // Its content is discarded below.
     }
   }
+  try {
+    if ((await handle.stat()).nlink === 1) await handle.truncate(0);
+  } catch {
+    return false;
+  }
+  return !isWithinRoot(root, now);
 }
 
 async function writeWorkspaceFile(
@@ -1590,22 +1625,18 @@ async function installImportedFile(
     if (refusal) throw refusal;
     throw new WorkspaceToolError('Workspace storage is unavailable', 'WRITE_UNAVAILABLE');
   } finally {
-    await handle?.close().catch(() => undefined);
-    if (temporaryNeedsCleanup) await removeImportStaging(temporary);
-  }
-}
-
-/** A staging file that cannot be removed is upload bytes left in the workspace: never a clean failure. */
-async function removeImportStaging(temporary: string): Promise<void> {
-  try {
-    await unlink(temporary);
-  } catch (error) {
-    if (isMissingEntry(error)) return;
-    throw new WorkspaceToolError(
-      'Workspace import staging file could not be removed',
-      'WRITE_UNAVAILABLE',
-      true,
-    );
+    try {
+      // A staging file that cannot be removed is left in the workspace: never a clean failure.
+      if (temporaryNeedsCleanup && !(await removeStaged(root, temporary, handle))) {
+        throw new WorkspaceToolError(
+          'Workspace import staging file could not be removed',
+          'WRITE_UNAVAILABLE',
+          true,
+        );
+      }
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
   }
 }
 

@@ -12,7 +12,7 @@ import {
 } from 'node:path';
 import { constants as fsConstants, readFileSync, writeFileSync } from 'node:fs';
 import type { Dirent, Stats } from 'node:fs';
-import { access, mkdtemp, open, readdir, realpath, rm, stat } from 'node:fs/promises';
+import { access, lstat, mkdtemp, open, readdir, realpath, rm, stat } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { matchesWorkspaceRoot } from './root-identity.js';
 import { commandFailureDiagnostic, commandSetupFailureDiagnostic } from './command-diagnostics.js';
@@ -331,7 +331,13 @@ async function canonicalPath(path: string): Promise<string> {
  *
  * The set is recomputed before every ordinary root command, so a repository,
  * submodule, or linked worktree created after initialization is covered from
- * the next command on. Only submodule and linked-worktree Git directories
+ * the next command on. The path-level denies hold only while `.git` itself
+ * stays where it is. macOS refuses to move a denied path's parent directories;
+ * on Linux a directory is refused only when it is a mount of its own, so the
+ * `.git` directory found at initialization is a writable path of its own,
+ * which SRT binds separately (see {@link rootGitDirectory}). A `.git` file,
+ * which names the Git directory of a linked worktree or submodule, is denied
+ * whole. Only submodule and linked-worktree Git directories
  * that exist at that moment are enumerated: masking a non-existent
  * `.git/modules` would block a later `git submodule add` from creating it
  * during the same command. `.git/info`
@@ -341,7 +347,10 @@ async function canonicalPath(path: string): Promise<string> {
  */
 async function collectGitMetadataDenies(root: string): Promise<string[]> {
   const gitDir = join(root, '.git');
-  if (!(await statIfPresent(gitDir))?.isDirectory()) return [];
+  const entry = await statIfPresent(gitDir);
+  // A link to a file is left to SRT, which masks links inside writable paths.
+  if (entry?.isFile()) return (await lstat(gitDir)).isFile() ? [gitDir] : [];
+  if (!entry?.isDirectory()) return [];
   const denies = [join(gitDir, 'hooks'), join(gitDir, 'config')];
   await pushExistingDenies(denies, gitDir);
   for (const submoduleGitDir of await collectSubmoduleGitDirs(
@@ -357,6 +366,33 @@ async function collectGitMetadataDenies(root: string): Promise<string[]> {
     }
   }
   return denies;
+}
+
+interface GitDirectory {
+  path: string;
+  dev: bigint;
+  ino: bigint;
+}
+
+/**
+ * The root's `.git` when it is a directory itself. A link is never one: bwrap
+ * binds what a link points to, which would make a place outside the root
+ * writable.
+ *
+ * Only the directory found at initialization becomes a mount. Every command
+ * since then has had it as one and so could not replace it. A directory that
+ * appears later could be swapped for a link by a command that started before
+ * it, between this look and the next command's bind.
+ */
+async function rootGitDirectory(root: string): Promise<GitDirectory | undefined> {
+  const path = join(root, '.git');
+  try {
+    const entry = await lstat(path, { bigint: true });
+    return entry.isDirectory() ? { path, dev: entry.dev, ino: entry.ino } : undefined;
+  } catch (error) {
+    if (isMissing(error)) return undefined;
+    throw error;
+  }
 }
 
 /**
@@ -527,6 +563,9 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     private denyWritePaths: string[] = [];
     /** Worker-owned write denies that precede each command's live Git metadata denies. */
     private baseDenyWritePaths: string[] = [];
+  /** The root's `.git` directory at initialization, a writable path of its own while it stays that directory. */
+  private rootGit?: GitDirectory;
+  private rootGitHeld = false;
     private get gitEnvironment():
         | typeof TRUSTED_GIT_ENVIRONMENT
         | typeof LINKED_WORKTREE_GIT_ENVIRONMENT {
@@ -672,7 +711,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     }
     // Without seccomp, SRT on Linux only warns and leaves every Unix socket open.
     if (
-      commandPolicy.network.allowOwnedUnixSockets &&
+      !commandPolicy.network.allowAllUnixSockets &&
       this.platform === 'linux' &&
       dependencies.warnings.some(warning => warning.includes('seccomp'))
     ) {
@@ -766,6 +805,8 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     const rootGitMetadataDenies = lane
       ? []
       : await collectGitMetadataDenies(root);
+    this.rootGit = lane ? undefined : await rootGitDirectory(root);
+    this.rootGitHeld = this.rootGit !== undefined;
     const unrestrictedNetwork =
       commandPolicy.network.outbound === 'unrestricted';
     const network: SandboxRuntimeConfig['network'] = {
@@ -815,6 +856,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         ],
         allowWrite: [
           root,
+          ...(this.rootGit ? [this.rootGit.path] : []),
           ...resources.filter(resource => resource.access === 'read-write').map(resource => resource.path),
           ...writableGitPaths,
                     ...(canonicalScratchDirectory
@@ -1281,12 +1323,22 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     }
   }
 
+  /** Whether the root's `.git` is still the directory found at initialization. Once it is not, it stays so. */
+  private async holdsRootGit(root: string): Promise<boolean> {
+    if (!this.rootGit || !this.rootGitHeld) return false;
+    const now = await rootGitDirectory(root);
+    this.rootGitHeld = now?.dev === this.rootGit.dev && now.ino === this.rootGit.ino;
+    return this.rootGitHeld;
+  }
+
   /**
    * The session policy snapshots the root's Git metadata at initialization, but
    * the worker outlives that snapshot: a repository, submodule, or linked
    * worktree created on the host afterwards must be protected without a
    * restart, the way SRT recomputes its own mandatory denies on every wrap.
-   * Only `denyWrite` differs from the session filesystem policy. Lanes keep
+   * `denyWrite` differs from the session filesystem policy, and `allowWrite`
+   * loses the root's `.git` once it is no longer the directory found at
+   * initialization (see {@link rootGitDirectory}). Lanes keep
    * the whole common Git directory read-only already. Native Windows keeps the
    * initialization snapshot, because `srt-win` rejects the per-command
    * `allowRead`/`allowWrite` a full filesystem override carries.
@@ -1335,9 +1387,11 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     }
     // A lane keeps the write rules it started with.
     if (this.options.linkedWorktree) return this.credentialHome ? { filesystem: config.filesystem } : undefined;
+    const held = await this.holdsRootGit(root);
     return {
       filesystem: {
         ...config.filesystem,
+        ...(held ? {} : { allowWrite: config.filesystem.allowWrite.filter(path => path !== this.rootGit?.path) }),
         denyWrite: [
           ...this.baseDenyWritePaths,
           ...(await collectGitMetadataDenies(root)),

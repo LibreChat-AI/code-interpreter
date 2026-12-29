@@ -36,6 +36,12 @@ test('credential locations cover keys, cloud and package sign-ins, browsers, and
   }
   assert.ok(hostCredentialPaths('/Users/person', 'darwin').includes('/Users/person/Library/Keychains'));
   assert.ok(hostCredentialPaths('/home/person', 'linux').includes('/home/person/.mozilla'));
+  // Key files of encryption tools, shell start files and history databases are listed on both.
+  for (const platform of ['linux', 'darwin'] as const) {
+    const paths = hostCredentialPaths('/home/person', platform);
+    for (const path of ['.config/sops', '.age', '.zshrc', '.bashrc', '.profile', '.local/share/atuin', '.config/github-copilot'])
+      assert.ok(paths.includes(`/home/person/${path}`), path);
+  }
 });
 
 test('package caches all live below the private directory', () => {

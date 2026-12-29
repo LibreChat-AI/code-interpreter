@@ -267,8 +267,12 @@ const sessionBus = Object.fromEntries(
   ['XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'].flatMap((name) => (process.env[name] ? [[name, process.env[name]]] : [])),
 );
 
-/** Grows by about 80 MB a second until something stops it: `tail` must keep input that has no line end. */
-const GROW_UNTIL_KILLED = 'while head -c 4194304 /dev/zero 2>/dev/null; do sleep 0.05; done | tail';
+/**
+ * Grows by about 80 MB a second: `tail` must keep input that has no line end. It stops by itself at
+ * 256 MB, four times the cap, so it also ends where nothing kills it or the test that started it is gone.
+ */
+const GROW_UNTIL_KILLED =
+  'i=0; while [ "$i" -lt 64 ] && head -c 4194304 /dev/zero 2>/dev/null; do i=$((i + 1)); sleep 0.05; done | tail > /dev/null';
 
 function sandboxManager() {
   return {

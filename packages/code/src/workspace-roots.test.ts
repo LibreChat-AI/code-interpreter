@@ -359,10 +359,51 @@ for (const operation of ['write_file', 'edit_file', 'import_file'] as const) {
     await assert.rejects(tools.execute(requests[operation], signal), refused);
     assert.equal(replaced, true);
     assert.deepEqual(await readdir(outside), []);
-    assert.deepEqual(
-      (await readdir(kept)).filter((name) => !name.startsWith('.librechat-code-')),
-      ['notes.txt'],
-    );
+    // The staged file went with the folder to its new name and is removed there.
+    assert.deepEqual(await readdir(kept), ['notes.txt']);
     assert.equal(await readFile(join(kept, 'notes.txt'), 'utf8'), 'alpha\n');
   });
 }
+
+test('import_file whose folder is replaced after its content was staged leaves nothing behind', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('Roots are held by descriptor on POSIX hosts only');
+    return;
+  }
+  const { parent, root } = await pathnameRoot(t);
+  const folder = join(root, 'folder');
+  const kept = join(root, 'kept');
+  const outside = join(parent, 'outside');
+  await mkdir(folder);
+  await mkdir(outside);
+  await writeFile(join(folder, 'notes.txt'), 'alpha\n');
+  const bytes = Buffer.from('imported\n');
+  let replaced = false;
+  const tools = await LocalWorkspaceTools.create({
+    importer: {
+      maxBytes: 1024,
+      availableBytes: async () => Number.MAX_SAFE_INTEGER,
+      /** The folder is replaced once the bytes are in the staged file. */
+      open: async () => (async function* () {
+        yield bytes;
+        replaced = true;
+        renameSync(folder, kept);
+        symlinkSync(outside, folder);
+      })(),
+    },
+    workspaces: [{ id: 'primary', root, writable: true }],
+  });
+
+  await assert.rejects(tools.execute({
+    ...base,
+    operation: 'import_file',
+    path: 'folder/upload.bin',
+    source: { storage_session_id: 'session-handle', id: 'object-handle' },
+    bytes: bytes.byteLength,
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+    egressGrant: 'ceg1.grant-for-one-object',
+  } as WorkspaceToolRequest), refused);
+  assert.equal(replaced, true);
+  assert.deepEqual(await readdir(outside), []);
+  assert.deepEqual(await readdir(kept), ['notes.txt']);
+});
