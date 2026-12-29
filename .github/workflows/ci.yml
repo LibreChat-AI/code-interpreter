@@ -449,6 +449,7 @@ jobs:
         run: |
           command -v rg || brew install ripgrep
           node --test dist/root-access.test.js
+          node --test dist/workspace-roots.test.js dist/workspace-git-metadata.test.js
           node --test --test-name-pattern='selected command|selected replay copy|programmatic probes reject' dist/native-sandbox.test.js
       - name: Native environment containment tests
         run: node --test dist/environment.test.js

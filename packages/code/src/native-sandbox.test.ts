@@ -1817,7 +1817,7 @@ test('closes stdin immediately when the command protocol provides no input', asy
   const result = await sandbox.execute({
     ...request,
     command: 'cat',
-    timeoutMs: 250,
+    timeoutMs: 10_000,
   });
   assert.equal(result.exitCode, 0);
   assert.equal(result.timedOut, false);

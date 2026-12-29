@@ -119,15 +119,21 @@ function physicalPath(fd: number): string {
 function offset(root: string, path: string): string {
     const value = relative(root, path);
     if (isAbsolute(value) || value === '..' || value.startsWith(`..${sep}`)) {
-        throw Object.assign(new Error('Path is outside the held workspace'), {
-            code: 'EACCES',
-        });
+        throw new WorkspaceRootEscapeError('Path is outside the held workspace');
     }
     return value || '.';
 }
 
 /** A request owns one directory descriptor, not a replaceable pathname grant. */
 export class WorkspaceRootAccessError extends Error {}
+/** A path that leads outside the held root: a wrong path, not a storage failure. */
+export class WorkspaceRootEscapeError extends Error {
+    readonly code = 'EACCES';
+}
+/** A change named a directory at or below an entry called `.git`. */
+export class WorkspaceGitMetadataError extends Error {
+    readonly code = 'EACCES';
+}
 export class WorkspaceRootAccess {
     private constructor(
         readonly path: string,
@@ -199,7 +205,8 @@ export class WorkspaceRootAccess {
 
     /** Paths are presentation, not proof of ancestry: a renamed root can make
      * an outside symlink target temporarily occupy its old textual prefix. */
-    private assertDirectoryAncestor(fd: number): void {
+    private assertDirectoryAncestor(fd: number, change = false): void {
+        const guarded = change && metadataGuard.getStore() === true;
         const root = fstatSync(this.handle.fd, { bigint: true });
         let current = fd;
         try {
@@ -217,6 +224,22 @@ export class WorkspaceRootAccess {
                 );
                 if (current !== fd) closeSync(current);
                 current = parent;
+                // The directory a change really uses is judged by what it is, not
+                // by the names that led to it: no ancestor is its parent's `.git`.
+                if (guarded) {
+                    const metadata = openAt!(parent, '.git', DIRECTORY_ACCESS, 0);
+                    if (metadata >= 0) {
+                        try {
+                            const entry = fstatSync(metadata, { bigint: true });
+                            if (entry.dev === identity.dev && entry.ino === identity.ino)
+                                throw new WorkspaceGitMetadataError(
+                                    'Directory belongs to Git metadata',
+                                );
+                        } finally {
+                            closeSync(metadata);
+                        }
+                    }
+                }
                 const ancestor = fstatSync(parent, { bigint: true });
                 if (
                     ancestor.dev === identity.dev &&
@@ -224,24 +247,21 @@ export class WorkspaceRootAccess {
                 )
                     break;
             }
-            throw Object.assign(
-                new Error(
-                    'Directory is outside the held workspace or exceeds its ancestry limit',
-                ),
-                { code: 'EACCES' },
+            throw new WorkspaceRootEscapeError(
+                'Directory is outside the held workspace or exceeds its ancestry limit',
             );
         } finally {
             if (current !== fd) closeSync(current);
         }
     }
 
-    private parent(path: string): { fd: number; name: string } {
+    private parent(path: string, change = false): { fd: number; name: string } {
         const local = offset(this.path, path);
         const fd = checked(
             openAt!(this.handle.fd, dirname(local), DIRECTORY_ACCESS, 0),
         );
         try {
-            this.assertDirectoryAncestor(fd);
+            this.assertDirectoryAncestor(fd, change);
             this.canonical(fd);
             return { fd, name: basename(local) };
         } catch (error) {
@@ -255,7 +275,10 @@ export class WorkspaceRootAccess {
         flags: number,
         mode = 0o666,
     ): Promise<fs.FileHandle> {
-        const parent = this.parent(path);
+        const parent = this.parent(
+            path,
+            (flags & (constants.O_WRONLY | constants.O_RDWR | constants.O_CREAT | constants.O_TRUNC)) !== 0,
+        );
         let fd: number | undefined;
         try {
             fd = checked(openAt!(parent.fd, parent.name, flags, mode));
@@ -312,6 +335,7 @@ export class WorkspaceRootAccess {
                 parent,
                 name,
                 DIRECTORY_ACCESS |
+                    constants.O_NONBLOCK |
                     (flags & 0x200000 /* O_SYMLINK */
                         ? constants.O_NOFOLLOW
                         : 0),
@@ -321,7 +345,9 @@ export class WorkspaceRootAccess {
             const error = nativeError();
             if (error.code !== 'ENOTDIR' && error.code !== 'ELOOP') throw error;
         }
-        return checked(openAt!(parent, name, flags, 0));
+        // Metadata is read from the descriptor, so opening never waits for the
+        // other end of a FIFO or for a device.
+        return checked(openAt!(parent, name, flags | constants.O_NONBLOCK, 0));
     }
 
     realpath(path: string): string {
@@ -343,10 +369,10 @@ export class WorkspaceRootAccess {
     }
 
     install(from: string, to: string, link: boolean, exclusive = false): void {
-        const source = this.parent(from);
+        const source = this.parent(from, true);
         let target: ReturnType<WorkspaceRootAccess['parent']> | undefined;
         try {
-            target = this.parent(to);
+            target = this.parent(to, true);
             const result = link
                 ? linkAt!(source.fd, source.name, target.fd, target.name, 0)
                 : exclusive ? renameExclusiveAt!(source.fd, source.name, target.fd, target.name, process.platform === 'darwin' ? 4 : 1)
@@ -359,7 +385,7 @@ export class WorkspaceRootAccess {
     }
 
     entry(path: string, operation: 'mkdir' | 'symlink' | 'readlink', target?: string, mode = 0o700): string | void {
-        const parent = this.parent(path);
+        const parent = this.parent(path, operation !== 'readlink');
         try {
             if (operation === 'readlink') {
                 const buffer = Buffer.alloc(4097);
@@ -376,7 +402,7 @@ export class WorkspaceRootAccess {
     }
 
     unlink(path: string, directory = false): void {
-        const parent = this.parent(path);
+        const parent = this.parent(path, true);
         try {
             if (unlinkAt!(parent.fd, parent.name, directory ? (process.platform === 'darwin' ? 0x80 : 0x200) : 0) !== 0) throw nativeError();
         } finally {
@@ -386,6 +412,10 @@ export class WorkspaceRootAccess {
 }
 
 const context = new AsyncLocalStorage<WorkspaceRootAccess>();
+const metadataGuard = new AsyncLocalStorage<boolean>();
+/** Within `action`, a held root makes no change in a directory at or below an entry called `.git`. */
+export const guardGitMetadata = <T>(action: () => Promise<T>): Promise<T> =>
+    metadataGuard.run(true, action);
 const deferredCleanup = new WeakSet<WorkspaceRootAccess>();
 /** Interrupted I/O must not hold a request open while Node drains its handles. */
 export function deferWorkspaceRootCleanup(): void {

@@ -1680,7 +1680,7 @@ export function isSafePortableRelativePath(value: unknown): value is string {
  * spaces (Windows), NTFS stream syntax such as `.git::$INDEX_ALLOCATION`, and
  * the NTFS short name all alias `.git`.
  */
-function isDotGitPathSegment(segment: string): boolean {
+export function isDotGitPathSegment(segment: string): boolean {
   const folded = segment
     .split(':', 1)[0]!
     .toLowerCase()

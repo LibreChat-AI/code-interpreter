@@ -775,10 +775,13 @@ and server negotiate `create` in `writeFileModes`.
 `write_file` and `import_file` create missing parent directories one level at
 a time through `mkdirat` on a held root descriptor, so a swapped symlink cannot
 redirect them outside the root. Selected projects, linked-worktree lanes and
-conversation worktrees hold that descriptor for every request; a root
-registered by path alone (`--worker-dir`, `--workspace`, `--environment`) holds
-one for just the write or import whose parent is missing. A root the worker
-cannot hold by descriptor is never advertised `import_file`.
+conversation worktrees hold the descriptor captured when they were selected. A
+root registered by path alone (`--worker-dir`, `--workspace`, `--environment`)
+is captured and held for each request, so every request on a folder runs under
+a held descriptor and the root follows a folder the operator replaces between
+requests. On a host where a root cannot be held by descriptor, the worker says
+so at startup, checks that root's paths by name, and never advertises
+`import_file` for it.
 
 `import_file` copies one stored chat upload into a writable workspace as a
 binary-safe file. It is on by default whenever the worker can perform it:
@@ -929,6 +932,11 @@ once (unless negotiated `replaceAll` selects every non-overlapping match) and
 reject if the file changes before commit. Intermediate replacements are bounded
 before construction, including `replaceAll`; these operations do not create
 directories or execute commands.
+`write_file`, `edit_file` and `preview_edit` refuse a path with a `.git`
+segment, as requested or as resolved, the rule `import_file` has: Git metadata
+changes through git commands. Under a held root the rule also applies to the
+directory a write, edit or import really uses, whatever the path leads to at
+that moment. Reading it stays allowed.
 
 Register one directory already present on the worker machine with the
 worker-directory option:
