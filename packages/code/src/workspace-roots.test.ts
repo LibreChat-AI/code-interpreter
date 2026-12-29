@@ -6,7 +6,6 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { Worker } from 'node:worker_threads';
 
 import type { TestContext } from 'node:test';
 
@@ -219,16 +218,21 @@ test('a pathname-only root serves only its own files while its entries are renam
   await writeFile(join(outside, 'note.txt'), 'outside\n');
   const tools = await pathnameTools(root);
   /** Renames entries of the root between a directory and a link while requests run. */
-  const renamer = new Worker(
-    `const { renameSync, symlinkSync } = require('node:fs');
-     const { join } = require('node:path');
-     const { root, outside } = require('node:worker_threads').workerData;
-     const [live, real, link] = ['folder', 'folder.real', 'folder.link'].map((name) => join(root, name));
-     const move = (from, to) => { try { renameSync(from, to); } catch {} };
-     symlinkSync(outside, link);
-     for (;;) { move(live, real); move(link, live); move(live, link); move(real, live); }`,
-    { eval: true, workerData: { root, outside } },
+  const renamer = childProcess.spawn(
+    process.execPath,
+    [
+      '-e',
+      `const { renameSync, symlinkSync } = require('node:fs');
+       const { join } = require('node:path');
+       const { RENAME_ROOT: root, RENAME_OUTSIDE: outside } = process.env;
+       const [live, real, link] = ['folder', 'folder.real', 'folder.link'].map((name) => join(root, name));
+       const move = (from, to) => { try { renameSync(from, to); } catch {} };
+       symlinkSync(outside, link);
+       for (;;) { move(live, real); move(link, live); move(live, link); move(real, live); }`,
+    ],
+    { env: { ...process.env, RENAME_ROOT: root, RENAME_OUTSIDE: outside }, stdio: 'ignore' },
   );
+  const stopped = new Promise<void>((resolve) => renamer.once('close', () => resolve()));
 
   try {
     const until = Date.now() + 2_000;
@@ -242,8 +246,9 @@ test('a pathname-only root serves only its own files while its entries are renam
         .catch(() => undefined);
     }
   } finally {
-    /** Before the folder is removed, also when an assertion fails. */
-    await renamer.terminate();
+    /** Ended before the folder is removed, also when an assertion fails. */
+    renamer.kill('SIGKILL');
+    await stopped;
   }
   assert.deepEqual(await readdir(outside), ['note.txt']);
   assert.equal(await readFile(join(outside, 'note.txt'), 'utf8'), 'outside\n');
