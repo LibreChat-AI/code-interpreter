@@ -336,9 +336,8 @@ test('a command the kernel kills for memory is reported as an out-of-memory kill
     return;
   }
   const result = await (await sandbox(t, { cap })).execute({ ...commandRequest, command: GROW_UNTIL_KILLED });
-  // The kernel kills `tail` inside the command, so the shell reports 128 + SIGKILL, not a signal.
-  assert.equal(result.exitCode, 137, result.stderr);
-  assert.equal(result.signal, undefined);
+  // The kernel may kill `tail` alone, and the shell reports 128 + SIGKILL, or the shell as well, and the command ends by that signal.
+  assert.ok(result.exitCode === 137 || result.signal === 'SIGKILL', JSON.stringify(result));
   assert.equal(result.timedOut, false);
   assert.equal(result.resources?.oomKilled, true);
   assert.ok(result.resources.peakMemoryBytes != null && result.resources.peakMemoryBytes > 4 * 1024 * 1024, JSON.stringify(result.resources));

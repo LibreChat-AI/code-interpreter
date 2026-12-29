@@ -36,8 +36,8 @@ interface Fixture {
   guard?: Partial<WorkspaceMutationQuarantine>;
   /** A response that replaces a registration, by 1-based registration attempt. */
   registration?: (attempt: number) => Response | undefined;
-  /** Throw to model a lost control receipt, by 1-based delivery attempt. */
-  receipt?: (action: string, attempt: number) => void;
+  /** Throw to model a lost control receipt, by 1-based delivery attempt. Code API answers only once this has finished. */
+  receipt?: (action: string, attempt: number) => void | Promise<void>;
   leaseTtlMs?: number;
   /** One aggregate slot instead of lane-scoped slots. */
   single?: boolean;
@@ -144,7 +144,7 @@ function laneWorker(fixture: Fixture): {
       if (action === 'cancellation') return Response.json({ protocolVersion: 1, cancelled: false });
       const attempt = (attempts.get(action) ?? 0) + 1;
       attempts.set(action, attempt);
-      fixture.receipt?.(action, attempt);
+      await fixture.receipt?.(action, attempt);
       exchanges.push({ action, body });
       if (fixture.refuse?.(action, attempt)) return Response.json({ error: 'Refused', code: 'ASSIGNMENT_FENCED' }, { status: 409 });
       return Response.json({ protocolVersion: 1, accepted: true });
@@ -400,9 +400,8 @@ for (const codes of [['WORKSPACE_INTERRUPTED'], undefined]) {
         executed += 1;
         return result({ operation: 'execute_command' } as WorkspaceToolRequest);
       },
-      receipt: (action, attempt) => {
-        if (action === 'settle' && attempt === 1)
-          void loadWorkspaceMutationQuarantines(path).then((markers) => { markersAtNotice = markers.length; });
+      receipt: async (action, attempt) => {
+        if (action === 'settle' && attempt === 1) markersAtNotice = (await loadWorkspaceMutationQuarantines(path)).length;
         if (action === 'workspace-cleanup' && attempt === 2) stop();
       },
     });
