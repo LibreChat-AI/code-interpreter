@@ -516,6 +516,7 @@ jobs:
           ./dist/restricted-local-live.test.js
           ./dist/sandbox-helper-live.test.js
           ./dist/full-access-live.test.js
+          ./dist/github-headers-live.test.js
           ./dist/secrets-live.test.js
 
   lambda-microvm-provisioning:
