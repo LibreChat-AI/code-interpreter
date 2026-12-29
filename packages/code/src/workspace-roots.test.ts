@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import childProcess, { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { readdirSync, renameSync, symlinkSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -295,3 +296,73 @@ test('a pathname-only root serves only its own files while its entries are renam
   assert.deepEqual(await readdir(outside), ['note.txt']);
   assert.equal(await readFile(join(outside, 'note.txt'), 'utf8'), 'outside\n');
 });
+
+/**
+ * The folder of a write is replaced after the path was checked: `write_file` and `edit_file`
+ * meet the link as they put the staged file in place, `import_file` as it opens one.
+ */
+for (const operation of ['write_file', 'edit_file', 'import_file'] as const) {
+  test(`${operation} reports a path outside the workspace as an invalid path`, async (t) => {
+    if (process.platform === 'win32') {
+      t.skip('Roots are held by descriptor on POSIX hosts only');
+      return;
+    }
+    const { parent, root } = await pathnameRoot(t);
+    const folder = join(root, 'folder');
+    const kept = join(root, 'kept');
+    const outside = join(parent, 'outside');
+    await mkdir(folder);
+    await mkdir(outside);
+    await writeFile(join(folder, 'notes.txt'), 'alpha\n');
+    const bytes = Buffer.from('imported\n');
+    /** Once: a link to `outside` stands where the folder stood, and the folder keeps its files as `kept`. */
+    let replaced = false;
+    const replace = (): void => {
+      if (replaced) return;
+      replaced = true;
+      renameSync(folder, kept);
+      symlinkSync(outside, folder);
+    };
+    const tools = await LocalWorkspaceTools.create({
+      importer: {
+        maxBytes: 1024,
+        availableBytes: async () => {
+          replace();
+          return Number.MAX_SAFE_INTEGER;
+        },
+        open: async () => (async function* () { yield bytes; })(),
+      },
+      workspaces: [{ id: 'primary', root, writable: true }],
+    });
+    /** A write reads the signal one last time between staging its content and putting it in place. */
+    const { signal } = new AbortController();
+    Object.defineProperty(signal, 'aborted', {
+      get: () => {
+        if (!replaced && readdirSync(folder).length > 1) replace();
+        return false;
+      },
+    });
+    const requests = {
+      write_file: { ...base, operation: 'write_file', path: 'folder/written.txt', content: 'beta\n' },
+      edit_file: { ...base, operation: 'edit_file', path: 'folder/notes.txt', edits: [{ oldText: 'alpha', newText: 'gamma' }] },
+      import_file: {
+        ...base,
+        operation: 'import_file',
+        path: 'folder/upload.bin',
+        source: { storage_session_id: 'session-handle', id: 'object-handle' },
+        bytes: bytes.byteLength,
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+        egressGrant: 'ceg1.grant-for-one-object',
+      },
+    } as Record<typeof operation, WorkspaceToolRequest>;
+
+    await assert.rejects(tools.execute(requests[operation], signal), refused);
+    assert.equal(replaced, true);
+    assert.deepEqual(await readdir(outside), []);
+    assert.deepEqual(
+      (await readdir(kept)).filter((name) => !name.startsWith('.librechat-code-')),
+      ['notes.txt'],
+    );
+    assert.equal(await readFile(join(kept, 'notes.txt'), 'utf8'), 'alpha\n');
+  });
+}
