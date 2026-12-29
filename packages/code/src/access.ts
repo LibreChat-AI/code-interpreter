@@ -15,7 +15,7 @@ const GRANTS: Record<AccessLevel, Grants> = {
 export const ACCESS_SUMMARY: Record<AccessLevel, string> = {
   read: 'Look: read files in the folder',
   edit: 'Edit: read and change files in the folder',
-  run: 'Edit and run: also run commands, with no internet and your other files hidden',
+  run: 'Edit and run: also run commands, with no internet and the rest of your home folder hidden',
   full: 'Full access: commands can use the internet and read most of this computer',
 };
 
@@ -47,8 +47,8 @@ const MENU = `What may LibreChat do on this computer?
 
   1  Look           Read files in the folder you choose.
   2  Edit           Read and change files in that folder.
-  3  Edit and run   Also run commands there. No internet, and your other
-                    personal files stay hidden from them.
+  3  Edit and run   Also run commands there. No internet, and the rest of
+                    your home folder stays hidden from them.
   4  Full access    Commands can also use the internet and read most of this
                     computer. They still change files only in that folder.
                     Saved keys, passwords and browser data stay hidden.

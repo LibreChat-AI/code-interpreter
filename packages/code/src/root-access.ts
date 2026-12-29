@@ -119,15 +119,17 @@ function physicalPath(fd: number): string {
 function offset(root: string, path: string): string {
     const value = relative(root, path);
     if (isAbsolute(value) || value === '..' || value.startsWith(`..${sep}`)) {
-        throw Object.assign(new Error('Path is outside the held workspace'), {
-            code: 'EACCES',
-        });
+        throw new WorkspaceRootEscapeError('Path is outside the held workspace');
     }
     return value || '.';
 }
 
 /** A request owns one directory descriptor, not a replaceable pathname grant. */
 export class WorkspaceRootAccessError extends Error {}
+/** A path that leads outside the held root: a wrong path, not a storage failure. */
+export class WorkspaceRootEscapeError extends Error {
+    readonly code = 'EACCES';
+}
 export class WorkspaceRootAccess {
     private constructor(
         readonly path: string,
@@ -224,11 +226,8 @@ export class WorkspaceRootAccess {
                 )
                     break;
             }
-            throw Object.assign(
-                new Error(
-                    'Directory is outside the held workspace or exceeds its ancestry limit',
-                ),
-                { code: 'EACCES' },
+            throw new WorkspaceRootEscapeError(
+                'Directory is outside the held workspace or exceeds its ancestry limit',
             );
         } finally {
             if (current !== fd) closeSync(current);

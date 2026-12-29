@@ -1375,13 +1375,16 @@ test('workspace mutations reject a replaced staging inode after installation', a
   });
   const probe = await open(root, 'r');
   const fileHandlePrototype = Object.getPrototypeOf(probe) as {
-    stat(): ReturnType<FileHandle['stat']>;
+    stat(...options: Parameters<FileHandle['stat']>): ReturnType<FileHandle['stat']>;
   };
   await probe.close();
   const originalStat = fileHandlePrototype.stat;
   let replaced = false;
-  t.mock.method(fileHandlePrototype, 'stat', async function (this: FileHandle) {
-    const metadata = await originalStat.call(this);
+  t.mock.method(fileHandlePrototype, 'stat', async function (
+    this: FileHandle,
+    ...options: Parameters<FileHandle['stat']>
+  ) {
+    const metadata = await originalStat.apply(this, options);
     if (!replaced && metadata.isFile()) {
       const [temporary] = (await readdir(root)).filter((entry) =>
         entry.startsWith('.librechat-code-'),

@@ -1,0 +1,250 @@
+import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { Worker } from 'node:worker_threads';
+
+import type { TestContext } from 'node:test';
+
+import { WorkspaceRootAccess, WorkspaceRootAccessError } from './root-access.js';
+import { LocalWorkspaceTools, SandboxWorkspaceTools, WorkspaceToolError } from './workspace.js';
+
+import type { WorkspaceToolRequest } from './protocol.js';
+
+const base = { protocolVersion: 1, workspaceId: 'primary' } as const;
+
+/** A root registered by path alone, as `--worker-dir` and `--workspace` register it. */
+async function pathnameRoot(t: TestContext): Promise<{ parent: string; root: string }> {
+  const parent = await realpath(await mkdtemp(join(tmpdir(), 'librechat-code-roots-')));
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  const root = join(parent, 'root');
+  await mkdir(root);
+  return { parent, root };
+}
+
+function pathnameTools(root: string): Promise<LocalWorkspaceTools> {
+  return LocalWorkspaceTools.create({ workspaces: [{ id: 'primary', root, writable: true }] });
+}
+
+/** Counts the root descriptors that requests take. */
+function countHolds(t: TestContext): { readonly count: number } {
+  let count = 0;
+  const open = WorkspaceRootAccess.open;
+  t.mock.method(WorkspaceRootAccess, 'open', (...args: Parameters<typeof open>) => {
+    count += 1;
+    return open.apply(WorkspaceRootAccess, args);
+  });
+  return { get count() { return count; } };
+}
+
+const refused = (error: unknown): boolean =>
+  error instanceof WorkspaceToolError &&
+  error.code === 'INVALID_PATH' &&
+  !error.mutationMayHaveCommitted;
+
+test('every file operation on a pathname-only root runs under one held descriptor', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('Roots are held by descriptor on POSIX hosts only');
+    return;
+  }
+  const { root } = await pathnameRoot(t);
+  await writeFile(join(root, 'notes.txt'), 'alpha\n');
+  const bytes = Buffer.from('imported\n');
+  const tools = await LocalWorkspaceTools.create({
+    importer: {
+      maxBytes: 1024,
+      availableBytes: async () => Number.MAX_SAFE_INTEGER,
+      open: async () => (async function* () { yield bytes; })(),
+    },
+    workspaces: [{ id: 'primary', root, writable: true }],
+  });
+  assert.deepEqual(tools.unheldWorkspaces, []);
+  const holds = countHolds(t);
+  const launched: string[][] = [];
+  const spawn = childProcess.spawn;
+  t.mock.method(childProcess, 'spawn', (...args: Parameters<typeof spawn>) => {
+    launched.push([args[0], ...args[1]]);
+    return spawn(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  const edits = [{ oldText: 'alpha', newText: 'gamma' }];
+  const requests = [
+    { ...base, operation: 'read_file', path: 'notes.txt' },
+    { ...base, operation: 'write_file', path: 'written.txt', content: 'beta\n' },
+    { ...base, operation: 'write_file', path: 'missing/parent/written.txt', content: 'beta\n' },
+    { ...base, operation: 'preview_edit', path: 'notes.txt', edits },
+    { ...base, operation: 'edit_file', path: 'notes.txt', edits },
+    { ...base, operation: 'list_files', path: '.', maxResults: 10 },
+    { ...base, operation: 'search_text', query: 'gamma', maxResults: 10 },
+    {
+      ...base,
+      operation: 'import_file',
+      path: 'uploads/upload.bin',
+      source: { storage_session_id: 'session-handle', id: 'object-handle' },
+      bytes: bytes.byteLength,
+      sha256: createHash('sha256').update(bytes).digest('hex'),
+      egressGrant: 'ceg1.grant-for-one-object',
+    },
+  ] as WorkspaceToolRequest[];
+  for (const request of requests) {
+    const before = holds.count;
+    await tools.execute(request);
+    assert.equal(holds.count - before, 1, request.operation);
+  }
+  assert.equal(await readFile(join(root, 'notes.txt'), 'utf8'), 'gamma\n');
+  assert.equal(await readFile(join(root, 'uploads', 'upload.bin'), 'utf8'), 'imported\n');
+
+  /** Listing and search start `rg` in the held directory through the worker's bootstrap. */
+  assert.equal(launched.length, 2);
+  for (const [command, ...args] of launched) {
+    assert.equal(command, process.execPath);
+    assert.ok(args.some((arg) => arg.endsWith('root-exec.js')));
+    assert.ok(args.includes('rg'));
+  }
+});
+
+test('commands on a pathname-only root reach the command sandbox unchanged', async (t) => {
+  const { root } = await pathnameRoot(t);
+  const local = await pathnameTools(root);
+  const holds = countHolds(t);
+  const received: object[] = [];
+  const tools = new SandboxWorkspaceTools({
+    workspaceTools: local,
+    commandWorkspaces: ['primary'],
+    commandSandbox: {
+      async execute(request) {
+        received.push(request);
+        return {
+          protocolVersion: 1,
+          operation: 'execute_command',
+          workspaceId: request.workspaceId,
+          exitCode: 0,
+          stdout: 'ok\n',
+          stderr: '',
+          truncated: false,
+          timedOut: false,
+        };
+      },
+    },
+  });
+  const request = { ...base, operation: 'execute_command', command: 'true' } as const;
+
+  const result = await tools.execute(request);
+  assert.equal('stdout' in result && result.stdout, 'ok\n');
+  assert.deepEqual(received, [request]);
+  assert.equal(holds.count, 0);
+});
+
+test('a pathname-only root that cannot be held refuses the request', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('Roots are held by descriptor on POSIX hosts only');
+    return;
+  }
+  const { parent, root } = await pathnameRoot(t);
+  const elsewhere = join(parent, 'elsewhere');
+  await mkdir(elsewhere);
+  await writeFile(join(root, 'notes.txt'), 'inside\n');
+  await writeFile(join(elsewhere, 'notes.txt'), 'elsewhere\n');
+  const tools = await pathnameTools(root);
+  const requests = [
+    { ...base, operation: 'read_file', path: 'notes.txt' },
+    { ...base, operation: 'write_file', path: 'written.txt', content: 'beta\n' },
+    { ...base, operation: 'edit_file', path: 'notes.txt', edits: [{ oldText: 'inside', newText: 'edited' }] },
+    { ...base, operation: 'list_files', path: '.', maxResults: 10 },
+    { ...base, operation: 'search_text', query: 'inside', maxResults: 10 },
+  ] as WorkspaceToolRequest[];
+
+  /** The descriptor cannot be opened, as when the process has none left. */
+  const unavailable = t.mock.method(WorkspaceRootAccess, 'open', async () => {
+    throw new WorkspaceRootAccessError('Selected project root access is unavailable');
+  });
+  for (const request of requests) await assert.rejects(tools.execute(request), refused, request.operation);
+  unavailable.mock.restore();
+  assert.deepEqual(await readdir(root), ['notes.txt']);
+  assert.equal(await readFile(join(root, 'notes.txt'), 'utf8'), 'inside\n');
+
+  /** The path is a link to another folder. */
+  await rm(root, { recursive: true });
+  await symlink(elsewhere, root);
+  for (const request of requests) await assert.rejects(tools.execute(request), refused, request.operation);
+  assert.deepEqual(await readdir(elsewhere), ['notes.txt']);
+  assert.equal(await readFile(join(elsewhere, 'notes.txt'), 'utf8'), 'elsewhere\n');
+
+  /** Nothing is at the path. */
+  await rm(root);
+  for (const request of requests) await assert.rejects(tools.execute(request), refused, request.operation);
+
+  /** A folder the operator puts back at the path is served again. */
+  await mkdir(root);
+  await writeFile(join(root, 'notes.txt'), 'inside again\n');
+  const read = await tools.execute(requests[0]!);
+  assert.equal('content' in read && read.content, 'inside again');
+});
+
+test('a root this host cannot hold is reported and served by path', async (t) => {
+  const { root } = await pathnameRoot(t);
+  await writeFile(join(root, 'notes.txt'), 'inside\n');
+  const unavailable = t.mock.method(WorkspaceRootAccess, 'open', async () => {
+    throw new WorkspaceRootAccessError('Selected project root access is unavailable');
+  });
+  const tools = await pathnameTools(root);
+  unavailable.mock.restore();
+  const holds = countHolds(t);
+
+  assert.deepEqual(tools.unheldWorkspaces, ['primary']);
+  const read = await tools.execute({ ...base, operation: 'read_file', path: 'notes.txt' });
+  assert.equal('content' in read && read.content, 'inside');
+  assert.equal(holds.count, 0);
+});
+
+test('a pathname-only root serves only its own files while its entries are renamed', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('Roots are held by descriptor on POSIX hosts only');
+    return;
+  }
+  const { parent, root } = await pathnameRoot(t);
+  const outside = join(parent, 'outside');
+  await mkdir(join(root, 'folder'));
+  await mkdir(outside);
+  await writeFile(join(root, 'folder', 'note.txt'), 'inside\n');
+  await writeFile(join(outside, 'note.txt'), 'outside\n');
+  const tools = await pathnameTools(root);
+  /** Renames entries of the root between a directory and a link while requests run. */
+  const renamer = new Worker(
+    `const { renameSync, symlinkSync } = require('node:fs');
+     const { join } = require('node:path');
+     const { root, outside } = require('node:worker_threads').workerData;
+     const [live, real, link] = ['folder', 'folder.real', 'folder.link'].map((name) => join(root, name));
+     const move = (from, to) => { try { renameSync(from, to); } catch {} };
+     symlinkSync(outside, link);
+     for (;;) { move(live, real); move(link, live); move(live, link); move(real, live); }`,
+    { eval: true, workerData: { root, outside } },
+  );
+
+  try {
+    const until = Date.now() + 2_000;
+    while (Date.now() < until) {
+      const read = await tools
+        .execute({ ...base, operation: 'read_file', path: 'folder/note.txt' })
+        .catch(() => undefined);
+      assert.doesNotMatch(JSON.stringify(read ?? null), /outside/);
+      await tools
+        .execute({ ...base, operation: 'write_file', path: 'folder/written.txt', content: 'written\n' })
+        .catch(() => undefined);
+    }
+  } finally {
+    /** Before the folder is removed, also when an assertion fails. */
+    await renamer.terminate();
+  }
+  assert.deepEqual(await readdir(outside), ['note.txt']);
+  assert.equal(await readFile(join(outside, 'note.txt'), 'utf8'), 'outside\n');
+});

@@ -94,7 +94,8 @@ try {
     if (cause === 'early-deadline') assert.ok(performance.now() < now + 10_000, 'timer settled before the monotonic deadline');
     assert.equal(readSettled, false, 'real descriptor read remained pending');
     assert.ok(fs.fstatSync(physicalFd).isFile(), 'Node still owns the physical descriptor');
-    assert.equal(closing.length, held === 'true' ? 2 : 1, 'file and held-root closes initiated');
+    // A root registered by path alone is held for the request as well, wherever a root can be held.
+    assert.equal(closing.length, 2, 'file and held-root closes initiated');
     assert.deepEqual(getEventListeners(controller.signal, 'abort'), []);
     console.log(JSON.stringify({ cause, held: held === 'true', settledBeforeDrain: true, readSettled, elapsedMs: Date.now() - wallStart }));
 } finally {

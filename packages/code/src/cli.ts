@@ -967,6 +967,11 @@ async function run(
         importer: workspaceImporter,
       })
     : undefined;
+  if (localWorkspaceTools?.unheldWorkspaces.length) {
+    process.stderr.write(
+      `librechat-code: this host cannot hold ${localWorkspaceTools.unheldWorkspaces.join(', ')} by descriptor; file tools check its paths by name\n`,
+    );
+  }
   let workspaceTools: WorkspaceToolExecutor | undefined = localWorkspaceTools;
   if (allowWorkspaceCommands && !canonicalWorkerDirectory) {
     throw new Error('Workspace commands require a registered directory');

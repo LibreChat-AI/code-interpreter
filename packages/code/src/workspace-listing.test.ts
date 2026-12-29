@@ -29,8 +29,10 @@ const skippedPaths = Array.from(
 function candidateSource(t: TestContext, paths: string[], onScan?: (scan: number) => void) {
   let scans = 0;
   let cappedScans = 0;
-  t.mock.method(childProcess, 'spawn', (command: string, args: string[]) => {
-    assert.equal(command, 'rg');
+  t.mock.method(childProcess, 'spawn', (command: string, launched: string[]) => {
+    /** A root this host can hold starts rg through its bootstrap, in the held directory. */
+    const args = command === 'rg' ? launched : launched.slice(launched.indexOf('rg') + 1);
+    assert.ok(command === 'rg' || launched.includes('rg'));
     assert.ok(args.includes('--no-follow'));
     assert.ok(args.includes('--null'));
     assert.ok(args.includes('--sort'));
