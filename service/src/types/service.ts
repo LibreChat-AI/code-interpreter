@@ -289,7 +289,8 @@ export type RuntimeSessionMode = 'stateless' | 'affinity' | 'strict';
 export type RuntimeSessionExemption = 'programmatic';
 
 export type JobData = {
-  code: string;
+  /** Only on jobs queued by an earlier version. The run's text is in `payload`. */
+  code?: string;
   userId: string;
   apiKeyId: string;
   principalSource?: string;
