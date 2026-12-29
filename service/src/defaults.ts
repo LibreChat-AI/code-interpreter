@@ -70,7 +70,9 @@ export function checkDefaults(options: {
     if (environment[REFUSE_PUBLIC_SECRETS_ENV] === 'true') {
       throw new PublicDefaultsError(`${message}. Set your own values, or unset ${REFUSE_PUBLIC_SECRETS_ENV}.`);
     }
-    warn(`${message}. Set your own values: a later release refuses to start with these. ${REFUSE_PUBLIC_SECRETS_ENV}=true refuses now.`);
+    // A later release refuses these outside local mode only. A service that is not told the mode says so.
+    const later = environment.LOCAL_MODE === 'true' ? '' : ': a later release refuses to start with these unless LOCAL_MODE=true';
+    warn(`${message}. Set your own values${later}. ${REFUSE_PUBLIC_SECRETS_ENV}=true refuses now.`);
   }
   if (environment.REDIS_TLS === 'true' && environment[REDIS_TLS_VERIFY_ENV] !== 'true') {
     warn(`REDIS_TLS is on without checking the server's certificate. ${REDIS_TLS_VERIFY_ENV}=true checks it; a later release checks it unless told otherwise.`);

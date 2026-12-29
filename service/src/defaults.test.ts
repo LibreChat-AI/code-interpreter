@@ -36,7 +36,14 @@ test('every published value is named by its variable, and no value is printed', 
     expect(warning).toContain(name);
     expect(warning).not.toContain(value);
   }
-  expect(warning).toContain('a later release refuses to start');
+  expect(warning).toContain('a later release refuses to start with these unless LOCAL_MODE=true');
+
+  // Local mode is not part of that later default, so the line does not announce it there.
+  const [local, ...others] = notices({ ...published, LOCAL_MODE: 'true' });
+  expect(others).toEqual([]);
+  expect(local).toContain(Object.keys(published)[0]);
+  expect(local).not.toContain('later release');
+  expect(local).toContain('CODEAPI_REFUSE_PUBLIC_SECRETS=true refuses now');
 });
 
 test('a service with its own values starts without a notice', () => {
