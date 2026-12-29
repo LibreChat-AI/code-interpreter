@@ -22,7 +22,7 @@ import {
 } from '../../../packages/code/src/protocol';
 import { BridgePairingError, RedisBridgePairingStore } from './pairing';
 import { BridgeStoreError, RedisBridgeStore } from './store';
-import { aboveLimit, knownFields, RESULT_TOO_LARGE_CODE, tooLarge } from './settlement';
+import { aboveLimit, knownFields, tooLarge } from './settlement';
 import { splitCheckpointSettlement } from './checkpoint';
 import { parseCheckpointProofRequest } from './checkpoint-proof';
 
@@ -129,10 +129,6 @@ function sendStoreError(error: BridgeStoreError, res: Response): void {
         ? 503
         : 409;
   res.status(status).json({ error: error.message, code: error.code });
-}
-
-function sendTooLarge(res: Response): void {
-  res.status(413).json({ error: 'Bridge settlement is above the size limit', code: RESULT_TOO_LARGE_CODE });
 }
 
 function isSettlement(value: unknown): value is CodeBridgeSettlement {
@@ -963,13 +959,10 @@ router.post(
     }
     // Do not forward candidates until the vote CAS can revalidate the paired credential.
     const answer = knownFields(splitCheckpointSettlement(body).settlement);
-    const oversize = aboveLimit(answer, resultMaxBytes);
-    if (oversize && !req.path.endsWith('/settle')) {
-      sendTooLarge(res);
-      return;
-    }
-    // The run fails for its caller now; nothing of the answer itself is stored.
-    const settlement = oversize ? tooLarge(answer) : answer;
+    // An answer above the limit is not kept: the run fails for its caller, and
+    // the worker is answered as for any other outcome this API now holds, so
+    // it neither repeats the answer nor treats its workspace as unconfirmed.
+    const settlement = aboveLimit(answer, resultMaxBytes) ? tooLarge(answer) : answer;
     try {
       const settlementController = new AbortController();
       const abortSettlement = (): void => settlementController.abort();
@@ -994,15 +987,12 @@ router.post(
           req.path.endsWith('/quarantine'),
           undefined, res.locals.bridgeWorkerAuthorization,
         );
-        if (settlementController.signal.aborted) return;
-        if (oversize) {
-          sendTooLarge(res);
-          return;
+        if (!settlementController.signal.aborted) {
+          res.json({
+            protocolVersion: BRIDGE_PROTOCOL_VERSION,
+            accepted: true,
+          });
         }
-        res.json({
-          protocolVersion: BRIDGE_PROTOCOL_VERSION,
-          accepted: true,
-        });
       } finally {
         req.off('aborted', abortSettlement);
         res.off('close', abortSettlement);

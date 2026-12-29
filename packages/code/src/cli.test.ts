@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -635,6 +635,64 @@ test('CLI host-only enterprise configuration sends App JWTs to GHES, never GitHu
   assert.equal(result.status, 1, result.stderr);
   assert.match(result.stderr, /GITHUB_REQUEST:https:\/\/github\.example\.test\/api\/v3\/app/);
   assert.doesNotMatch(result.stderr, /GITHUB_REQUEST:https:\/\/api\.github\.com/);
+});
+
+test('CLI remembers the repository of a folder and holds back another until it is accepted', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'cli-github-binding-')));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const home = join(directory, 'home');
+  const work = join(directory, 'work');
+  const privateKeyPath = join(directory, 'app.pem');
+  const preload = join(directory, 'fetch.mjs');
+  await mkdir(home, { mode: 0o700 });
+  await mkdir(work);
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  await writeFile(privateKeyPath, privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+  // The worker stops at its first request, after it has bound its folders.
+  await writeFile(preload, `
+    globalThis.fetch = async () => { throw new Error('test stopped before network delivery'); };
+  `);
+  const git = (...args: string[]) => spawnSync('git', ['-C', work, ...args], { encoding: 'utf8' });
+  assert.equal(git('init', '-q').status, 0);
+  assert.equal(git('remote', 'add', 'origin', 'https://github.com/owner/app.git').status, 0);
+  const start = (accept?: string) => spawnSync(process.execPath, [
+    '--import', preload, fileURLToPath(new URL('./cli.js', import.meta.url)),
+  ], {
+    encoding: 'utf8', timeout: 10000,
+    env: {
+      ...process.env,
+      HOME: home,
+      LIBRECHAT_CODE_URL: 'http://127.0.0.1:1/v1',
+      LIBRECHAT_CODE_WORKER_TOKEN: 'worker-secret',
+      LIBRECHAT_CODE_WORKER_ID: 'engineering-vm',
+      LIBRECHAT_CODE_WORKER_DIR: work,
+      LIBRECHAT_CODE_ALLOW_WORKSPACE_COMMANDS: 'true',
+      LIBRECHAT_CODE_GITHUB_TOKEN: undefined,
+      LIBRECHAT_CODE_GITHUB_APP_ID: '123',
+      LIBRECHAT_CODE_GITHUB_INSTALLATION_ID: undefined,
+      LIBRECHAT_CODE_GITHUB_PRIVATE_KEY_FILE: privateKeyPath,
+      LIBRECHAT_CODE_GITHUB_HOST: undefined,
+      LIBRECHAT_CODE_GITHUB_API_URL: undefined,
+      LIBRECHAT_CODE_GITHUB_ACCEPT_REPOSITORY: accept,
+    },
+  }).stderr;
+
+  assert.match(start(), /GitHub: this worker has not remembered a repository for its folders yet/);
+  assert.doesNotMatch(start(), /GitHub: /);
+
+  assert.equal(git('remote', 'set-url', 'origin', 'https://user:secret@github.com/other/secrets.git').status, 0);
+  const changed = start();
+  assert.ok(changed.includes(
+    `GitHub: ${work} now has origin other/secrets. This worker first saw owner/app there. ` +
+      'Commands in this folder get no GitHub token until you accept the change: ' +
+      `start once with --github-accept-repository '${work}=other/secrets'`,
+  ), changed);
+  assert.doesNotMatch(changed, /secret@/);
+  assert.match(start(`${work}=owner/else`), /names owner\/else for .* but its origin names other\/secrets\. Nothing was accepted\./);
+  assert.ok(start(`${work}=other/secrets`).includes(`GitHub: ${work} is now bound to other/secrets.`));
+  assert.doesNotMatch(start(`${work}=other/secrets`), /GitHub: /);
 });
 
 test('lc-code starts on a supported Node, and otherwise on Bun without project configuration', {

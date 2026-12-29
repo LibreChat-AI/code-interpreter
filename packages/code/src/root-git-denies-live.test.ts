@@ -193,38 +193,49 @@ test('real SRT keeps a non-lane root\'s .git directory in place', {
   assert.equal(await git(root, 'log', '-1', '--format=%s'), 'work');
 });
 
-test('real SRT keeps a repository in place that the host creates after the sandbox started', {
+test('real SRT gives no write access through a .git that is a symbolic link', {
   skip: process.env.LIBRECHAT_CODE_LIVE_SRT_TESTS !== '1' || process.platform !== 'linux',
   timeout: 90_000,
 }, async (t) => {
-  const base = await realpath(await mkdtemp(join(tmpdir(), 'git-late-')));
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'git-link-')));
   t.after(() => rm(base, { recursive: true, force: true }));
   const root = join(base, 'folder');
+  const outside = join(base, 'outside');
   await mkdir(root);
-  const sandbox = new NativeSrtWorkspaceCommandSandbox({
-    workspaceRoot: root,
-    commandPolicy: resolveNativeSrtCommandPolicy('trusted-vm'),
-    environment: { PATH: process.env.PATH, LANG: 'C.UTF-8' },
-  });
-  t.after(() => sandbox.close());
-  const run = (command: string) =>
-    sandbox.execute({
-      protocolVersion: 1,
-      operation: 'execute_command',
-      workspaceId: 'root',
-      command,
-      timeoutMs: 30_000,
-      maxOutputBytes: 16_384,
+  await mkdir(outside);
+  const start = () => {
+    const sandbox = new NativeSrtWorkspaceCommandSandbox({
+      workspaceRoot: root,
+      commandPolicy: resolveNativeSrtCommandPolicy('trusted-vm'),
+      environment: { PATH: process.env.PATH, LANG: 'C.UTF-8' },
     });
-  assert.equal((await run('printf first > first.txt')).exitCode, 0);
+    t.after(() => sandbox.close());
+    return {
+      sandbox,
+      run: (command: string) =>
+        sandbox.execute({
+          protocolVersion: 1,
+          operation: 'execute_command',
+          workspaceId: 'root',
+          command,
+          timeoutMs: 30_000,
+          maxOutputBytes: 16_384,
+        }),
+    };
+  };
 
-  await git(root, 'init', '-q', '-b', 'main');
-  const moved = await run('mv .git .git-aside');
-  assert.notEqual(moved.exitCode, 0, 'expected moving the new .git aside to be refused');
-  assert.equal((await run('printf second > second.txt')).exitCode, 0);
+  // A command makes the link while the worker runs.
+  const first = start();
+  assert.equal((await first.run('ln -s ../outside .git')).exitCode, 0);
+  await first.run('printf planted > .git/planted');
+  assert.equal(await exists(join(outside, 'planted')), false);
+  await first.sandbox.close();
 
-  await sandbox.close();
-  assert.equal(await exists(join(root, '.git-aside')), false);
+  // The link is there when the next worker starts.
+  const second = start();
+  await second.run('printf planted > .git/planted');
+  assert.equal(await exists(join(outside, 'planted')), false);
+  assert.equal((await second.run('printf ok > inside.txt')).exitCode, 0);
 });
 
 test('real SRT keeps a non-lane root\'s .git file as it is', {

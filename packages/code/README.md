@@ -429,10 +429,33 @@ librechat-code run --worker-dir /path/to/project --allow-workspace-commands
 The private key must be an owner-only regular file outside the workspace. It is
 read only by the trusted worker, which mints and refreshes short-lived
 installation tokens. At startup, the worker binds each explicitly admitted
-workspace root to its Git repository. Commands in those independent roots can
-use simultaneous installations on personal accounts and organizations without
-being restarted or reconfigured, while a command cannot gain access by changing
-its workspace's remote URL. Tokens are scoped and cached per repository.
+workspace root to its Git repository and remembers that binding in its own
+state folder. Commands in those independent roots can use simultaneous
+installations on personal accounts and organizations without being restarted
+or reconfigured. Tokens are scoped and cached per repository.
+
+If a folder's `origin` later names another repository, commands there get no
+GitHub token until you accept that repository once, by name:
+
+```bash
+librechat-code run --github-accept-repository '/path/to/project=owner/new'
+```
+
+`LIBRECHAT_CODE_GITHUB_ACCEPT_REPOSITORY` takes the same value. The worker
+prints the finished option when it starts. A value that names another
+repository than `origin` does accepts nothing, so one left in a service's
+settings does not accept a later change. A folder that had no GitHub `origin`
+when the worker first saw it is remembered that way, and a repository that
+appears there needs the same yes. On another host than github.com the name
+carries the host, as in `git.example.com/owner/new`.
+
+The binding is a file next to the worker's identity file, which sandboxed
+commands can neither read nor write. If it is missing or cannot be read, the
+worker binds each folder anew and says so in one line. Whatever can write the
+worker's own files can change it, such as a command that is not confined to
+its folder, so this rule protects a worker whose commands are sandboxed. With
+`--github-repository-routing checkout` each command follows its own checkout
+and nothing is remembered.
 
 For trusted VMs that intentionally work in multiple Git checkouts beneath one
 admitted root, opt in to `--github-repository-routing checkout` (or

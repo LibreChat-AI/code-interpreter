@@ -21,6 +21,7 @@ import type { WorkerProfile } from './worker-profile.js';
 import { discoverProjects } from './projects.js';
 import { loadProjectRoots, projectRootArguments } from './project-roots.js';
 import { workerPath } from './service.js';
+import { acceptedRepositoryValues, bindRememberedRepositories } from './github-binding.js';
 import {
     loadCodeEnvironment,
     assertEnvironmentDefinitionsOutsideRoots,
@@ -948,7 +949,7 @@ async function run(
     `${createHash('sha256').update(JSON.stringify([codeApiUrl, workerId, root])).digest('hex')}.json`);
   // Keep an admission boundary even when trusted-VM checkout routing uses a
   // nested repository's remote for the current command.
-  const admittedGitHubRepositories = github.provider && github.repositoryRouting
+  const originRepositories = github.provider && github.repositoryRouting
     ? new Map(
         await Promise.all(
           roots.map(async root => [
@@ -958,6 +959,23 @@ async function run(
         ),
       )
     : undefined;
+  // A folder keeps the repository this worker first saw there. With checkout
+  // routing each command follows its own checkout, so nothing is remembered.
+  const repositoryState = join(
+    dirname(identityPath ?? defaultBridgeIdentityPath(workerId)),
+    'github-repositories',
+    `${createHash('sha256').update(JSON.stringify([codeApiUrl, workerId, github.host])).digest('hex')}.json`,
+  );
+  const remembered = originRepositories && !github.checkoutRouting
+    ? await bindRememberedRepositories({
+        path: repositoryState,
+        host: github.host,
+        current: originRepositories,
+        accepted: acceptedRepositoryValues(args, process.env),
+      })
+    : undefined;
+  for (const notice of remembered?.notices ?? []) process.stderr.write(`librechat-code: ${notice}\n`);
+  const admittedGitHubRepositories = remembered?.repositories ?? originRepositories;
   const repositoriesByWorkspace = admittedGitHubRepositories
     ? new Map(
         roots.map((root) => [
@@ -1220,6 +1238,7 @@ async function run(
     protectedPaths: [
       identityPath,
       savedProfile?.path,
+      remembered?.directory,
       ...setupProtectedPaths,
       ...(environments.some(environment => environment.definition.setup?.reuse) ? [preparationDirectory] : []),
       ...snapshotStores.map(store => store.store),

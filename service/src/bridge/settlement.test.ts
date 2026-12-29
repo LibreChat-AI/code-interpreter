@@ -7,7 +7,7 @@ import RedisMock from 'ioredis-mock';
 import type Redis from 'ioredis';
 
 import { BRIDGE_PROTOCOL_VERSION } from '../../../packages/code/src/protocol';
-import { knownFields, RESULT_TOO_LARGE, RESULT_TOO_LARGE_CODE } from './settlement';
+import { knownFields, RESULT_TOO_LARGE } from './settlement';
 import { RedisBridgePairingStore } from './pairing';
 import { createBridgeRouter } from './router';
 import { RedisBridgeStore } from './store';
@@ -186,8 +186,10 @@ describe('what the bridge keeps of a worker\'s answer', () => {
       `${run.url}/assignments/${run.assignment.assignmentId}/settle`,
       fulfilled(run.assignment, { result: { ...result, run: { stdout: 'x'.repeat(100_000) } } }),
     );
-    expect(response.status).toBe(413);
-    expect(await response.json()).toMatchObject({ code: RESULT_TOO_LARGE_CODE });
+    // The worker is answered as for any outcome this API holds, so a released
+    // worker goes on to its next run instead of treating its workspace as unconfirmed.
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ protocolVersion: BRIDGE_PROTOCOL_VERSION, accepted: true });
     expect(await run.completion).toMatchObject({ status: 'rejected', error: RESULT_TOO_LARGE });
     expect((await run.stored())?.length).toBeLessThan(1024);
   });
@@ -196,10 +198,11 @@ describe('what the bridge keeps of a worker\'s answer', () => {
     const run = await leased(64 * 1024);
     const body = fulfilled(run.assignment, { result: { ...result, run: { stdout: 'x'.repeat(100_000) } } });
     const path = `${run.url}/assignments/${run.assignment.assignmentId}/settle`;
-    expect((await post(path, body)).status).toBe(413);
+    expect((await post(path, body)).status).toBe(200);
     const again = await post(path, body);
-    expect(again.status).toBe(413);
-    expect(await again.json()).toMatchObject({ code: RESULT_TOO_LARGE_CODE });
+    expect(again.status).toBe(200);
+    expect(await again.json()).toEqual({ protocolVersion: BRIDGE_PROTOCOL_VERSION, accepted: true });
+    expect((await run.stored())?.length).toBeLessThan(1024);
   });
 
   test('the limit counts what would be kept', async () => {
@@ -222,17 +225,17 @@ describe('what the bridge keeps of a worker\'s answer', () => {
     expect((await run.stored())?.length).toBeGreaterThan(100_000);
   });
 
-  test('ownership reports above the limit are refused without a change', async () => {
-    const run = await leased(64 * 1024);
-    for (const operation of ['quarantine', 'workspace-cleanup']) {
-      const response = await post(
-        `${run.url}/assignments/${run.assignment.assignmentId}/${operation}`,
-        fulfilled(run.assignment, { result: { ...result, run: { stdout: 'x'.repeat(100_000) } } }),
-      );
-      expect(response.status).toBe(413);
-    }
-    expect(await run.stored()).toBeNull();
-  });
+  for (const operation of ['quarantine', 'workspace-cleanup']) {
+    test(`an answer above the limit is not kept when it comes with a ${operation} report`, async () => {
+      const run = await leased(64 * 1024);
+      const report = (answer: Record<string, unknown>) =>
+        post(`${run.url}/assignments/${run.assignment.assignmentId}/${operation}`, answer);
+      const large = await report(fulfilled(run.assignment, { result: { ...result, run: { stdout: 'x'.repeat(100_000) } } }));
+      expect((await run.stored())?.length ?? 0).toBeLessThan(1024);
+      // The report itself is handled as with an answer of ordinary size.
+      expect(large.status).not.toBe(413);
+    });
+  }
 
   test('a registration is read up to its own size', async () => {
     const run = await leased();

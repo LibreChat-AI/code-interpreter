@@ -1,9 +1,9 @@
 import type { BridgeSettlement } from '../../../packages/code/src/protocol';
 
 /** The `error` of a run whose answer was above the size limit. */
-export const RESULT_TOO_LARGE = 'The worker\'s answer is larger than this Code API accepts';
-/** The `code` a worker gets for an answer above the size limit. */
-export const RESULT_TOO_LARGE_CODE = 'RESULT_TOO_LARGE';
+export const RESULT_TOO_LARGE =
+  'The run ended on the worker, but its answer is larger than this Code API accepts and was not kept. ' +
+  'Changes it made may be in place.';
 
 const SHARED = ['protocolVersion', 'generation', 'leaseToken', 'incarnationId', 'status'];
 const FULFILLED = new Set([...SHARED, 'result', 'resources']);
