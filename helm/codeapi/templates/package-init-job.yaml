@@ -53,6 +53,24 @@ spec:
               value: {{ .Values.workerSandbox.packages.initJob.bashPackageVersion | quote }}
             - name: FORCE_REBUILD
               value: {{ .Values.workerSandbox.packages.initJob.forceRebuild | quote }}
+            {{- with .Values.workerSandbox.packages.initJob.checksums }}
+            {{- if .python }}
+            - name: PYTHON_SHA256
+              value: {{ .python | quote }}
+            {{- end }}
+            {{- if .node }}
+            - name: NODE_SHA256
+              value: {{ .node | quote }}
+            {{- end }}
+            {{- if .bun }}
+            - name: BUN_SHA256
+              value: {{ .bun | quote }}
+            {{- end }}
+            {{- if .required }}
+            - name: REQUIRE_RUNTIME_CHECKSUMS
+              value: "true"
+            {{- end }}
+            {{- end }}
           volumeMounts:
             - name: packages
               mountPath: /pkgs

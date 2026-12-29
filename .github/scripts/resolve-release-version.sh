@@ -106,6 +106,16 @@ elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
   VERSION="$INPUT_VERSION"
 else
   VERSION="$REF_NAME"
+  # A pushed tag is held to the rule a dispatch is held to: it releases a
+  # commit that main contains.
+  if ! git fetch --quiet origin refs/heads/main; then
+    echo "::error::Could not resolve the current main branch tip"
+    exit 1
+  fi
+  if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+    echo "::error::Release tags must point at a commit on main; '$REF_NAME' does not"
+    exit 1
+  fi
 fi
 
 if [ "$SKIP" = "true" ]; then

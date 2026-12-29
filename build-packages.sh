@@ -31,6 +31,22 @@ NODE_VERSION="${NODE_VERSION:-24.22.1}"
 BUN_VERSION="${BUN_VERSION:-1.4.4}"
 PACKAGES_DIR="./data/pkgs"
 JS_PACKAGE_MANIFEST="${JS_PACKAGE_MANIFEST:-${SCRIPT_DIR}/javascript-packages.txt}"
+RUNTIME_CHECKSUMS="${RUNTIME_CHECKSUMS:-${SCRIPT_DIR}/docker/runtime-checksums.txt}"
+
+# Prints the command that checks a downloaded runtime archive inside the build
+# container against docker/runtime-checksums.txt, before it is unpacked.
+#   $1  name of the archive in the list    $2  the downloaded file
+checksum_step() {
+    local expected=""
+    if [ -f "$RUNTIME_CHECKSUMS" ]; then
+        expected=$(awk -v name="$1" '$1 !~ /^#/ && $2 == name { print $1; exit }' "$RUNTIME_CHECKSUMS")
+    fi
+    if [ -z "$expected" ]; then
+        echo "echo 'WARNING: No SHA-256 is known for $1; it is unpacked unchecked.'"
+    else
+        echo "echo '${expected}  $2' | sha256sum -c -"
+    fi
+}
 
 load_js_packages() {
     if [ ! -f "$JS_PACKAGE_MANIFEST" ]; then
@@ -110,6 +126,7 @@ install_python() {
         rm -f ${pkg_dest}/.package-installed
         cd /tmp
         wget -q https://www.python.org/ftp/python/${PYTHON_VERSION}/Python-${PYTHON_VERSION}.tar.xz
+        $(checksum_step "Python-${PYTHON_VERSION}.tar.xz" "Python-${PYTHON_VERSION}.tar.xz")
         tar xf Python-${PYTHON_VERSION}.tar.xz
         cd Python-${PYTHON_VERSION}
         ./configure --prefix=${pkg_dest} --enable-optimizations 2>/dev/null
@@ -254,6 +271,7 @@ install_node() {
         rm -f ${pkg_dest}/.package-installed
         cd /tmp
         curl -fsSL -o node.tar.xz https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz
+        $(checksum_step "node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" node.tar.xz)
         tar -xJf node.tar.xz --strip-components=1 -C ${pkg_dest}
         rm -f node.tar.xz
     "
@@ -361,6 +379,7 @@ install_bun() {
         rm -f ${pkg_dest}/.package-installed
         cd /tmp
         curl -fsSL -o bun.zip https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-${BUN_ARCH}.zip
+        $(checksum_step "bun-v${BUN_VERSION}-linux-${BUN_ARCH}.zip" bun.zip)
         unzip -o bun.zip
         mv bun-linux-${BUN_ARCH}/bun ${pkg_dest}/bun
         chmod +x ${pkg_dest}/bun
