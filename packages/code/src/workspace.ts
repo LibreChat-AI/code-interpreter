@@ -952,16 +952,21 @@ function assertWithinWriteLimit(content: Buffer): void {
   }
 }
 
-function classifyWritePathValidationError(error: unknown): WorkspaceToolError {
+/** A refusal that reads the same in every step of a write; `undefined` leaves the failure to that step. */
+function pathRefusal(error: unknown): WorkspaceToolError | undefined {
   if (error instanceof WorkspaceToolError) return error;
   if (error instanceof WorkspaceGitMetadataError) return gitMetadataError();
+  if (error instanceof WorkspaceRootEscapeError) {
+    return new WorkspaceToolError('Invalid workspace path', 'INVALID_PATH');
+  }
+  return undefined;
+}
+
+function classifyWritePathValidationError(error: unknown): WorkspaceToolError {
+  const refusal = pathRefusal(error);
+  if (refusal) return refusal;
   const code = (error as NodeJS.ErrnoException).code;
-  if (
-    error instanceof WorkspaceRootEscapeError ||
-    code === 'ENOENT' ||
-    code === 'ENOTDIR' ||
-    code === 'ELOOP'
-  ) {
+  if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP') {
     return new WorkspaceToolError('Invalid workspace path', 'INVALID_PATH');
   }
   return new WorkspaceToolError(
@@ -1045,8 +1050,8 @@ async function commitVerifiedEdit(
     await rename(temporary, installTarget);
     await confirmInstalledMutation(root, installTarget, staged);
   } catch (error) {
-    if (error instanceof WorkspaceToolError) throw error;
-    if (error instanceof WorkspaceGitMetadataError) throw gitMetadataError();
+    const refusal = pathRefusal(error);
+    if (refusal) throw refusal;
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== 'ENOENT' && code !== 'ENOTDIR' && code !== 'ELOOP') {
       throw new WorkspaceToolError(
@@ -1242,8 +1247,8 @@ async function atomicWriteConfinedFile(
     await confirmInstalledMutation(root, installTarget, staged);
     return { created: existing == null };
   } catch (error) {
-    if (error instanceof WorkspaceToolError) throw error;
-    if (error instanceof WorkspaceGitMetadataError) throw gitMetadataError();
+    const refusal = pathRefusal(error);
+    if (refusal) throw refusal;
     throw new WorkspaceToolError(
       'Workspace storage is unavailable',
       'WRITE_UNAVAILABLE',
@@ -1581,8 +1586,8 @@ async function installImportedFile(
     await confirmInstalledImport(root, installTarget, stagedIdentity);
     return { created: target.state === 'missing' };
   } catch (error) {
-    if (error instanceof WorkspaceToolError) throw error;
-    if (error instanceof WorkspaceGitMetadataError) throw gitMetadataError();
+    const refusal = pathRefusal(error);
+    if (refusal) throw refusal;
     throw new WorkspaceToolError('Workspace storage is unavailable', 'WRITE_UNAVAILABLE');
   } finally {
     await handle?.close().catch(() => undefined);
