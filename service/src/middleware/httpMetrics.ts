@@ -16,11 +16,10 @@ function expressRouteLabel(req: Request): string {
 const PARAMETER = /:[A-Za-z0-9_]+/g;
 
 /**
- * The `path` label. The caller decides which route answers, never the text of
- * the label. The request path is not bounded (a made-up path, a worker id or
- * another letter case each start a series that lives as long as the process,
- * and a request needs no credential to be counted), so a matched route gives
- * its pattern with every parameter as `#id` and anything else gives `unmatched`.
+ * The label is the pattern of the route that answered, with every parameter as
+ * `#id`, or `unmatched`. The mount path in front of it is request text
+ * (`req.baseUrl`): a router mounted on a path with a parameter would put that
+ * parameter's text into the label, so mount paths carry none.
  */
 export function httpMetricPath(req: Request, res: Response): string {
   const override = res.locals?.codeapiMetricPath;
