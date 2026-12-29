@@ -185,10 +185,19 @@ router.post('/exec', executionLimiter, async (req: t.AuthenticatedRequest, res) 
   }
 
   const body = req.body as t.RequestBody;
-  const { user_id, lang: rawLang, code, files } = body;
+  const { user_id, files } = body;
+  // What the caller sent, whatever the declared types say.
+  const rawLang: unknown = body.lang;
+  const code: unknown = body.code;
+  if (rawLang == null) {
+    return res.status(400).json({ error: 'Missing required field: lang' });
+  }
   const language = resolveLanguage(rawLang);
   if (language == null) {
-    return res.status(400).json({ error: `Unsupported language: ${rawLang}` });
+    return res.status(400).json({ error: `Unsupported language: ${String(rawLang)}` });
+  }
+  if (typeof code !== 'string') {
+    return res.status(400).json({ error: 'Missing required field: code' });
   }
 
   // An omitted cap keeps the worker's existing language-specific default.

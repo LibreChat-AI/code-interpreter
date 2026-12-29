@@ -11,12 +11,14 @@
  * - Scale this independently based on HTTP traffic
  * - Jobs are processed by Worker pods (worker-server.ts)
  */
-import express, { json, Router } from 'express';
+import express, { Router } from 'express';
 import { startApiServer, gracefulShutdown, checkFileServerStoreMismatch } from './lifecycle';
 import { createHealthHandler } from './health';
 import { apiKeyAuth } from './middleware/auth';
 import { requestErrorLogger, requestNotFoundLogger } from './middleware/request-error-logger';
 import { localAuth } from './auth/local';
+import { userFromBody } from './auth/provider';
+import { signedInBody } from './middleware/body';
 import serviceRouter from './service/router';
 import programmaticRouter from './service/programmatic-router';
 import bridgeRouter from './bridge';
@@ -45,8 +47,6 @@ app.use(hostedAppPreviewGateway);
 
 const v1 = Router();
 
-app.use(json({ limit: env.HTTP_JSON_LIMIT }));
-
 app.get('/metrics', metricsHandler);
 
 app.get('/v1/health', createHealthHandler({
@@ -56,7 +56,11 @@ app.get('/v1/health', createHealthHandler({
 }));
 
 v1.use('/bridge', bridgeRouter);
-v1.use(isLocalMode ? localAuth : apiKeyAuth);
+v1.use(signedInBody(
+  isLocalMode ? localAuth : apiKeyAuth,
+  env.HTTP_JSON_LIMIT,
+  !isLocalMode && userFromBody(),
+));
 
 v1.use(workspaceToolsRouter);
 v1.use('/hosted-apps', hostedAppRouter);

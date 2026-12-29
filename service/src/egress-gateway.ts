@@ -363,7 +363,7 @@ app.get('/health', readiness);
 app.get('/ready', readiness);
 app.get('/metrics', metricsHandler);
 
-app.post('/internal/egress-grants', express.json({ limit: env.HTTP_JSON_LIMIT }), requireConfiguredInternalServiceAuth, async (req, res) => {
+app.post('/internal/egress-grants', requireConfiguredInternalServiceAuth, express.json({ limit: env.HTTP_JSON_LIMIT }), async (req, res) => {
   try {
     const body = req.body as { payload?: unknown; claims?: unknown };
     if (!body || typeof body !== 'object' || !body.payload || !body.claims) {
@@ -417,7 +417,7 @@ async function restoreInternalSandboxResult(args: {
   return args.res.status(200).json({ result: restored });
 }
 
-app.post('/internal/egress-grants/restore-result', express.json({ limit: env.HTTP_JSON_LIMIT }), requireConfiguredInternalServiceAuth, async (req, res) => {
+app.post('/internal/egress-grants/restore-result', requireConfiguredInternalServiceAuth, express.json({ limit: env.HTTP_JSON_LIMIT }), async (req, res) => {
   try {
     const body = req.body as { result?: unknown; egressGrantToken?: string };
     if (!body?.result || typeof body.egressGrantToken !== 'string') {
@@ -433,7 +433,7 @@ app.post('/internal/egress-grants/restore-result', express.json({ limit: env.HTT
   }
 });
 
-app.post('/internal/egress-grants/:grantId/restore-result', express.json({ limit: env.HTTP_JSON_LIMIT }), requireConfiguredInternalServiceAuth, async (req, res) => {
+app.post('/internal/egress-grants/:grantId/restore-result', requireConfiguredInternalServiceAuth, express.json({ limit: env.HTTP_JSON_LIMIT }), async (req, res) => {
   try {
     const body = req.body as { result?: unknown; egressGrantToken?: string };
     if (!body?.result || typeof body.egressGrantToken !== 'string') {
@@ -450,7 +450,7 @@ app.post('/internal/egress-grants/:grantId/restore-result', express.json({ limit
   }
 });
 
-app.post('/internal/egress-grants/revoke', express.json({ limit: env.HTTP_JSON_LIMIT }), requireConfiguredInternalServiceAuth, async (req, res) => {
+app.post('/internal/egress-grants/revoke', requireConfiguredInternalServiceAuth, express.json({ limit: env.HTTP_JSON_LIMIT }), async (req, res) => {
   try {
     const body = req.body as { reason?: unknown; egressGrantToken?: unknown };
     if (typeof body?.egressGrantToken !== 'string') {
@@ -469,7 +469,7 @@ app.post('/internal/egress-grants/revoke', express.json({ limit: env.HTTP_JSON_L
   }
 });
 
-app.post('/internal/egress-grants/:grantId/revoke', express.json({ limit: '16kb' }), requireConfiguredInternalServiceAuth, async (req, res) => {
+app.post('/internal/egress-grants/:grantId/revoke', requireConfiguredInternalServiceAuth, express.json({ limit: '16kb' }), async (req, res) => {
   try {
     const reason = typeof req.body?.reason === 'string' ? req.body.reason : 'completed';
     await revokeEgressLedger(req.params.grantId, reason);

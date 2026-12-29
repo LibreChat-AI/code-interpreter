@@ -14,7 +14,8 @@ export function internalServiceAuthEnabled(): boolean {
   return configuredToken().length > 0;
 }
 
-function constantTimeEquals(actual: string, expected: string): boolean {
+/** Compares two secrets without revealing where they differ. */
+export function constantTimeEquals(actual: string, expected: string): boolean {
   const actualHash = crypto.createHash('sha256').update(actual).digest();
   const expectedHash = crypto.createHash('sha256').update(expected).digest();
   return crypto.timingSafeEqual(actualHash, expectedHash);

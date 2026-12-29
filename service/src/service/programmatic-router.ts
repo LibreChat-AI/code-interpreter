@@ -34,6 +34,7 @@ import {
     createProgrammaticPayload,
     extractPendingFromControlPayload,
     extractPendingFromStdout,
+    toolDefinitionError,
 } from '../preamble';
 import { findBashToolNameCollision } from '../preamble-bash';
 import type { LCTool } from '../preamble';
@@ -581,6 +582,11 @@ async function handleReplayInitial(
     res.status(400).json({
       error: `Too many tools provided (${tools.length}). Maximum is ${MAX_TOOLS_PER_REQUEST}.`,
     });
+    return;
+  }
+  const invalidTool = toolDefinitionError(tools);
+  if (invalidTool != null) {
+    res.status(400).json({ error: invalidTool });
     return;
   }
   if (Array.isArray(files)) {
@@ -1664,6 +1670,10 @@ async function handleBlocking(
     return res.status(400).json({
       error: `Too many tools provided (${tools.length}). Maximum is ${MAX_TOOLS_PER_REQUEST}.`,
     });
+  }
+  const invalidTool = toolDefinitionError(tools);
+  if (invalidTool != null) {
+    return res.status(400).json({ error: invalidTool });
   }
   if (Array.isArray(files)) {
     const collision = files.find(f => isReservedPtcFilename(f.name));

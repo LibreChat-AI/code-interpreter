@@ -1,6 +1,6 @@
 import { timingSafeEqual } from 'crypto';
 
-import { Router } from 'express';
+import { json, Router } from 'express';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import type { BridgeWorkerRegistration } from '../../../packages/code/src/protocol';
 import type { BridgePrincipalType, BridgeWorkerBinding } from './pairing';
@@ -27,6 +27,9 @@ import { parseCheckpointProofRequest } from './checkpoint-proof';
 
 const INCARNATION_ID_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
 const MAX_LEASE_WAIT_MS = 30_000;
+/** Pairing, enrollment, recovery and operator requests are a few fields; so is most of what a worker sends. */
+const CONTROL_BODY_BYTES = 64 * 1024;
+const DEFAULT_WORK_BODY_LIMIT = '50mb';
 const BRIDGE_BINDING_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const PRINCIPAL_TYPES = new Set<BridgePrincipalType>([
   'deployment',
@@ -49,6 +52,8 @@ export interface BridgeRouterOptions {
   maxCommandTimeoutMs?: number;
   /** Offer `import_file`; true only when this Code API can mint its egress grant. */
   workspaceImportFile?: boolean;
+  /** Largest body a worker may send, as Express reads it. */
+  bodyLimit?: string | number;
 }
 
 function sameToken(left: string, right: string): boolean {
@@ -58,6 +63,13 @@ function sameToken(left: string, right: string): boolean {
     leftBuffer.length === rightBuffer.length &&
     timingSafeEqual(leftBuffer, rightBuffer)
   );
+}
+
+/** Whether the headers bound the body to the control size as sent: a stated length, no chunks, no compression. */
+function controlSized(req: Request): boolean {
+  if (req.header('Transfer-Encoding') != null) return false;
+  if ((req.header('Content-Encoding') ?? 'identity').toLowerCase() !== 'identity') return false;
+  return Number(req.header('Content-Length')) <= CONTROL_BODY_BYTES;
 }
 
 function validWorkerId(value: string): boolean {
@@ -162,10 +174,19 @@ export function createBridgeRouter(options: BridgeRouterOptions): Router {
       options.configuredWorkerId !== '' &&
       workerId === options.configuredWorkerId);
 
+  const control = json({ limit: CONTROL_BODY_BYTES });
+  const work = json({ limit: options.bodyLimit ?? DEFAULT_WORK_BODY_LIMIT });
+
   const bearerToken = (req: Request): string =>
     req
       .header('Authorization')
       ?.match(/^Bearer\s+(.+)$/i)?.[1]
+      ?.trim() ?? '';
+
+  const bridgeCredential = (req: Request): string =>
+    req
+      .header('Authorization')
+      ?.match(/^Bridge\s+(.+)$/i)?.[1]
       ?.trim() ?? '';
 
   const adminAuth = (
@@ -208,11 +229,7 @@ export function createBridgeRouter(options: BridgeRouterOptions): Router {
       (isRecord(req.body) && typeof req.body.workerId === 'string'
         ? req.body.workerId
         : '');
-    const credential =
-      req
-        .header('Authorization')
-        ?.match(/^Bridge\s+(.+)$/i)?.[1]
-        ?.trim() ?? '';
+    const credential = bridgeCredential(req);
     const timestamp = req.header('X-LibreChat-Code-Timestamp') ?? '';
     const nonce = req.header('X-LibreChat-Code-Nonce') ?? '';
     const signature = req.header('X-LibreChat-Code-Signature') ?? '';
@@ -250,8 +267,37 @@ export function createBridgeRouter(options: BridgeRouterOptions): Router {
       });
   };
 
-  const workerAuth =
-    options.authMode === 'paired' ? pairedWorkerAuth : staticWorkerAuth;
+  /**
+   * A paired worker signs its body, so the body is read before the proof is
+   * checked. A body above the control size is read only for a credential this
+   * server holds; smaller ones cost one read either way.
+   */
+  const heldCredential: RequestHandler = (req, res, next) => {
+    if (controlSized(req)) {
+      next();
+      return;
+    }
+    const credential = bridgeCredential(req);
+    if (!credential) {
+      res.status(401).json({ error: 'Invalid paired worker authorization' });
+      return;
+    }
+    void options.pairings.holds(credential).then((held) => {
+      if (held) {
+        next();
+        return;
+      }
+      res.status(401).json({
+        error: 'Worker credential is invalid or expired',
+        code: 'CREDENTIAL_INVALID',
+      });
+    }, next);
+  };
+
+  const workerAuth: RequestHandler[] =
+    options.authMode === 'paired'
+      ? [heldCredential, work, pairedWorkerAuth]
+      : [staticWorkerAuth, work];
 
   const browserEnrollmentEnabled = options.authMode === 'paired' &&
     options.pairings.recoveryEnabled && options.allowDynamicWorkers === true &&
@@ -282,7 +328,7 @@ export function createBridgeRouter(options: BridgeRouterOptions): Router {
     });
   });
 
-  router.post('/enrollments', adminAuth, browserEnrollmentAvailable, asyncRoute(async (req, res) => {
+  router.post('/enrollments', adminAuth, browserEnrollmentAvailable, control, asyncRoute(async (req, res) => {
     if (!isBrowserEnrollmentApproval(req.body)) {
       res.status(400).json({ error: 'Invalid browser enrollment approval' });
       return;
@@ -294,7 +340,7 @@ export function createBridgeRouter(options: BridgeRouterOptions): Router {
     }
   }));
 
-  router.post('/enrollments/status', adminAuth, browserEnrollmentAvailable, asyncRoute(async (req, res) => {
+  router.post('/enrollments/status', adminAuth, browserEnrollmentAvailable, control, asyncRoute(async (req, res) => {
     if (!isBrowserEnrollmentStatusRequest(req.body)) {
       res.status(400).json({ error: 'Invalid browser enrollment status request' });
       return;
@@ -306,7 +352,7 @@ export function createBridgeRouter(options: BridgeRouterOptions): Router {
     }
   }));
 
-  router.post('/enrollments/redeem', adminAuth, browserEnrollmentAvailable, asyncRoute(async (req, res) => {
+  router.post('/enrollments/redeem', adminAuth, browserEnrollmentAvailable, control, asyncRoute(async (req, res) => {
     try {
       await options.pairings.limitBrowserEnrollmentPeer(req.socket.remoteAddress ?? '');
       if (!isBrowserEnrollmentRedemption(req.body)) {
@@ -320,7 +366,7 @@ export function createBridgeRouter(options: BridgeRouterOptions): Router {
     }
   }));
 
-  router.post('/pairings', adminAuth, asyncRoute(async (req, res) => {
+  router.post('/pairings', adminAuth, control, asyncRoute(async (req, res) => {
     if (options.authMode !== 'paired') {
       res.status(409).json({ error: 'Paired worker authentication is disabled' });
       return;
@@ -351,7 +397,7 @@ export function createBridgeRouter(options: BridgeRouterOptions): Router {
     res.json({ protocolVersion: BRIDGE_PROTOCOL_VERSION, ...pairing });
   }));
 
-  router.post('/pairings/redeem', asyncRoute(async (req, res) => {
+  router.post('/pairings/redeem', control, asyncRoute(async (req, res) => {
     if (options.authMode !== 'paired') {
       res.status(409).json({ error: 'Paired worker authentication is disabled' });
       return;
@@ -406,7 +452,7 @@ export function createBridgeRouter(options: BridgeRouterOptions): Router {
         });
     };
 
-  router.post('/workers/:workerId/credentials/challenge', untrustedRecoveryLimit('challenge'), asyncRoute(async (req, res) => {
+  router.post('/workers/:workerId/credentials/challenge', untrustedRecoveryLimit('challenge'), control, asyncRoute(async (req, res) => {
     if (options.authMode !== 'paired' || !options.pairings.recoveryEnabled) {
       res.status(404).json({ error: 'Machine recovery is disabled' });
       return;
@@ -449,7 +495,7 @@ export function createBridgeRouter(options: BridgeRouterOptions): Router {
     }
   }));
 
-  router.post('/workers/:workerId/credentials/recover', untrustedRecoveryLimit('recover'), asyncRoute(async (req, res) => {
+  router.post('/workers/:workerId/credentials/recover', untrustedRecoveryLimit('recover'), control, asyncRoute(async (req, res) => {
     if (options.authMode !== 'paired' || !options.pairings.recoveryEnabled) {
       res.status(404).json({ error: 'Machine recovery is disabled' });
       return;
@@ -512,7 +558,7 @@ export function createBridgeRouter(options: BridgeRouterOptions): Router {
     }),
   );
 
-  router.post('/workers/:workerId/recover-stopped', adminAuth, asyncRoute(async (req, res) => {
+  router.post('/workers/:workerId/recover-stopped', adminAuth, control, asyncRoute(async (req, res) => {
     const workerId = req.params.workerId;
     const body = req.body;
     if (!validWorkerId(workerId) || !configuredWorker(workerId) || !isRecord(body) ||
@@ -828,6 +874,7 @@ router.post(
 if (options.authMode === 'paired' && options.store.checkpointProofRetrievalEnabled) router.post(
   '/workers/:workerId/assignments/:assignmentId/checkpoint-proof',
   (_req, res, next) => { res.set('Cache-Control', 'no-store'); next(); },
+  control,
   pairedWorkerAuth,
   asyncRoute(async (req, res) => {
     const { workerId, assignmentId } = req.params;

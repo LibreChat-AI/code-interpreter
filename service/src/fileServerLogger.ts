@@ -1,13 +1,10 @@
-import { format, transports, createLogger } from 'winston';
+import { transports, createLogger } from 'winston';
+import { lineFormat } from './log-format';
 
 const logger = createLogger({
   level: process.env.LOG_LEVEL ?? 'info',
   defaultMeta: { service: 'file-server' },
-  format: format.combine(
-    format.timestamp(),
-    format.errors({ stack: true }),
-    format.json(),
-  ),
+  format: lineFormat,
   transports: [new transports.Console()],
 });
 
