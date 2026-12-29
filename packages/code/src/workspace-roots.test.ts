@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import childProcess from 'node:child_process';
+import childProcess, { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { promisify } from 'node:util';
 
 import type { TestContext } from 'node:test';
 
@@ -15,6 +16,31 @@ import { LocalWorkspaceTools, SandboxWorkspaceTools, WorkspaceToolError } from '
 import type { WorkspaceToolRequest } from './protocol.js';
 
 const base = { protocolVersion: 1, workspaceId: 'primary' } as const;
+const execFileAsync = promisify(execFile);
+
+/** Runs in a process of its own, so a request that waits ends at the timeout. */
+const namedPipe = `
+import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
+import { LocalWorkspaceTools } from ${JSON.stringify(new URL('./workspace.js', import.meta.url).href)};
+import { captureWorkspaceRootIdentity } from ${JSON.stringify(
+  new URL('./root-identity.js', import.meta.url).href,
+)};
+const [root, selected] = process.argv.slice(1);
+execFileSync('mkfifo', [join(root, 'pipe')]);
+const tools = await LocalWorkspaceTools.create({ workspaces: [{
+  id: 'primary', root,
+  ...(selected === 'true' ? { identity: await captureWorkspaceRootIdentity(root) } : {}),
+}] });
+const base = { protocolVersion: 1, workspaceId: 'primary' };
+const code = (request) => tools.execute({ ...base, ...request }).then(() => 'OK', (error) => error.code);
+const list = await tools.execute({ ...base, operation: 'list_files', path: 'pipe' });
+process.stdout.write(JSON.stringify({
+  paths: list.paths,
+  read: await code({ operation: 'read_file', path: 'pipe' }),
+  below: await code({ operation: 'read_file', path: 'pipe/note.txt' }),
+}));
+`;
 
 /** A root registered by path alone, as `--worker-dir` and `--workspace` register it. */
 async function pathnameRoot(t: TestContext): Promise<{ parent: string; root: string }> {
@@ -204,6 +230,22 @@ test('a root this host cannot hold is reported and served by path', async (t) =>
   assert.equal('content' in read && read.content, 'inside');
   assert.equal(holds.count, 0);
 });
+
+for (const selected of [false, true]) {
+  test(`a named pipe in a ${selected ? 'selected' : 'pathname-only'} root is answered without waiting for a writer`, async (t) => {
+    if (process.platform === 'win32') {
+      t.skip('Named pipes are files on POSIX hosts only');
+      return;
+    }
+    const { root } = await pathnameRoot(t);
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      ['--input-type=module', '-e', namedPipe, root, String(selected)],
+      { timeout: 10_000 },
+    );
+    assert.deepEqual(JSON.parse(stdout), { paths: [], read: 'INVALID_PATH', below: 'INVALID_PATH' });
+  });
+}
 
 test('a pathname-only root serves only its own files while its entries are renamed', async (t) => {
   if (process.platform === 'win32') {

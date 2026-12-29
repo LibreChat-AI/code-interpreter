@@ -311,6 +311,7 @@ export class WorkspaceRootAccess {
                 parent,
                 name,
                 DIRECTORY_ACCESS |
+                    constants.O_NONBLOCK |
                     (flags & 0x200000 /* O_SYMLINK */
                         ? constants.O_NOFOLLOW
                         : 0),
@@ -320,7 +321,9 @@ export class WorkspaceRootAccess {
             const error = nativeError();
             if (error.code !== 'ENOTDIR' && error.code !== 'ELOOP') throw error;
         }
-        return checked(openAt!(parent, name, flags, 0));
+        // Metadata is read from the descriptor, so opening never waits for the
+        // other end of a FIFO or for a device.
+        return checked(openAt!(parent, name, flags | constants.O_NONBLOCK, 0));
     }
 
     realpath(path: string): string {
