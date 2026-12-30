@@ -2,8 +2,21 @@ import { join } from 'node:path';
 import { constants } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { mkdtemp, open, readdir, rm, stat, writeFile } from 'node:fs/promises';
-import { ExtractionError, limits, mimeTypes, readResult } from './protocol.js';
-import type { Content, Path, Request } from './protocol.js';
+import {
+    ExtractionError,
+    limits,
+    mimeTypes,
+    readPictureResult,
+    readResult,
+} from './protocol.js';
+import type {
+    Content,
+    ErrorCode,
+    Path,
+    PictureContent,
+    PictureRequest,
+    Request,
+} from './protocol.js';
 import type { Settings } from './config.js';
 
 export interface Backend {
@@ -12,6 +25,12 @@ export interface Backend {
     create(): Promise<string>;
     /** Reads the file `input` in the directory of the job. */
     run(job: string, request: Request, signal: AbortSignal): Promise<Content>;
+    /** Works on the picture `input`, and `overlay` where the job has one. */
+    change(
+        job: string,
+        request: PictureRequest,
+        signal: AbortSignal
+    ): Promise<PictureContent>;
     cleanup(job: string): Promise<void>;
 }
 export interface Runtime {
@@ -24,12 +43,22 @@ export interface Runtime {
     /** Ends a job that runs without the seal. */
     sealed: string;
     node: string;
+    /** Reads one document. */
     program: string;
+    /** Works on one picture. */
+    pictures: string;
 }
 
 /** Exit code of the guard when it could not set up a job. */
 const NO_ISOLATION = 125;
 const PREFIX = 'job-';
+/** A GIF of one pixel. */
+const PIXEL = Buffer.from(
+    'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7',
+    'base64'
+);
+/** JavaScript heap of a picture. The pixels are beside it, in the 1024 MB that the guard adds. */
+const PICTURE_HEAP_MB = 512;
 const jobOperations: Record<Path, string> = {
     '/v1/extract-text': 'text',
     '/v1/preview': 'preview',
@@ -71,7 +100,7 @@ export class RestrictedBackend implements Backend {
         private readonly settings: Settings
     ) {}
 
-    /** Finds out what the kernel offers and reads a first document. */
+    /** Finds out what the kernel offers and works on a first document and a first picture. */
     async start(): Promise<void> {
         const { signal, code } = await this.spawn(['landlock']);
         if (signal || code === null || code === NO_ISOLATION)
@@ -83,14 +112,27 @@ export class RestrictedBackend implements Backend {
             throw new Error('SERVICE_PROCESS_READABLE');
         // A service that ended in the middle of a job left its directory.
         await this.clear();
+        const limit = AbortSignal.timeout(this.settings.deadlineMs);
+        await this.first('a,b\n1,2\n', job =>
+            this.run(job, { path: '/v1/preview', format: 'csv' }, limit)
+        );
+        await this.first(PIXEL, job =>
+            this.change(
+                job,
+                { job: { operation: 'verify' }, overlayBytes: 0 },
+                limit
+            )
+        );
+    }
+
+    private async first(
+        input: string | Buffer,
+        run: (job: string) => Promise<unknown>
+    ): Promise<void> {
         const job = await this.create();
         try {
-            await writeFile(join(job, 'input'), 'a,b\n1,2\n');
-            await this.run(
-                job,
-                { path: '/v1/preview', format: 'csv' },
-                AbortSignal.timeout(this.settings.deadlineMs)
-            );
+            await writeFile(join(job, 'input'), input);
+            await run(job);
         } finally {
             await this.cleanup(job);
         }
@@ -99,6 +141,11 @@ export class RestrictedBackend implements Backend {
     /** Without Landlock a job could read the files of another one, so there is no other one. */
     get concurrency(): number {
         return this.landlock ? this.settings.concurrency : 1;
+    }
+
+    /** How many pictures there are beside the documents. */
+    get pictureConcurrency(): number {
+        return this.landlock ? this.settings.pictureConcurrency : 0;
     }
 
     async create(): Promise<string> {
@@ -134,18 +181,59 @@ export class RestrictedBackend implements Backend {
         { path, format, offline, metafileLimits }: Request,
         signal: AbortSignal
     ): Promise<Content> {
-        const { node, program, seal, sealed } = this.runtime;
-        await writeFile(
-            join(job, 'job.json'),
-            JSON.stringify({
+        await this.execute(
+            job,
+            this.runtime.program,
+            {
                 operation: jobOperations[path],
                 name: `document.${format}`,
                 mimeType: mimeTypes[format],
                 offline,
                 metafileLimits,
-            }),
-            { flag: 'wx', mode: 0o600 }
+            },
+            this.settings.heapMb,
+            signal
         );
+        const result = await this.read(
+            join(job, 'result.json'),
+            'INVALID_DOCUMENT'
+        );
+        return readResult(result, { path, format });
+    }
+
+    async change(
+        job: string,
+        request: PictureRequest,
+        signal: AbortSignal
+    ): Promise<PictureContent> {
+        await this.execute(
+            job,
+            this.runtime.pictures,
+            request.job,
+            PICTURE_HEAP_MB,
+            signal
+        );
+        const { facts, changed } = readPictureResult(
+            await this.read(join(job, 'result.json'), 'INVALID_PICTURE')
+        );
+        if (!changed) return { facts };
+        const output = await this.read(join(job, 'output'), 'INVALID_PICTURE');
+        return { facts, output };
+    }
+
+    /** Runs a program on the files in the directory of a job until it ends by itself. */
+    private async execute(
+        job: string,
+        program: string,
+        description: object,
+        heapMb: number,
+        signal: AbortSignal
+    ): Promise<void> {
+        const { node, seal, sealed } = this.runtime;
+        await writeFile(join(job, 'job.json'), JSON.stringify(description), {
+            flag: 'wx',
+            mode: 0o600,
+        });
         signal.throwIfAborted();
         const { code } = await this.spawn(
             [
@@ -155,7 +243,7 @@ export class RestrictedBackend implements Backend {
                 seal,
                 sealed,
                 String(process.pid),
-                String(this.settings.heapMb),
+                String(heapMb),
                 // One job may use several processors.
                 String(Math.ceil(this.settings.deadlineMs / 1000) * 4),
             ],
@@ -166,23 +254,20 @@ export class RestrictedBackend implements Backend {
             throw new ExtractionError(
                 code === NO_ISOLATION ? 'UNAVAILABLE' : 'RESOURCE_LIMIT'
             );
-        return readResult(await this.read(join(job, 'result.json')), {
-            path,
-            format,
-        });
     }
 
-    private async read(path: string): Promise<Buffer> {
+    /** A file that a job left. Without a proper one the job ends with `code`. */
+    private async read(path: string, code: ErrorCode): Promise<Buffer> {
         const file = await open(
             path,
             constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
         ).catch(() => {
-            throw new ExtractionError('INVALID_DOCUMENT');
+            throw new ExtractionError(code);
         });
         try {
             const found = await file.stat();
             if (!found.isFile() || found.nlink !== 1)
-                throw new ExtractionError('INVALID_DOCUMENT');
+                throw new ExtractionError(code);
             if (found.size > limits.resultBytes)
                 throw new ExtractionError('OUTPUT_LIMIT');
             const bytes = Buffer.alloc(found.size);

@@ -2,16 +2,28 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { open } from 'node:fs/promises';
 import { join } from 'node:path';
-import { ExtractionError, limits, operations } from './protocol.js';
+import {
+    ExtractionError,
+    limits,
+    operations,
+    picture,
+    readPictureJob,
+} from './protocol.js';
 import { Queue } from './queue.js';
+import type { FileHandle } from 'node:fs/promises';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
-import type { Content, ErrorCode, Path, Request } from './protocol.js';
+import type { ErrorCode, Path, PictureRequest, Request } from './protocol.js';
 import type { Backend } from './backend.js';
 
 export interface ServerOptions {
     /** SHA-256 of the token, in hexadecimal digits. */
     verifier: string;
+    /** Documents at the same time. */
     concurrency: number;
+    /** Pictures beside them. With 0 they take their turns among the documents, and go first. */
+    pictureConcurrency: number;
+    /** The largest picture. */
+    pictureBytes: number;
     deadlineMs: number;
     isolation: { landlock: number };
     /** Files that wait for a turn, and for how long. */
@@ -39,12 +51,22 @@ const single = new Set([
     'x-extraction-format',
     'x-extraction-offline',
     'x-extraction-metafile-limits',
+    'x-extraction-picture',
 ]);
+const documentHeaders = [
+    'x-extraction-format',
+    'x-extraction-offline',
+    'x-extraction-metafile-limits',
+];
 
-function reply(res: ServerResponse, status: number, value: unknown): void {
-    const bytes = Buffer.from(JSON.stringify(value));
+function deliver(
+    res: ServerResponse,
+    status: number,
+    bytes: Buffer,
+    headers: Record<string, string>
+): void {
     res.writeHead(status, {
-        'Content-Type': 'application/json; charset=utf-8',
+        ...headers,
         'Content-Length': bytes.length,
         Connection: 'close',
         'Cache-Control': 'no-store',
@@ -52,6 +74,10 @@ function reply(res: ServerResponse, status: number, value: unknown): void {
     });
     res.end(bytes);
 }
+const reply = (res: ServerResponse, status: number, value: unknown) =>
+    deliver(res, status, Buffer.from(JSON.stringify(value)), {
+        'Content-Type': 'application/json; charset=utf-8',
+    });
 const refuse = (res: ServerResponse, code: ErrorCode, status?: number) =>
     reply(res, status ?? statuses[code] ?? 422, { error: { code } });
 
@@ -96,12 +122,13 @@ function readLimits(value: string): Record<string, number> {
     throw new ExtractionError('INVALID_REQUEST');
 }
 
-/** The request as its headers describe it, before any of its body is read. */
-function readRequest(
+const refused = () => new ExtractionError('INVALID_REQUEST');
+
+/** Checks what every upload has in its headers, and returns the length of its body. */
+function readLength(
     { headers, rawHeaders }: IncomingMessage,
-    path: Path
-): Request & { length: number } {
-    const refused = () => new ExtractionError('INVALID_REQUEST');
+    most: number
+): number {
     const seen = new Set<string>();
     for (let i = 0; i < rawHeaders.length; i += 2) {
         const name = rawHeaders[i]!.toLowerCase();
@@ -111,29 +138,37 @@ function readRequest(
             throw refused();
         seen.add(name);
     }
-    const { formats, inputBytes } = operations[path];
+    const length = headers['content-length'];
+    if (
+        headers['content-type'] !== 'application/octet-stream' ||
+        headers['x-extraction-version'] !== '1' ||
+        headers['transfer-encoding'] ||
+        length === undefined ||
+        !/^[1-9]\d*$/.test(length)
+    )
+        throw refused();
+    if (Number(length) > most) throw new ExtractionError('INPUT_LIMIT');
+    return Number(length);
+}
+
+/** The request as its headers describe it, before any of its body is read. */
+function readRequest({ headers }: IncomingMessage, path: Path): Request {
+    const { formats } = operations[path];
     const format = formats.find(
         known => known === headers['x-extraction-format']
     );
     const offline = headers['x-extraction-offline'];
     const metafiles = headers['x-extraction-metafile-limits'];
-    const length = headers['content-length'];
     if (
         !format ||
-        headers['content-type'] !== 'application/octet-stream' ||
-        headers['x-extraction-version'] !== '1' ||
-        headers['transfer-encoding'] ||
+        headers['x-extraction-picture'] !== undefined ||
         (path !== '/v1/preview' && (offline ?? metafiles) !== undefined) ||
-        (offline !== undefined && offline !== '1') ||
-        length === undefined ||
-        !/^[1-9]\d*$/.test(length)
+        (offline !== undefined && offline !== '1')
     )
         throw refused();
-    if (Number(length) > inputBytes) throw new ExtractionError('INPUT_LIMIT');
     return {
         path,
         format,
-        length: Number(length),
         ...(offline && { offline: true }),
         ...(typeof metafiles === 'string' && {
             metafileLimits: readLimits(metafiles),
@@ -141,11 +176,29 @@ function readRequest(
     };
 }
 
+/** The same for a picture. Its body is the picture with the overlay behind it, if there is one. */
+function readPicture(
+    { headers }: IncomingMessage,
+    length: number
+): PictureRequest {
+    const value = headers['x-extraction-picture'];
+    if (
+        typeof value !== 'string' ||
+        documentHeaders.some(name => headers[name] !== undefined)
+    )
+        throw refused();
+    const request = readPictureJob(value);
+    if (request.overlayBytes >= length) throw refused();
+    return request;
+}
+
 export function extractionServer(
     backend: Backend,
     {
         verifier,
         concurrency,
+        pictureConcurrency,
+        pictureBytes,
         deadlineMs,
         isolation,
         waiting = 64,
@@ -154,16 +207,34 @@ export function extractionServer(
 ): Server {
     if (!/^[a-f0-9]{64}$/.test(verifier)) throw new Error('INVALID_VERIFIER');
     const expected = Buffer.from(verifier, 'hex');
-    const queue = new Queue(concurrency, waiting, waitMs);
+    const documents = new Queue(concurrency, waiting, waitMs);
+    const pictures = pictureConcurrency
+        ? new Queue(pictureConcurrency, waiting, waitMs)
+        : documents;
     const capabilities = {
         version: 1,
-        operations: Object.fromEntries(
-            Object.entries(operations).map(([path, { operation, ...rest }]) => [
-                operation,
-                { path, ...rest },
-            ])
-        ),
-        limits: { ...limits, concurrency, waiting, waitMs, deadlineMs },
+        operations: {
+            ...Object.fromEntries(
+                Object.entries(operations).map(
+                    ([path, { operation, ...rest }]) => [
+                        operation,
+                        { path, ...rest },
+                    ]
+                )
+            ),
+            [picture.operation]: {
+                path: picture.path,
+                inputBytes: pictureBytes,
+            },
+        },
+        limits: {
+            ...limits,
+            concurrency,
+            pictureConcurrency,
+            waiting,
+            waitMs,
+            deadlineMs,
+        },
         isolation,
     };
 
@@ -186,47 +257,115 @@ export function extractionServer(
     const unauthorized = (res: ServerResponse) =>
         reply(res, 401, { error: { code: 'UNAUTHORIZED' } });
 
-    /** Writes the upload into the directory of its job and returns its SHA-256. */
+    /**
+     * Writes the upload into the directory of its job and returns its SHA-256. The bytes from
+     * `overlayAt` on are a file of their own.
+     */
     async function receive(
         req: IncomingMessage,
         job: string,
         length: number,
+        overlayAt: number,
         signal: AbortSignal
     ): Promise<string> {
         const hash = createHash('sha256');
-        const file = await open(join(job, 'input'), 'wx', 0o600);
+        const create = (name: string) => open(join(job, name), 'wx', 0o600);
+        const input = await create('input');
+        let overlay: FileHandle | undefined;
         let size = 0;
         try {
+            if (overlayAt < length) overlay = await create('overlay');
             for await (const chunk of req) {
                 signal.throwIfAborted();
+                const split = Math.max(0, overlayAt - size);
                 size += chunk.length;
                 if (size > length) break;
                 hash.update(chunk);
-                await file.writeFile(chunk);
+                if (split) await input.writeFile(chunk.subarray(0, split));
+                if (split < chunk.length)
+                    await overlay?.writeFile(chunk.subarray(split));
             }
         } finally {
-            await file.close();
+            await Promise.all([input.close(), overlay?.close()]);
         }
-        if (size !== length) throw new ExtractionError('INVALID_REQUEST');
+        if (size !== length) throw refused();
         return hash.digest('hex');
     }
 
-    async function read(
+    /** Runs one job from its upload to the end of its directory. */
+    async function work<T>(
         req: IncomingMessage,
-        { length, ...request }: Request & { length: number },
-        signal: AbortSignal
-    ): Promise<{ inputSha256: string; content: Content }> {
+        length: number,
+        overlayAt: number,
+        signal: AbortSignal,
+        run: (job: string) => Promise<T>
+    ): Promise<{ inputSha256: string; content: T }> {
         const job = await backend.create();
         try {
-            const inputSha256 = await receive(req, job, length, signal);
+            const inputSha256 = await receive(
+                req,
+                job,
+                length,
+                overlayAt,
+                signal
+            );
             signal.throwIfAborted();
-            return {
-                inputSha256,
-                content: await backend.run(job, request, signal),
-            };
+            return { inputSha256, content: await run(job) };
         } finally {
             await backend.cleanup(job);
         }
+    }
+
+    /** Reads the headers of an upload. What it returns does the rest and answers. */
+    function prepare(
+        req: IncomingMessage,
+        res: ServerResponse,
+        path: Path | typeof picture.path
+    ): (signal: AbortSignal) => Promise<void> {
+        if (path === picture.path) {
+            const length = readLength(req, pictureBytes);
+            const request = readPicture(req, length);
+            return async signal => {
+                const { inputSha256, content } = await work(
+                    req,
+                    length,
+                    length - request.overlayBytes,
+                    signal,
+                    job => backend.change(job, request, signal)
+                );
+                signal.throwIfAborted();
+                const { facts, output } = content;
+                deliver(res, 200, output ?? Buffer.alloc(0), {
+                    'Content-Type': 'application/octet-stream',
+                    'X-Extraction-Result': JSON.stringify({
+                        version: 1,
+                        operation: picture.operation,
+                        inputSha256,
+                        facts,
+                        changed: output !== undefined,
+                    }),
+                });
+            };
+        }
+        const length = readLength(req, operations[path].inputBytes);
+        const request = readRequest(req, path);
+        return async signal => {
+            const { inputSha256, content } = await work(
+                req,
+                length,
+                length,
+                signal,
+                job => backend.run(job, request, signal)
+            );
+            signal.throwIfAborted();
+            reply(res, 200, {
+                version: 1,
+                operation: operations[path].operation,
+                format: request.format,
+                inputSha256,
+                ...content,
+            });
+        };
     }
 
     async function handle(
@@ -240,7 +379,9 @@ export function extractionServer(
         if (!authorized(req)) return unauthorized(res);
         if (req.method === 'GET' && req.url === '/v1/capabilities')
             return reply(res, status, capabilities);
-        if (req.method !== 'POST' || !isPath(req.url))
+        const { url } = req;
+        const isPicture = url === picture.path;
+        if (req.method !== 'POST' || !(isPicture || isPath(url)))
             return refuse(res, 'INVALID_REQUEST', 404);
 
         const controller = new AbortController();
@@ -253,27 +394,20 @@ export function extractionServer(
             });
         });
         let deadline: NodeJS.Timeout | undefined;
+        const queue = isPicture ? pictures : documents;
         let entered = false;
         try {
-            const request = readRequest(req, req.url);
+            const answer = prepare(req, res, url);
             if (!backend.healthy) throw new ExtractionError('UNAVAILABLE');
             // The upload waits in the connection and not on the disk.
-            await queue.enter(signal);
+            await queue.enter(signal, isPicture);
             entered = true;
             deadline = setTimeout(() => {
                 controller.abort(new ExtractionError('DEADLINE'));
                 if (!req.complete) req.destroy();
                 if (res.headersSent) res.destroy();
             }, deadlineMs);
-            const { inputSha256, content } = await read(req, request, signal);
-            signal.throwIfAborted();
-            reply(res, 200, {
-                version: 1,
-                operation: operations[request.path].operation,
-                format: request.format,
-                inputSha256,
-                ...content,
-            });
+            await answer(signal);
         } catch (failure) {
             const error = signal.aborted ? signal.reason : failure;
             const code =
@@ -295,7 +429,8 @@ export function extractionServer(
         },
         (req, res) => void handle(req, res)
     );
-    server.maxConnections = 128;
+    // Room for the documents and the pictures that wait, and for health checks.
+    server.maxConnections = 256;
     server.maxRequestsPerSocket = 1;
     server.headersTimeout = 5000;
     server.requestTimeout = waitMs + deadlineMs;

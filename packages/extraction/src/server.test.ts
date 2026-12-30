@@ -8,8 +8,13 @@ import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import type { Backend } from './backend.js';
-import { ExtractionError, limits, operations } from './protocol.js';
-import type { Content, Request } from './protocol.js';
+import { ExtractionError, limits, operations, picture } from './protocol.js';
+import type {
+    Content,
+    PictureContent,
+    PictureRequest,
+    Request,
+} from './protocol.js';
 import { extractionServer } from './server.js';
 import type { ServerOptions } from './server.js';
 
@@ -23,10 +28,22 @@ const text: Content = {
     segments: [{ kind: 'page', index: 1, text: 'a' }],
 };
 
+const facts = {
+    format: 'webp',
+    width: 2,
+    height: 1,
+    upright: { width: 2, height: 1 },
+    orientation: 1,
+    pages: 1,
+};
+const MOST = 1024;
+
 async function fixture(t: TestContext, options: Partial<ServerOptions> = {}) {
     const root = await mkdtemp(join(tmpdir(), 'extraction-test-'));
     const events: string[] = [];
     const requests: Request[] = [];
+    const pictures: (PictureRequest & { input: string; overlay?: string })[] =
+        [];
     const backend: Backend = {
         healthy: true,
         create: async () => {
@@ -39,6 +56,16 @@ async function fixture(t: TestContext, options: Partial<ServerOptions> = {}) {
             assert.equal(await readFile(join(job, 'input'), 'utf8'), BODY);
             return text;
         },
+        change: async (job, request) => {
+            events.push('change');
+            const file = (name: string) => readFile(join(job, name), 'utf8');
+            pictures.push({
+                ...request,
+                input: await file('input'),
+                ...(request.overlayBytes && { overlay: await file('overlay') }),
+            });
+            return { facts, output: Buffer.from('new picture') };
+        },
         cleanup: async job => {
             events.push('cleanup');
             await rm(job, { recursive: true });
@@ -47,6 +74,8 @@ async function fixture(t: TestContext, options: Partial<ServerOptions> = {}) {
     const server = extractionServer(backend, {
         verifier: sha256(TOKEN),
         concurrency: 2,
+        pictureConcurrency: 2,
+        pictureBytes: MOST,
         deadlineMs: 2000,
         isolation: { landlock: 7 },
         ...options,
@@ -60,7 +89,7 @@ async function fixture(t: TestContext, options: Partial<ServerOptions> = {}) {
         await new Promise<void>(resolve => server.close(() => resolve()));
         await rm(root, { recursive: true, force: true });
     });
-    return { backend, events, requests, root, port: address.port };
+    return { backend, events, requests, pictures, root, port: address.port };
 }
 const headers = {
     Authorization: `Bearer ${TOKEN}`,
@@ -101,6 +130,38 @@ function send(port: number, options: Options = {}) {
         });
         req.end(options.method === 'GET' ? undefined : options.body ?? BODY);
     });
+}
+/** Sends a picture. The answer has the picture as its body and the rest in a header. */
+function change(port: number, job: unknown, body = BODY) {
+    return new Promise<{ status?: number; result: any; body: string }>(
+        (resolve, reject) => {
+            const req = open(port, {
+                path: picture.path,
+                headers: {
+                    'Content-Length': String(body.length),
+                    'X-Extraction-Format': undefined,
+                    'X-Extraction-Picture': JSON.stringify(job),
+                },
+            });
+            req.on('error', reject);
+            req.on('response', res => {
+                let text = '';
+                const header = res.headers['x-extraction-result'];
+                res.on('data', bytes => (text += bytes));
+                res.on('end', () =>
+                    resolve({
+                        status: res.statusCode,
+                        result:
+                            typeof header === 'string'
+                                ? JSON.parse(header)
+                                : undefined,
+                        body: text,
+                    })
+                );
+            });
+            req.end(body);
+        }
+    );
 }
 const refused = async (
     port: number,
@@ -183,6 +244,26 @@ test('refuses requests it does not know before it reads them', async t => {
             headers: { 'X-Extraction-Format': 'docx' },
         },
         preview('X-Extraction-Offline', 'yes'),
+        { headers: { 'X-Extraction-Picture': '{"operation":"inspect"}' } },
+        { path: picture.path },
+        ...[
+            undefined,
+            'x',
+            '[]',
+            '{}',
+            '{"operation":"run"}',
+            '{"operation":"inspect","overlayBytes":1}',
+            '{"operation":"change","overlayBytes":-1}',
+            '{"operation":"change","overlayBytes":"1"}',
+            // Nothing would be left for the picture.
+            `{"operation":"change","overlayBytes":${BODY.length}}`,
+        ].map(job => ({
+            path: picture.path,
+            headers: {
+                'X-Extraction-Format': undefined,
+                'X-Extraction-Picture': job,
+            },
+        })),
         ...['x', '[]', 'null', '{"a":-1}', '{"a":"1"}', '{"a b":1}'].map(
             value => preview('X-Extraction-Metafile-Limits', value)
         ),
@@ -202,6 +283,12 @@ test('refuses requests it does not know before it reads them', async t => {
         };
         await refused(f.port, large, 413, 'INPUT_LIMIT');
     }
+    const large = await change(
+        f.port,
+        { operation: 'inspect' },
+        'x'.repeat(MOST + 1)
+    );
+    assert.equal(large.status, 413);
     assert.deepEqual(f.events, []);
 });
 
@@ -247,6 +334,10 @@ test('says whether it is healthy without a token, and what it can do with one', 
         path: '/v1/pdf-page-count',
         formats: ['pdf'],
         inputBytes: 32 * 1024 * 1024,
+    });
+    assert.deepEqual(body.operations['picture.process'], {
+        path: '/v1/picture',
+        inputBytes: MOST,
     });
     f.backend.healthy = false;
     assert.equal((await send(f.port, health)).status, 503);
@@ -392,4 +483,120 @@ test('answers expectations without waiting for a body', async t => {
         req.destroy();
     }
     assert.deepEqual(f.events, []);
+});
+
+test('answers a picture with the new one, and what it is in a header', async t => {
+    const f = await fixture(t);
+    const passes = [{ upright: true, format: 'webp' }];
+    assert.deepEqual(await change(f.port, { operation: 'change', passes }), {
+        status: 200,
+        result: {
+            version: 1,
+            operation: 'picture.process',
+            inputSha256: sha256(BODY),
+            facts,
+            changed: true,
+        },
+        body: 'new picture',
+    });
+    assert.deepEqual(f.pictures, [
+        {
+            job: { operation: 'change', passes, hasOverlay: false },
+            overlayBytes: 0,
+            input: BODY,
+        },
+    ]);
+    assert.deepEqual(f.events, ['create', 'change', 'cleanup']);
+
+    f.backend.change = async () => ({ facts });
+    const { result, body } = await change(f.port, { operation: 'verify' });
+    assert.equal(result.changed, false);
+    assert.equal(body, '');
+    f.backend.change = async () => {
+        throw new ExtractionError('INVALID_PICTURE');
+    };
+    assert.deepEqual(await change(f.port, { operation: 'verify' }), {
+        status: 422,
+        result: undefined,
+        body: '{"error":{"code":"INVALID_PICTURE"}}',
+    });
+    assert.deepEqual(await readdir(f.root), []);
+});
+
+test('takes the overlay off the end of the body', async t => {
+    const f = await fixture(t);
+    const job = { operation: 'change', passes: [], overlayBytes: 3 };
+    const { result } = await change(f.port, job, 'pictureTOP');
+    assert.equal(result.inputSha256, sha256('pictureTOP'));
+    assert.equal(f.pictures[0]?.input, 'picture');
+    assert.equal(f.pictures[0]?.overlay, 'TOP');
+
+    // In pieces, with the border in the middle of one.
+    const req = open(f.port, {
+        path: picture.path,
+        headers: {
+            'Content-Length': '10',
+            'X-Extraction-Format': undefined,
+            'X-Extraction-Picture': JSON.stringify(job),
+        },
+    });
+    const response = once(req, 'response');
+    for (const piece of ['pic', 'tureT', 'O', 'P']) {
+        req.write(piece);
+        await sleep(20);
+    }
+    req.end();
+    const [res] = await response;
+    res.resume();
+    assert.equal(res.statusCode, 200);
+    assert.equal(f.pictures[1]?.input, 'picture');
+    assert.equal(f.pictures[1]?.overlay, 'TOP');
+});
+
+/** Documents that stay until `end`, so that the turns of the pictures can be seen. */
+async function busy(
+    t: TestContext,
+    options: Partial<ServerOptions>
+): Promise<Awaited<ReturnType<typeof fixture>> & { end: () => void }> {
+    const f = await fixture(t, options);
+    let end = () => {};
+    const ended = new Promise<void>(resolve => (end = resolve));
+    f.backend.run = async () => {
+        f.events.push('run');
+        await ended;
+        return text;
+    };
+    f.backend.change = async (): Promise<PictureContent> => {
+        f.events.push('change');
+        return { facts };
+    };
+    return { ...f, end };
+}
+
+test('pictures do not wait for documents', async t => {
+    const f = await busy(t, { concurrency: 1, pictureConcurrency: 1 });
+    const document = send(f.port);
+    while (!f.events.includes('run')) await sleep(5);
+    const { status } = await change(f.port, { operation: 'inspect' });
+    assert.equal(status, 200);
+    f.end();
+    assert.equal((await document).status, 200);
+});
+
+test('with one turn for all, pictures wait for the running document only', async t => {
+    const f = await busy(t, { concurrency: 1, pictureConcurrency: 0 });
+    const documents = [send(f.port)];
+    while (!f.events.includes('run')) await sleep(5);
+    documents.push(send(f.port));
+    await sleep(50);
+    const pictures = [1, 2].map(() => change(f.port, { operation: 'inspect' }));
+    await sleep(50);
+    assert.equal(f.events.includes('change'), false);
+    f.end();
+    const all = await Promise.all([...documents, ...pictures]);
+    assert.ok(all.every(({ status }) => status === 200));
+    assert.deepEqual(
+        f.events.filter(event => event === 'run' || event === 'change'),
+        ['run', 'change', 'change', 'run']
+    );
 });

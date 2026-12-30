@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { limits, readResult } from './protocol.js';
+import { limits, readPictureResult, readResult } from './protocol.js';
 import type { Format, Path } from './protocol.js';
 
 const read = (
@@ -103,4 +103,35 @@ test('passes on known errors only', () => {
     );
     for (const code of ['UNAVAILABLE', '<script>', undefined])
         assert.throws(() => read({ ok: false, code }), /INVALID_DOCUMENT/);
+});
+
+test('takes over what a picture is, and nothing else', () => {
+    const facts = {
+        format: 'heif',
+        compression: 'av1',
+        width: 4,
+        height: 3,
+        upright: { width: 3, height: 4 },
+        orientation: 6,
+        pages: 1,
+    };
+    const take = (result: unknown) =>
+        readPictureResult(Buffer.from(JSON.stringify(result)));
+    assert.deepEqual(
+        take({ ok: true, changed: true, extra: 1, facts: { ...facts, a: 1 } }),
+        { facts, changed: true }
+    );
+    for (const result of [
+        null,
+        { ok: false, code: 'INVALID_PICTURE' },
+        { ok: false, code: 'ENCRYPTED_DOCUMENT' },
+        { ok: true },
+        { ok: true, facts: { ...facts, width: 0 } },
+        { ok: true, facts: { ...facts, width: '4' } },
+        { ok: true, facts: { ...facts, pages: 1.5 } },
+        { ok: true, facts: { ...facts, format: 'a b' } },
+        { ok: true, facts: { ...facts, format: 'x\r\ny' } },
+        { ok: true, facts: { ...facts, upright: undefined } },
+    ])
+        assert.throws(() => take(result), /INVALID_PICTURE/);
 });

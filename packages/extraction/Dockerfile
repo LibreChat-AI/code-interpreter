@@ -1,11 +1,17 @@
 FROM node:24.22.1-bookworm-slim@sha256:be8204d4bd327363357f532187b752ff62759c31bedf98e9e18fc08c9cbd605c AS build
 WORKDIR /build
-RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev linux-libc-dev && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev linux-libc-dev fonts-dejavu-core fonts-dejavu-extra && rm -rf /var/lib/apt/lists/*
 COPY packages/extraction/package*.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY packages/extraction/tsconfig.json ./
 COPY packages/extraction/src ./src
 RUN npm run build && rm dist/*.test.js && npm prune --omit=dev --ignore-scripts --no-audit --no-fund
+# A job may read the package of its program and nothing around it, so its libraries go in there.
+RUN cd node_modules && mkdir @librechat/documents/node_modules && \
+    find . -mindepth 1 -maxdepth 1 ! -name @librechat ! -name '.*' -exec mv -t @librechat/documents/node_modules {} +
+COPY packages/extraction/fonts.conf node_modules/@librechat/documents/fonts/
+RUN cd /usr/share/fonts/truetype/dejavu && \
+    cp DejaVuSans.ttf DejaVuSans-*.ttf DejaVuSansMono*.ttf DejaVuSerif.ttf DejaVuSerif-*.ttf /build/node_modules/@librechat/documents/fonts/
 COPY packages/extraction/native ./native
 RUN cd native && \
     gcc -O2 -Wall -Wextra -Werror -o guard guard.c && \

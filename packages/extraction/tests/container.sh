@@ -32,7 +32,7 @@ for id in "${ids[@]}"; do
     and (.NetworkSettings.Networks | length) == 1 and (.HostConfig.PortBindings // {}) == {}
     and [.Mounts[] | [.Destination, .RW]] == [["/run/extraction-verifier", false]]
     and (.HostConfig.Tmpfs | keys) == ["/jobs"]
-    and (.HostConfig.Tmpfs["/jobs"] | contains("noexec,nosuid,nodev,size=256m"))' >/dev/null
+    and (.HostConfig.Tmpfs["/jobs"] | contains("noexec,nosuid,nodev,size=512m"))' >/dev/null
   docker exec "$id" /opt/extraction/native/gateway node dist/health.js
 done
 log=$("${compose[@]}" logs extraction)
@@ -55,7 +55,7 @@ done
 
 # A job that runs its own machine code, on this kernel and on one without Landlock.
 service=("${hardened[@]}" --network none --read-only --memory 2g --cpus 2 --pids-limit 256
-  --tmpfs /jobs:rw,noexec,nosuid,nodev,size=256m,uid=10001,gid=10001,mode=0700
+  --tmpfs /jobs:rw,noexec,nosuid,nodev,size=512m,uid=10001,gid=10001,mode=0700
   --mount "type=volume,src=${project}_extraction-verifier,dst=/run/extraction-verifier,readonly")
 docker run "${service[@]}" "$image" node /tests/isolation.mjs
 docker run "${service[@]}" "$image" /tests/block landlock node /tests/isolation.mjs without-landlock

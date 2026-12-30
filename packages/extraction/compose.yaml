@@ -36,6 +36,8 @@ services:
         networks: [extraction]
         environment:
             EXTRACTION_CONCURRENCY: ${EXTRACTION_CONCURRENCY:-}
+            EXTRACTION_PICTURE_CONCURRENCY: ${EXTRACTION_PICTURE_CONCURRENCY:-}
+            EXTRACTION_PICTURE_MB: ${EXTRACTION_PICTURE_MB:-}
             EXTRACTION_DEADLINE_MS: ${EXTRACTION_DEADLINE_MS:-}
             EXTRACTION_HEAP_MB: ${EXTRACTION_HEAP_MB:-}
             EXTRACTION_REQUIRE_LANDLOCK: ${EXTRACTION_REQUIRE_LANDLOCK:-}
@@ -43,7 +45,7 @@ services:
         cpus: 2
         pids_limit: 256
         tmpfs:
-            - /jobs:rw,noexec,nosuid,nodev,size=256m,nr_inodes=1024,uid=10001,gid=10001,mode=0700
+            - /jobs:rw,noexec,nosuid,nodev,size=512m,nr_inodes=1024,uid=10001,gid=10001,mode=0700
         volumes:
             # The SHA-256 of the token. The token itself is for the clients.
             - extraction-verifier:/run/extraction-verifier:ro

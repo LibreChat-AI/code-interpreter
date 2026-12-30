@@ -123,6 +123,8 @@ test('invalid tokens, symlinks and other files are refused and left alone', asyn
 test('settings are bounded numbers with defaults, empty means unset', () => {
     const names = [
         'EXTRACTION_CONCURRENCY',
+        'EXTRACTION_PICTURE_CONCURRENCY',
+        'EXTRACTION_PICTURE_MB',
         'EXTRACTION_DEADLINE_MS',
         'EXTRACTION_HEAP_MB',
     ];

@@ -16,8 +16,12 @@ function number(name: string, fallback: number, most: number): number {
 }
 
 export interface Settings {
-    /** Files read at the same time. */
+    /** Documents read at the same time. */
     concurrency: number;
+    /** Pictures worked on at the same time, beside the documents. */
+    pictureConcurrency: number;
+    /** The largest picture, in MB. */
+    pictureMb: number;
     /** Time for one file, its upload included, waiting for a turn not. */
     deadlineMs: number;
     /** JavaScript heap of one job. */
@@ -26,9 +30,18 @@ export interface Settings {
     requireLandlock: boolean;
 }
 
-export const settings = (): Settings => ({
-    concurrency: number('EXTRACTION_CONCURRENCY', 2, 64),
-    deadlineMs: number('EXTRACTION_DEADLINE_MS', 60_000, 600_000),
-    heapMb: number('EXTRACTION_HEAP_MB', 1024, 16_384),
-    requireLandlock: process.env.EXTRACTION_REQUIRE_LANDLOCK === 'true',
-});
+export function settings(): Settings {
+    const concurrency = number('EXTRACTION_CONCURRENCY', 2, 64);
+    return {
+        concurrency,
+        pictureConcurrency: number(
+            'EXTRACTION_PICTURE_CONCURRENCY',
+            concurrency,
+            64
+        ),
+        pictureMb: number('EXTRACTION_PICTURE_MB', 128, 1024),
+        deadlineMs: number('EXTRACTION_DEADLINE_MS', 60_000, 600_000),
+        heapMb: number('EXTRACTION_HEAP_MB', 1024, 16_384),
+        requireLandlock: process.env.EXTRACTION_REQUIRE_LANDLOCK === 'true',
+    };
+}
