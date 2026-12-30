@@ -525,6 +525,28 @@ async function cleanupStaleInputStaging(): Promise<void> {
  */
 let storeTail: Promise<void> = Promise.resolve();
 
+/* Upper bound of what is committed in the cache so a store only scans the
+ * directory when a limit may be exceeded. Null until the first scan or when
+ * the cache directory is recreated. */
+type CacheUsage = { bytes: number; objects: number; dir: string };
+let cacheUsage: CacheUsage | null = null;
+/* Monotonic totals let a scan account for entries committed while it runs. */
+const committed = { bytes: 0, objects: 0 };
+
+function recordCommit(bytes: number, objects: number): void {
+  committed.bytes += bytes;
+  committed.objects += objects;
+  if (cacheUsage) {
+    cacheUsage.bytes += bytes;
+    cacheUsage.objects += objects;
+  }
+}
+
+async function cacheDirectoryKey(): Promise<string> {
+  const stat = await fsp.lstat(SESSION_INPUT_CACHE_DIR).catch(() => null);
+  return stat?.isDirectory() ? `${stat.dev}:${stat.ino}` : '';
+}
+
 async function storeCachedInputsOnce(
   body: NodeJS.ReadableStream,
   maxBytes = Number.MAX_SAFE_INTEGER,
@@ -596,12 +618,18 @@ async function storeCachedInputsOnce(
       ...entries.filter(entry => entry.name.endsWith(META_SUFFIX)),
       ...entries.filter(entry => !entry.name.endsWith(META_SUFFIX)),
     ];
-    for (const entry of commitOrder) {
-      await fsp.rename(
-        path.join(staging, entry.name),
-        path.join(SESSION_INPUT_CACHE_DIR, entry.name),
-      );
-      if (!entry.name.endsWith(META_SUFFIX)) stored += 1;
+    try {
+      for (const entry of commitOrder) {
+        await fsp.rename(
+          path.join(staging, entry.name),
+          path.join(SESSION_INPUT_CACHE_DIR, entry.name),
+        );
+        if (!entry.name.endsWith(META_SUFFIX)) stored += 1;
+      }
+    } finally {
+      /* Count the whole batch even if a rename failed: too high only causes an
+       * earlier scan, while too low would let the cache outgrow its limits. */
+      recordCommit(stagedBytes, keys.length);
     }
     return stored;
   } finally {
@@ -634,6 +662,17 @@ export async function storeCachedInputs(
 /** Drops least-recently-used entries until the cache fits `maxBytes`. Eviction
  *  is always safe: a miss simply re-pushes on the next probe. */
 export async function pruneInputCache(maxBytes: number, maxObjects = Number.MAX_SAFE_INTEGER): Promise<void> {
+  const dir = await cacheDirectoryKey();
+  if (cacheUsage && cacheUsage.dir !== dir) cacheUsage = null;
+  if (cacheUsage && cacheUsage.bytes <= maxBytes && cacheUsage.objects <= maxObjects) return;
+  const committedBefore = { ...committed };
+  const recordUsage = (bytes: number, objects: number): void => {
+    cacheUsage = {
+      bytes: bytes + committed.bytes - committedBefore.bytes,
+      objects: objects + committed.objects - committedBefore.objects,
+      dir,
+    };
+  };
   const names = await fsp.readdir(SESSION_INPUT_CACHE_DIR).catch(() => [] as string[]);
   const nameSet = new Set(names.filter(name => ENTRY_PATTERN.test(name)));
   const pairs: Array<{ key: string; size: number; atime: number }> = [];
@@ -663,15 +702,25 @@ export async function pruneInputCache(maxBytes: number, maxObjects = Number.MAX_
     }
   }
   let objects = pairs.length;
-  if (total <= maxBytes && objects <= maxObjects) return;
+  if (total <= maxBytes && objects <= maxObjects) {
+    recordUsage(total, objects);
+    return;
+  }
+  /* Once within the limits, evict another 5% of the entries. Without this
+   * headroom a full cache would be rescanned for every new file. */
+  let extra = Math.floor(pairs.length / 20);
   pairs.sort((a, b) => a.atime - b.atime);
   for (const pair of pairs) {
-    if (total <= maxBytes && objects <= maxObjects) break;
-    await fsp.rm(path.join(SESSION_INPUT_CACHE_DIR, pair.key), { force: true }).catch(() => {});
+    if (total <= maxBytes && objects <= maxObjects && extra-- <= 0) break;
+    const removed = await fsp
+      .rm(path.join(SESSION_INPUT_CACHE_DIR, pair.key), { force: true })
+      .then(() => true, () => false);
     await fsp
       .rm(path.join(SESSION_INPUT_CACHE_DIR, `${pair.key}${META_SUFFIX}`), { force: true })
       .catch(() => {});
+    if (!removed) continue;
     total -= pair.size;
     objects -= 1;
   }
+  recordUsage(total, objects);
 }

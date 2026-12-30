@@ -320,4 +320,44 @@ describe('pushed input cache', () => {
     ).rejects.toThrow('expanded-byte mismatch');
     expect(await hasCachedInput('s1', 'mismatch')).toBe(false);
   });
+
+  test('leaves headroom when eviction brings the cache back under its quota', async () => {
+    const batch = await makeBatch(Array.from({ length: 101 }, (_, index) => ({
+      storageSessionId: 's1',
+      id: `entry-${index}`,
+      body: 'x'.repeat(32),
+      meta: { readOnly: false },
+    })));
+    await storeCachedInputs(Readable.from(batch));
+
+    await pruneInputCache(Number.MAX_SAFE_INTEGER, 100);
+
+    const names = await fsp.readdir(SESSION_INPUT_CACHE_DIR);
+    expect(names.filter(name => !name.endsWith('.json'))).toHaveLength(95);
+  });
+
+  test('enforces byte and object limits across repeated single-file stores', async () => {
+    const maxBytes = 400;
+    const maxObjects = 3;
+    for (let index = 0; index < 30; index += 1) {
+      const batch = await makeBatch([
+        {
+          storageSessionId: 's1',
+          id: `store-${index}`,
+          body: 'x'.repeat(64),
+          meta: { readOnly: false },
+        },
+      ]);
+      await storeCachedInputs(Readable.from(batch), maxBytes, undefined, maxObjects);
+      const names = await fsp.readdir(SESSION_INPUT_CACHE_DIR);
+      expect(names.filter(name => !name.endsWith('.json')).length).toBeLessThanOrEqual(maxObjects);
+    }
+
+    const names = await fsp.readdir(SESSION_INPUT_CACHE_DIR);
+    let total = 0;
+    for (const name of names) {
+      total += (await fsp.lstat(path.join(SESSION_INPUT_CACHE_DIR, name))).size;
+    }
+    expect(total).toBeLessThanOrEqual(maxBytes);
+  });
 });
