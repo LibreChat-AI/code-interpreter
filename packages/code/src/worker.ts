@@ -245,7 +245,6 @@ function errorCode(value: object): string | undefined {
   return undefined;
 }
 
-/** Edit conflicts can include source excerpts, so disclosure needs read or full-preview access. */
 /** Whether Code API answered that it does not want this, rather than being away or late. */
 function isRefusal(error: unknown): boolean {
   return error instanceof BridgeProtocolError && error.status != null &&
@@ -258,6 +257,7 @@ function carriesPicture(assignment: BridgeAssignment, settlement: BridgeSettleme
     isWorkspaceReadImageRequest(assignment.request);
 }
 
+/** Edit conflicts can include source excerpts, so disclosure needs read or full-preview access. */
 function workspaceCanReadSource(
   capabilities: BridgeWorkerCapabilities['workspaceTools'],
   workspaceId: string,
