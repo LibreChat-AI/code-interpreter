@@ -67,13 +67,13 @@ for (const backend of ['mock', 'redis'] as const) {
       });
       if (workspaceLeaseSlots) await worker.confirmReady(workerId, incarnation, generation);
     }
-    async function start(slot?: number): Promise<{
+    async function start(slot?: number, timeoutMs = 5_000): Promise<{
       controller: AbortController; completion: Promise<CodeBridgeWorkspaceSettlement>; assignment: CodeBridgeAssignment;
     }> {
       await register(['image'], slot === undefined ? undefined : 2);
       const controller = new AbortController();
       const completion = store.dispatchWorkspaceTool({
-        workerId, request, deadlineAtMs: Date.now() + 5_000, executionTimeoutMs: 5_000, signal: controller.signal,
+        workerId, request, deadlineAtMs: Date.now() + timeoutMs, executionTimeoutMs: timeoutMs, signal: controller.signal,
       });
       void completion.catch(() => undefined);
       const assignment = (await worker.lease(workerId, incarnationId, 1_000, undefined, undefined, slot))!;
@@ -204,12 +204,53 @@ for (const backend of ['mock', 'redis'] as const) {
     });
 
     test('ends with the error when Redis fails during the wait, and holds up no other picture', async () => {
-      const { completion } = await start();
+      const { completion } = await start(undefined, 1_000);
       const failed = (): Promise<never> => Promise.reject(new Error('Redis is away'));
       redis.exists = failed as unknown as Redis['exists'];
       redis.get = failed as unknown as Redis['get'];
       await expect(completion).rejects.toThrow('Redis is away');
       expect(await store.transferPicture(async () => 'next')).toBe('next');
+    });
+
+    test('is fetched after the one before it, also when a look for it got no answer', async () => {
+      const { completion, assignment } = await start();
+      const look = redis.exists.bind(redis);
+      let looks = 0;
+      redis.exists = ((key: string) => { looks += 1; return looks === 1 ? new Promise(() => undefined) : look(key); }) as Redis['exists'];
+      const read = redis.get.bind(redis);
+      const steps: string[] = [];
+      redis.get = ((key: string) => {
+        if (key === settlementKey(assignment.assignmentId)) steps.push('fetched');
+        return read(key);
+      }) as Redis['get'];
+      let finish = (): void => undefined;
+      const other = store.transferPicture(async () => {
+        await new Promise<void>(resolve => { finish = resolve; });
+        steps.push('other ends');
+      });
+      await worker.settle(workerId, assignment.assignmentId, answer(assignment));
+      for (let i = 0; i < 300 && looks < 2; i += 1) await Bun.sleep(10);
+      await Bun.sleep(100);
+      finish();
+      await other;
+      expect(await completion).toMatchObject({ status: 'fulfilled', result: { content } });
+      expect(steps).toEqual(['other ends', 'fetched']);
+    });
+
+    test('takes its turn for the last look at the deadline too', async () => {
+      const { completion, assignment } = await start(undefined, 700);
+      redis.exists = (() => Promise.reject(new Error('Redis is away'))) as unknown as Redis['exists'];
+      const evaluate = redis.eval.bind(redis);
+      const steps: string[] = [];
+      redis.eval = ((script: string, ...rest: Parameters<Redis['eval']> extends [unknown, ...infer R] ? R : never) => {
+        if (script.startsWith('local settlement')) steps.push('last look');
+        return evaluate(script, ...rest);
+      }) as Redis['eval'];
+      const other = store.transferPicture(async () => { await Bun.sleep(1_000); steps.push('other ends'); });
+      await worker.settle(workerId, assignment.assignmentId, answer(assignment));
+      expect(await completion).toMatchObject({ status: 'fulfilled', result: { content } });
+      await other;
+      expect(steps).toEqual(['other ends', 'last look']);
     });
 
     test('a refusal is stored and repeated like any other', async () => {

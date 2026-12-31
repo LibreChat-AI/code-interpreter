@@ -3182,19 +3182,32 @@ export class RedisBridgeStore {
       return settlement;
     };
     // Only look for the answer here, so that waiting for the worker holds up no other picture.
+    let pollError: unknown;
     while (!signal.aborted && Date.now() < deadlineAtMs) {
-      const settled = await boundedCommand(
-        this.redis.exists(settlementKey(assignment.assignmentId)),
-        this.redisCommandTimeoutMs,
-        'Bridge picture settlement poll',
-        signal,
-      ).catch(() => undefined);
+      let settled = 0;
+      try {
+        settled = await boundedCommand(
+          this.redis.exists(settlementKey(assignment.assignmentId)),
+          Math.max(1, Math.min(this.redisCommandTimeoutMs, deadlineAtMs - Date.now())),
+          'Bridge picture settlement poll',
+          signal,
+        );
+        pollError = undefined;
+      } catch (error) {
+        // Redis may be slow because of another picture, and fetching this one beside it would not
+        // help. Look again; only a failure that lasts until the deadline is the caller's answer.
+        if (Date.now() < deadlineAtMs) pollError = error;
+      }
       if (settled === 1) return await this.transferPicture(receive);
-      // Without an answer from Redis, or after an abort, the ordinary wait decides how this ends.
-      if (settled === undefined) break;
       await delay(POLL_INTERVAL_MS, signal);
     }
-    return await receive();
+    if (signal.aborted) return await receive();
+    // The deadline is over, so this look waits for no worker, but it can still find a picture.
+    try {
+      return await this.transferPicture(receive);
+    } catch (error) {
+      throw pollError ?? error;
+    }
   }
 
   private async waitForSettlementBytes(
