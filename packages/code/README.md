@@ -851,6 +851,14 @@ before restarting it. Use `--default-workspace --workspace-id <id>` instead for
 an application-owned default directory. `LIBRECHAT_CODE_WORKSPACE_QUARANTINE_FILE`
 may override the marker path for managed deployments.
 
+Operations that change nothing do not block a workspace this way: `read_file`,
+`search_text`, `list_files` and `preview_edit`. If an answer cannot be delivered,
+the worker stops trying up to 5 seconds before the deadline and refuses the
+request with `EXECUTION_ABORTED`. It sends that refusal, or the operation's own
+error, for up to 30 more seconds, and the workspace stays available. One case
+keeps the ordinary deadline: a failed read in a conversation worktree, because
+the first request there also creates the worktree.
+
 ## Local workspace tools (bridge preview)
 
 `@librechat/code/workspace` provides the provider-neutral foundation for
