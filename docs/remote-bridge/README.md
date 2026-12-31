@@ -201,6 +201,11 @@ curl -fsS https://code.example.com/v1/workspace-tools/execute \
   }'
 ```
 
+A picture comes back whole with `"encoding":"base64"` in place of the line
+fields, up to 10 MiB, from workers that announce `readFileFeatures: ["image"]`.
+Use this route for it: `/v1/workspace-tools/requests` refuses pictures because
+it keeps answers for 24 hours.
+
 The endpoint uses the same authenticated principal-bound worker selection,
 tenant fence, lease deadline, cancellation, and settlement lifecycle as remote
 sandbox execution. Requests must name a workspace and operation advertised by

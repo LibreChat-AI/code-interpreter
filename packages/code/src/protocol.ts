@@ -12,6 +12,10 @@ export const BRIDGE_WORKSPACE_NAME_MAX_LENGTH = 128;
 export const BRIDGE_WORKSPACE_PATH_MAX_LENGTH = 4096;
 export const BRIDGE_WORKSPACE_QUERY_MAX_LENGTH = 4096;
 export const BRIDGE_WORKSPACE_READ_MAX_BYTES = 1024 * 1024;
+/** Largest original an `encoding: 'base64'` picture read returns. */
+export const BRIDGE_WORKSPACE_READ_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
+/** Marks a settlement that carries a picture, so Code API can pace such bodies before it reads them. */
+export const BRIDGE_PICTURE_HEADER = 'X-LibreChat-Code-Picture';
 export const BRIDGE_WORKSPACE_WRITE_MAX_BYTES = 1024 * 1024;
 export const BRIDGE_WORKSPACE_EDIT_MAX_EDITS = 100;
 export const BRIDGE_WORKSPACE_READ_MAX_LINES = 500;
@@ -407,6 +411,24 @@ export function boundedHead(value: unknown): string | null {
     : null;
 }
 
+/** `image`: `read_file` may ask for a picture's bytes with `encoding: 'base64'`. */
+export type WorkspaceReadFileFeature = 'image';
+export type WorkspaceImageMimeType = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
+/** Leading bytes `workspaceImageMimeType` needs to name a picture's type. */
+export const WORKSPACE_IMAGE_HEADER_BYTES = 12;
+
+/** A picture's type by its leading bytes, never by its file name; undefined for anything else. */
+export function workspaceImageMimeType(header: Uint8Array): WorkspaceImageMimeType | undefined {
+  const bytes = Buffer.from(header.buffer, header.byteOffset, header.byteLength);
+  const starts = (signature: string, offset = 0): boolean =>
+    bytes.toString('latin1', offset, offset + signature.length) === signature;
+  if (starts('\x89PNG\r\n\x1a\n')) return 'image/png';
+  if (starts('\xff\xd8\xff')) return 'image/jpeg';
+  if (starts('GIF87a') || starts('GIF89a')) return 'image/gif';
+  if (starts('RIFF') && starts('WEBP', 8)) return 'image/webp';
+  return undefined;
+}
+
 export type WorkspaceListFileFeature = 'after_path';
 const WORKSPACE_COMMAND_RESULT_FEATURES = ['lane_git', 'resources'] as const;
 /**
@@ -524,6 +546,8 @@ export interface BridgeWorkspaceToolCapabilities {
   editFileModes?: WorkspaceEditFileMode[];
   /** Omitted by workers that cannot fence edits against a preview revision. */
   editFileFeatures?: WorkspaceEditFileFeature[];
+  /** Omitted by workers that can only read text. */
+  readFileFeatures?: WorkspaceReadFileFeature[];
   /** Omitted by workers that cannot continue a bounded file listing. */
   listFileFeatures?: WorkspaceListFileFeature[];
   /** Omitted by workers that add nothing to command results, such as lane Git state or resources. */
@@ -551,6 +575,10 @@ export interface WorkspaceReadFileRequest {
   maxLines?: number;
   /** Requests an exact bounded instruction snapshot, not a line-oriented file read. */
   instructionSha256?: string;
+  /** Requests a whole picture instead of text lines. Needs the negotiated `image` read feature. */
+  encoding?: 'base64';
+  /** With `encoding`: refuse a larger picture. Defaults to BRIDGE_WORKSPACE_READ_IMAGE_MAX_BYTES. */
+  maxBytes?: number;
 }
 
 export const REPOSITORY_INSTRUCTION_MAX_BYTES = 32 * 1024;
@@ -582,6 +610,19 @@ export interface WorkspaceReadFileResult {
   endLine: number;
   truncated: boolean;
   nextStartLine?: number;
+}
+
+/** The answer to a `read_file` request with `encoding: 'base64'`: the file's exact bytes. */
+export interface WorkspaceReadImageResult {
+  protocolVersion: BridgeProtocolVersion;
+  operation: 'read_file';
+  workspaceId: string;
+  path: string;
+  encoding: 'base64';
+  mimeType: WorkspaceImageMimeType;
+  content: string;
+  bytes: number;
+  sha256: string;
 }
 
 export interface WorkspaceSearchTextRequest {
@@ -886,6 +927,7 @@ export type WorkspaceToolRequest =
   | WorkspaceRemoveWorktreeRequest;
 export type WorkspaceToolResult =
   | WorkspaceReadFileResult
+  | WorkspaceReadImageResult
   | WorkspaceSearchTextResult
   | WorkspaceListFilesResult
   | WorkspaceWriteFileResult
@@ -905,6 +947,8 @@ const WORKSPACE_READ_REQUEST_KEYS = new Set([
   'path',
   'startLine',
   'maxLines',
+  'encoding',
+  'maxBytes',
 ]);
 const WORKSPACE_SEARCH_REQUEST_KEYS = new Set([
   'protocolVersion',
@@ -1012,6 +1056,17 @@ const WORKSPACE_READ_RESULT_KEYS = new Set([
   'truncated',
   'nextStartLine',
 ]);
+const WORKSPACE_READ_IMAGE_RESULT_KEYS = new Set([
+  'protocolVersion',
+  'operation',
+  'workspaceId',
+  'path',
+  'encoding',
+  'mimeType',
+  'content',
+  'bytes',
+  'sha256',
+]);
 const WORKSPACE_SEARCH_RESULT_KEYS = new Set([
   'protocolVersion',
   'operation',
@@ -1111,6 +1166,8 @@ export interface BridgeWorkerRegistrationResponse {
   supportedWorkspaceEditFileModes?: WorkspaceEditFileMode[];
   /** Edit features this Code API can safely route to a capability-aware worker. */
   supportedWorkspaceEditFileFeatures?: WorkspaceEditFileFeature[];
+  /** Read features this Code API can safely route to a capability-aware worker. */
+  supportedWorkspaceReadFileFeatures?: WorkspaceReadFileFeature[];
   /** Listing features this Code API can safely route to a capability-aware worker. */
   supportedWorkspaceListFileFeatures?: WorkspaceListFileFeature[];
   /** PTC languages this Code API can safely route into a selected workspace. */
@@ -1287,6 +1344,7 @@ export type WorkspaceToolErrorCode =
   | 'NOT_FOUND'
   | 'INVALID_REQUEST'
   | 'READ_LIMIT_EXCEEDED'
+  | 'NOT_AN_IMAGE'
   | 'WRITE_LIMIT_EXCEEDED'
   | 'WRITE_DISABLED'
   | 'WRITE_UNAVAILABLE'
@@ -1308,6 +1366,7 @@ const WORKSPACE_TOOL_ERROR_CODES = new Set<WorkspaceToolErrorCode>([
   'NOT_FOUND',
   'INVALID_REQUEST',
   'READ_LIMIT_EXCEEDED',
+  'NOT_AN_IMAGE',
   'WRITE_LIMIT_EXCEEDED',
   'WRITE_DISABLED',
   'WRITE_UNAVAILABLE',
@@ -1332,7 +1391,7 @@ const WORKSPACE_TOOL_ERROR_CODES = new Set<WorkspaceToolErrorCode>([
  */
 export const WORKSPACE_TOOL_ERROR_CODE_FALLBACKS: Readonly<
   Partial<Record<WorkspaceToolErrorCode, WorkspaceToolErrorCode>>
-> = { NOT_FOUND: 'INVALID_PATH', WORKSPACE_INTERRUPTED: 'EXECUTION_ABORTED', SECRETS_UNAVAILABLE: 'INVALID_REQUEST' };
+> = { NOT_FOUND: 'INVALID_PATH', WORKSPACE_INTERRUPTED: 'EXECUTION_ABORTED', SECRETS_UNAVAILABLE: 'INVALID_REQUEST', NOT_AN_IMAGE: 'INVALID_REQUEST' };
 
 export function isWorkspaceToolErrorCode(
   value: unknown,
@@ -1949,8 +2008,20 @@ export function isWorkspaceToolRequest(
       return hasOnlyKeys(request, WORKSPACE_READ_REQUEST_KEYS) &&
         typeof request.instructionSha256 === 'string' && /^[a-f0-9]{64}$/.test(request.instructionSha256) &&
         (request.path === 'AGENTS.md' || request.path === 'CLAUDE.md') &&
-        request.startLine === undefined && request.maxLines === undefined;
+        request.startLine === undefined && request.maxLines === undefined &&
+        request.encoding === undefined && request.maxBytes === undefined;
     }
+    if (request.encoding !== undefined) {
+      return hasOnlyKeys(request, WORKSPACE_READ_REQUEST_KEYS) &&
+        request.encoding === 'base64' &&
+        isSafePortableRelativePath(request.path) &&
+        request.startLine === undefined && request.maxLines === undefined &&
+        (request.maxBytes === undefined ||
+          (Number.isSafeInteger(request.maxBytes) &&
+            Number(request.maxBytes) >= 1 &&
+            Number(request.maxBytes) <= BRIDGE_WORKSPACE_READ_IMAGE_MAX_BYTES));
+    }
+    if (request.maxBytes !== undefined) return false;
     return (
       hasOnlyKeys(request, WORKSPACE_READ_REQUEST_KEYS) &&
       isSafePortableRelativePath(request.path) &&
@@ -2099,6 +2170,37 @@ export function isMeasuredWorkspaceToolResult(
   return isWorkspaceCommandResources(resources) && isWorkspaceToolResult(request, result);
 }
 
+export function isWorkspaceReadImageRequest(
+  request: WorkspaceToolRequest,
+): request is WorkspaceReadFileRequest & { encoding: 'base64' } {
+  return request.operation === 'read_file' && request.encoding === 'base64';
+}
+
+/** Checks size, hash and type of the bytes themselves, so a truncated or altered answer never passes. */
+function isWorkspaceReadImageResult(
+  request: WorkspaceReadFileRequest,
+  result: Record<string, unknown>,
+): boolean {
+  if (
+    !hasOnlyKeys(result, WORKSPACE_READ_IMAGE_RESULT_KEYS) ||
+    result.path !== request.path ||
+    result.encoding !== 'base64' ||
+    typeof result.content !== 'string' ||
+    !Number.isSafeInteger(result.bytes) ||
+    Number(result.bytes) < 1 ||
+    Number(result.bytes) > (request.maxBytes ?? BRIDGE_WORKSPACE_READ_IMAGE_MAX_BYTES) ||
+    result.content.length !== Math.ceil(Number(result.bytes) / 3) * 4
+  ) {
+    return false;
+  }
+  const content = Buffer.from(result.content, 'base64');
+  const mimeType = workspaceImageMimeType(content.subarray(0, WORKSPACE_IMAGE_HEADER_BYTES));
+  return content.byteLength === result.bytes &&
+    mimeType !== undefined &&
+    mimeType === result.mimeType &&
+    createHash('sha256').update(content).digest('hex') === result.sha256;
+}
+
 export function isWorkspaceToolResult(
   request: WorkspaceToolRequest,
   value: unknown,
@@ -2110,7 +2212,7 @@ export function isWorkspaceToolResult(
     result.protocolVersion !== BRIDGE_PROTOCOL_VERSION ||
     result.operation !== request.operation ||
     result.workspaceId !== request.workspaceId ||
-    (request.operation === 'read_file' ||
+    ((request.operation === 'read_file' && request.encoding === undefined) ||
     request.operation === 'search_text' ||
     request.operation === 'list_files'
       ? typeof result.truncated !== 'boolean'
@@ -2135,6 +2237,7 @@ export function isWorkspaceToolResult(
         result.startLine === 1 && result.endLine === result.content.split('\n').length &&
         result.nextStartLine === undefined;
     }
+    if (request.encoding !== undefined) return isWorkspaceReadImageResult(request, result);
     const startLine = request.startLine ?? 1;
     const maxLines = request.maxLines ?? 200;
         const content =
@@ -2429,6 +2532,16 @@ export function isValidBridgeWorkspaceToolCapabilities(
       ) ||
       new Set(capabilities.editFileFeatures).size !==
         capabilities.editFileFeatures.length)
+  ) {
+    return false;
+  }
+
+  if (
+    capabilities.readFileFeatures !== undefined &&
+    (!Array.isArray(capabilities.readFileFeatures) ||
+      capabilities.readFileFeatures.length !== 1 ||
+      !capabilities.operations.includes('read_file') ||
+      capabilities.readFileFeatures[0] !== 'image')
   ) {
     return false;
   }

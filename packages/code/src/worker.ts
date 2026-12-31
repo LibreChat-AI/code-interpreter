@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 
 import {
   BRIDGE_CANCELLED_WORKSPACE_SETTLEMENT_GRACE_MS,
+  BRIDGE_PICTURE_HEADER,
   BRIDGE_PROTOCOL_VERSION,
   BRIDGE_WORKSPACE_COMMAND_DEFAULT_TIMEOUT_MS,
   BRIDGE_WORKSPACE_COMMAND_MAX_TIMEOUT_MS,
@@ -12,6 +13,7 @@ import {
   isValidLinkedWorktreeName,
   isWorkspaceCommandResources,
   isWorkspaceMutationOperation,
+  isWorkspaceReadImageRequest,
   isWorkspaceToolResult,
   readBridgeCommandFailure,
   workspaceDetachedCommandKey,
@@ -191,6 +193,8 @@ const REGISTRATION_RETRY_DELAY_MS = 100;
 const CONCURRENT_HEARTBEAT_RETRIES = 1;
 const CREDENTIAL_REFRESH_RETRY_DELAY_MS = 100;
 const SETTLEMENT_RETRY_DELAY_MS = 100;
+/** What a picture leaves of its read's time, so that the worker can still refuse it. */
+const PICTURE_REFUSAL_RESERVE_MS = 5_000;
 const REJECTION_ACK_GRACE_MS = 30_000;
 /**
  * Minimum drain wait: the command ceiling, its settlement reserve, and the retry window for an
@@ -242,6 +246,18 @@ function errorCode(value: object): string | undefined {
 }
 
 /** Edit conflicts can include source excerpts, so disclosure needs read or full-preview access. */
+/** Whether Code API answered that it does not want this, rather than being away or late. */
+function isRefusal(error: unknown): boolean {
+  return error instanceof BridgeProtocolError && error.status != null &&
+    error.status < 500 && error.status !== 408 && error.status !== 429;
+}
+
+function carriesPicture(assignment: BridgeAssignment, settlement: BridgeSettlement): boolean {
+  return settlement.status === 'fulfilled' &&
+    isWorkspaceToolRequest(assignment.request) &&
+    isWorkspaceReadImageRequest(assignment.request);
+}
+
 function workspaceCanReadSource(
   capabilities: BridgeWorkerCapabilities['workspaceTools'],
   workspaceId: string,
@@ -280,6 +296,11 @@ function workspaceCapabilitiesMatch(
       (feature, index) => feature === executor.editFileFeatures?.[index],
     ) ??
       executor.editFileFeatures == null) &&
+    advertised.readFileFeatures?.length === executor.readFileFeatures?.length &&
+    (advertised.readFileFeatures?.every(
+      (feature, index) => feature === executor.readFileFeatures?.[index],
+    ) ??
+      executor.readFileFeatures == null) &&
     advertised.listFileFeatures?.length === executor.listFileFeatures?.length &&
     (advertised.listFileFeatures?.every(
       (feature, index) => feature === executor.listFileFeatures?.[index],
@@ -345,7 +366,8 @@ function registrationCompatibleCapabilities(
   const workspaceTools = capabilities.workspaceTools;
   if (
     workspaceTools == null ||
-    (workspaceTools.operations.every(
+    (workspaceTools.readFileFeatures == null &&
+      workspaceTools.operations.every(
       (operation) => operation === 'read_file' || operation === 'search_text',
     ) &&
       workspaceTools.workspaces.every(
@@ -391,6 +413,7 @@ function registrationCompatibleCapabilities(
     writeFileModes: _writeFileModes,
     editFileModes: _editFileModes,
     editFileFeatures: _editFileFeatures,
+    readFileFeatures: _readFileFeatures,
     listFileFeatures: _listFileFeatures,
     commandResultFeatures: _commandResultFeatures,
     commandFeatures: _commandFeatures,
@@ -488,6 +511,9 @@ function supportedWorkspaceCapabilities(
     registration.supportedWorkspaceEditFileFeatures?.includes(feature) &&
     (feature !== 'expected_base_sha256' || operations.includes('edit_file')),
   );
+  const readFileFeatures = desired.readFileFeatures?.filter((feature) =>
+    registration.supportedWorkspaceReadFileFeatures?.includes(feature),
+  );
   const listFileFeatures = desired.listFileFeatures?.filter((feature) =>
     registration.supportedWorkspaceListFileFeatures?.includes(feature),
   );
@@ -512,6 +538,7 @@ function supportedWorkspaceCapabilities(
     writeFileModes: _writeFileModes,
     editFileModes: _editFileModes,
     editFileFeatures: _editFileFeatures,
+    readFileFeatures: _readFileFeatures,
     listFileFeatures: _listFileFeatures,
     commandResultFeatures: _commandResultFeatures,
     commandFeatures: _commandFeatures,
@@ -536,6 +563,9 @@ function supportedWorkspaceCapabilities(
         : {}),
       ...(supportsEditRequests && editFileFeatures?.length
         ? { editFileFeatures }
+        : {}),
+      ...(operations.includes('read_file') && readFileFeatures?.length
+        ? { readFileFeatures }
         : {}),
       ...(operations.includes('list_files') && listFileFeatures?.length
         ? { listFileFeatures }
@@ -2235,6 +2265,14 @@ export class BridgeWorker {
           }
         }
         if (
+          isWorkspaceReadImageRequest(workspaceRequest) &&
+          !advertised.readFileFeatures?.includes('image')
+        ) {
+          throw new BridgeProtocolError(
+            'Workspace read feature is not advertised',
+          );
+        }
+        if (
           workspaceRequest.operation === 'list_files' &&
           workspaceRequest.afterPath !== undefined &&
           !advertised.listFileFeatures?.includes('after_path')
@@ -2712,6 +2750,8 @@ export class BridgeWorker {
           recoveryHeartbeatController.abort();
           await recoveryHeartbeat;
         }
+      } else if (carriesPicture(assignment, settlement)) {
+        await this.settlePicture(assignment, settlement, localDeadlineAtMs, signal);
       } else {
         await this.settleWithRetry(
           assignment,
@@ -3065,6 +3105,41 @@ export class BridgeWorker {
     return WORKSPACE_TOOL_ERROR_CODE_FALLBACKS[code] ?? code;
   }
 
+  /**
+   * On a slow connection a picture can take longer than its read has left. The read changed
+   * nothing, so the worker then refuses it: an answer that never arrives would block the workspace.
+   */
+  private async settlePicture(
+    assignment: BridgeAssignment,
+    settlement: BridgeSettlement,
+    deadlineAtMs: number,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const reserveMs = Math.min(PICTURE_REFUSAL_RESERVE_MS, Math.max(0, deadlineAtMs - Date.now()) / 4);
+    try {
+      return await this.settleWithRetry(assignment, settlement, deadlineAtMs - reserveMs, signal);
+    } catch (error) {
+      if (signal?.aborted === true || isRefusal(error)) throw error;
+    }
+    const { protocolVersion, generation, leaseToken, incarnationId } = settlement;
+    try {
+      await this.settleWithRetry(
+        assignment,
+        {
+          protocolVersion, generation, leaseToken, incarnationId,
+          status: 'rejected',
+          errorCode: 'EXECUTION_ABORTED',
+          error: 'The picture took too long to send. Read a smaller copy of it.',
+        },
+        deadlineAtMs + (this.options.rejectionAckGraceMs ?? REJECTION_ACK_GRACE_MS),
+        signal,
+      );
+    } catch (error) {
+      // Refused because the picture did arrive and only its receipt was lost.
+      if (!(error instanceof BridgeProtocolError && error.code === 'ASSIGNMENT_FENCED')) throw error;
+    }
+  }
+
   private async settleWithRetry(
     assignment: BridgeAssignment,
     settlement: BridgeSettlement,
@@ -3079,6 +3154,7 @@ export class BridgeWorker {
         (assignment.executionKind === 'workspace_tool' &&
           isWorkspaceToolRequest(assignment.request) &&
           isWorkspaceMutationOperation(assignment.request.operation)));
+    const picture = carriesPicture(assignment, settlement);
     if (signal?.aborted === true) {
       if (assignment.runtimeSessionId != null || fulfilledWorkspaceMutation) {
         throw await this.quarantineWorkspace(
@@ -3110,6 +3186,8 @@ export class BridgeWorker {
             this.assignmentUrl(assignment, 'settle'),
             settlement,
             settlementController.signal,
+            undefined,
+            picture ? { [BRIDGE_PICTURE_HEADER]: '1' } : undefined,
           );
           return;
         } catch (error) {
@@ -3272,11 +3350,13 @@ export class BridgeWorker {
     body: object,
     signal?: AbortSignal,
     onResponseHeaders?: (response: Response) => void,
+    headers?: Record<string, string>,
   ): Promise<T> {
     const requestBody = JSON.stringify(body);
     const response = await this.fetchImpl(url, {
       method: 'POST',
       headers: {
+        ...headers,
         ...this.authorizationHeaders(url, requestBody),
         'Content-Type': 'application/json',
       },

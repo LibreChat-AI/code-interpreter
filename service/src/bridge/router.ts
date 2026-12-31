@@ -21,7 +21,8 @@ import {
   WORKSPACE_EDIT_FILE_FEATURES,
 } from '../../../packages/code/src/protocol';
 import { BridgePairingError, RedisBridgePairingStore } from './pairing';
-import { BridgeStoreError, RedisBridgeStore } from './store';
+import { BridgeStoreError, RedisBridgeStore, carriesPicture } from './store';
+import { pictureIntake } from './picture-intake';
 import { aboveLimit, knownFields, tooLarge } from './settlement';
 import { splitCheckpointSettlement } from './checkpoint';
 import { parseCheckpointProofRequest } from './checkpoint-proof';
@@ -31,6 +32,10 @@ const MAX_LEASE_WAIT_MS = 30_000;
 /** Pairing, enrollment, recovery and operator requests are a few fields; so is most of what a worker sends. */
 const CONTROL_BODY_BYTES = 64 * 1024;
 const DEFAULT_WORK_BODY_LIMIT = '50mb';
+/** Bodies with pictures one process holds at a time: four of the largest, or many ordinary screenshots. */
+const PICTURE_INTAKE_BYTES = 64 * 1024 * 1024;
+/** A read has 30 seconds in all, so a picture that takes longer to arrive comes too late anyway. */
+const PICTURE_ARRIVAL_MS = 30_000;
 /** A registration names at most 32 workspaces and a few lists of features. */
 const REGISTRATION_BODY_BYTES = 1024 * 1024;
 const BRIDGE_BINDING_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -183,6 +188,7 @@ export function createBridgeRouter(options: BridgeRouterOptions): Router {
   const work = json({ limit: options.bodyLimit ?? DEFAULT_WORK_BODY_LIMIT });
   const registration = json({ limit: REGISTRATION_BODY_BYTES });
   const resultMaxBytes = options.resultMaxBytes ?? 0;
+  const pictures = pictureIntake(PICTURE_INTAKE_BYTES, PICTURE_ARRIVAL_MS);
 
   const bearerToken = (req: Request): string =>
     req
@@ -303,8 +309,8 @@ export function createBridgeRouter(options: BridgeRouterOptions): Router {
 
   const worker = (body: RequestHandler): RequestHandler[] =>
     options.authMode === 'paired'
-      ? [heldCredential, body, pairedWorkerAuth]
-      : [staticWorkerAuth, body];
+      ? [heldCredential, pictures, body, pairedWorkerAuth]
+      : [staticWorkerAuth, pictures, body];
   const workerAuth = worker(work);
 
   const browserEnrollmentEnabled = options.authMode === 'paired' &&
@@ -683,6 +689,7 @@ router.post(
         supportedWorkspaceWriteFileModes: ['replace', 'create'],
         supportedWorkspaceEditFileModes: ['single', 'batch'],
         supportedWorkspaceEditFileFeatures: [...WORKSPACE_EDIT_FILE_FEATURES],
+        supportedWorkspaceReadFileFeatures: ['image'],
         supportedWorkspaceListFileFeatures: ['after_path'],
         ...(options.store.laneGitEnabled || options.store.commandResourcesEnabled
           ? {
@@ -699,7 +706,7 @@ router.post(
         supportedWorkspaceProgrammaticLanguages: ['bash'],
         supportedWorkspaceInstanceTypes: ['git_worktree'],
         supportedWorkspaceScopes: ['git_linked_worktree'],
-        supportedWorkspaceToolErrorCodes: ['NOT_FOUND', 'WORKSPACE_INTERRUPTED', 'SECRETS_UNAVAILABLE'],
+        supportedWorkspaceToolErrorCodes: ['NOT_FOUND', 'WORKSPACE_INTERRUPTED', 'SECRETS_UNAVAILABLE', 'NOT_AN_IMAGE'],
       });
     } catch (error) {
       if (error instanceof BridgeStoreError) {
@@ -974,19 +981,22 @@ router.post(
             settlement, settlementController.signal,
             (res.locals.bridgeWorkerAuthorization as {identityId: string} | undefined)?.identityId,
             undefined, res.locals.bridgeWorkerAuthorization);
-        } else await options.store.settle(
-          req.params.workerId,
-          req.params.assignmentId,
-          settlement,
-          settlementController.signal,
-          (
-            res.locals.bridgeWorkerAuthorization as
-              | { identityId: string }
-              | undefined
-          )?.identityId,
-          req.path.endsWith('/quarantine'),
-          undefined, res.locals.bridgeWorkerAuthorization,
-        );
+        } else {
+          const settle = (): Promise<void> => options.store.settle(
+            req.params.workerId,
+            req.params.assignmentId,
+            settlement,
+            settlementController.signal,
+            (
+              res.locals.bridgeWorkerAuthorization as
+                | { identityId: string }
+                | undefined
+            )?.identityId,
+            req.path.endsWith('/quarantine'),
+            undefined, res.locals.bridgeWorkerAuthorization,
+          );
+          await (carriesPicture(settlement) ? options.store.transferPicture(settle) : settle());
+        }
         if (!settlementController.signal.aborted) {
           res.json({
             protocolVersion: BRIDGE_PROTOCOL_VERSION,

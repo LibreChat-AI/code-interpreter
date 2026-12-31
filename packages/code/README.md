@@ -862,6 +862,15 @@ requests. On a host where a root cannot be held by descriptor, the worker says
 so at startup, checks that root's paths by name, and never advertises
 `import_file` for it.
 
+`read_file` returns text lines. With `encoding: 'base64'` it returns a whole
+picture instead: PNG, JPEG, GIF or WebP, recognised by its leading bytes and
+never by its file name, up to 10 MiB or a lower `maxBytes` from the request. The
+answer carries `mimeType`, `bytes` and `sha256`. Anything else is refused with
+`NOT_AN_IMAGE` after 12 bytes, a larger picture with `READ_LIMIT_EXCEEDED`. Path,
+symlink and workspace rules are those of a text read. The worker announces
+`readFileFeatures: ['image']` only to a Code API that offers it in
+`supportedWorkspaceReadFileFeatures`, so either side can be updated first.
+
 `import_file` copies one stored chat upload into a writable workspace as a
 binary-safe file. It is on by default whenever the worker can perform it:
 writes are enabled and `LIBRECHAT_CODE_FILE_RELAY_UPSTREAM` names the
