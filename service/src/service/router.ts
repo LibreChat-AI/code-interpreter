@@ -16,7 +16,9 @@ import {
 } from '../middleware/limits';
 import { internalServiceHeaders } from '../internal-service-auth';
 import { resolveSessionKey, resolveOutputBucketSessionKey, SessionKeyResolutionError, parseUploadSessionKeyInput, type SessionKeyInput } from '../session-key';
-import { pyQueue, otherQueue, pyQueueEvents, otherQueueEvents, queueNames, connection } from '../queue';
+import { pyQueue, otherQueue, pyQueueEvents, otherQueueEvents, queueNames, connection, jobCancellationRegistry } from '../queue';
+import { observeRequestDisconnect } from '../request-disconnect';
+import { waitForJobWithCancellation } from '../job-cancellation';
 import { sleep, getAxiosErrorDetails, publicExecutionFailure } from '../utils';
 import { env, jobCompletionWaitTimeoutMs, planLimits, resolveLanguage } from '../config';
 import { createPayload } from '../payload';
@@ -49,6 +51,8 @@ const JOB_COMPLETION_WAIT_TIMEOUT_MS = jobCompletionWaitTimeoutMs(
   env.LAMBDA_MICROVM_LAUNCH_TIMEOUT_MS,
   env.EGRESS_GATEWAY_REVOKE_TIMEOUT_MS,
 );
+const JOB_CANCELLATION_TTL_SECONDS =
+  Math.ceil(JOB_COMPLETION_WAIT_TIMEOUT_MS / 1000) + 60;
 
 const UPLOAD_TIMEOUT_MS = 30_000;
 
@@ -256,6 +260,10 @@ async function exec(
     ? 'stateless'
     : env.RUNTIME_SESSION_MODE;
 
+  /* Observed before the first await so a client that leaves while the request
+   * is still being prepared is noticed too. */
+  const disconnect = observeRequestDisconnect(req, res);
+
   // A run on the person's own connected computer uses none of the shared sandboxes.
   if (bridgeWorkerId == null && !(await admit(req, res, userId, entered))) return;
 
@@ -338,6 +346,13 @@ async function exec(
     const queueEvents = language === Languages.py ? pyQueueEvents : otherQueueEvents;
     const queueName = language === Languages.py ? queueNames.python : queueNames.other;
 
+    if (disconnect.isDisconnected()) {
+      logger.info(`[${INSTANCE_ID}] Client disconnected before job ${session_id} was queued`);
+      return;
+    }
+
+    const submittedAtMs = Date.now();
+    const deadlineAtMs = submittedAtMs + env.JOB_TIMEOUT;
     const job = await withSpan('codeapi.job.enqueue', {
       'messaging.system': 'bullmq',
       'messaging.destination.name': queueName,
@@ -364,6 +379,11 @@ async function exec(
         ...(bridgeWorkerId != null ? { bridgeWorkerId } : {}),
         ...(runtimeSessionId != null ? { runtimeSessionId } : {}),
         runtimeSessionMode,
+        /* Aborting a running job discards its persistent session workspace, so
+         * a job that owns one is only cancelled while it is still queued. */
+        cancellable: runtimeSessionId == null,
+        deadlineAtMs,
+        cancellationTtlSeconds: JOB_CANCELLATION_TTL_SECONDS,
         executionManifestClaims: sandboxSecurity.executionManifestClaims,
         egressGrantClaims: sandboxSecurity.egressGrantClaims,
         egressGrantToken: sandboxSecurity.egressGrantToken,
@@ -379,37 +399,48 @@ async function exec(
         },
         attempts: 1,
         jobId: session_id,
+        timestamp: submittedAtMs,
       });
     }, 'PRODUCER');
     jobsSubmitted.inc({ language });
-
-    req.on('close', async () => {
-      try {
-        await job.remove();
-        logger.info(`[${INSTANCE_ID}] Job ${job.id} removed due to client disconnect`);
-      } catch (error) {
-        logger.error(`[${INSTANCE_ID}] Error removing job ${job.id} on client disconnect:`, error);
-      }
-    });
 
     const result = await withSpan('codeapi.job.wait_until_finished', {
       'messaging.system': 'bullmq',
       'messaging.destination.name': queueName,
       'codeapi.language': language,
       'codeapi.execution_profile': env.EXECUTION_PROFILE,
-    }, () => job.waitUntilFinished(queueEvents, JOB_COMPLETION_WAIT_TIMEOUT_MS), 'CONSUMER');
+    }, () => waitForJobWithCancellation<t.ExecuteResult>({
+      commands: connection,
+      registry: jobCancellationRegistry,
+      job,
+      events: queueEvents,
+      timeoutMs: JOB_COMPLETION_WAIT_TIMEOUT_MS,
+      cancellationTtlSeconds: JOB_CANCELLATION_TTL_SECONDS,
+      deadlineAtMs,
+      signal: disconnect.signal,
+      /* The handler waits for a job it may not stop, so that the user's run
+       * stays counted for as long as it uses a sandbox. */
+      queuedOnly: runtimeSessionId != null,
+    }), 'CONSUMER');
+    if (disconnect.isDisconnected()) return;
 
     if (!isSyntheticRequest) {
       logger.info('Execution completed', { session_id, user_id });
     }
     return res.status(200).json(result);
   } catch (error) {
+    if (disconnect.isDisconnected()) {
+      logger.info(`[${INSTANCE_ID}] Job ${session_id} ended after client disconnect: ${(error as Error).message}`);
+      return;
+    }
     logger.error(`[${INSTANCE_ID}] Session ID: ${session_id} | User ID: ${user_id} | Error during execution:`, error);
     const publicFailure = publicExecutionFailure(error);
     if (publicFailure) {
       return res.status(publicFailure.status).json(publicFailure.body);
     }
     return res.status(500).json({ error: 'Internal server error' });
+  } finally {
+    disconnect.dispose();
   }
 }
 

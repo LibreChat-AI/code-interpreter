@@ -27,6 +27,7 @@ export async function pollBlockingExecution(
   id: string,
   timeout: number,
   deps: BlockingPollDependencies,
+  signal?: AbortSignal,
 ): Promise<{
   status: 'waiting' | 'completed' | 'error';
   pending_calls?: t.ProgrammaticToolCall[];
@@ -38,7 +39,7 @@ export async function pollBlockingExecution(
   artifact_truncation?: t.ArtifactTruncation;
 }> {
   const start = deps.now();
-  while (deps.now() - start < timeout) {
+  while (deps.now() - start < timeout && signal?.aborted !== true) {
     const execution = await deps.getExecutionState(id);
     if (execution?.jobCompleted === true) {
       // Preserve the inline result fallback for in-flight jobs from older binaries.

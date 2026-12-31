@@ -7,6 +7,7 @@ async function probe(script: string, environment: Record<string, string>): Promi
   const child = Bun.spawn([process.execPath, '-e', `
     import { mock } from 'bun:test';
     import assert from 'node:assert/strict';
+    import { EventEmitter } from 'node:events';
     import RedisMock from 'ioredis-mock';
     const passthrough = (_req, _res, next) => next();
     mock.module('./src/middleware/auth', () => ({ sessionAuth: passthrough }));
@@ -22,14 +23,16 @@ async function probe(script: string, environment: Record<string, string>): Promi
     const queue = () => ({ add: async (_name, data) => {
       let end;
       const finished = new Promise((done) => { end = done; });
-      submitted.push({ data, end: () => end({ ok: true }) });
-      return { waitUntilFinished: () => finished, remove: async () => {} };
+      const job = { data, state: 'active', end: () => end({ ok: true }) };
+      const id = String(submitted.push(job));
+      return { id, queueName: 'python', waitUntilFinished: () => finished,
+        getState: async () => job.state, remove: async () => {} };
     }});
     const connection = new RedisMock();
     mock.module('./src/queue', () => ({
       pyQueue: queue(), otherQueue: queue(),
       pyQueueEvents: {}, otherQueueEvents: {}, queueNames: { python: 'python', other: 'other' },
-      connection, jobCancellationRegistry: {},
+      connection, jobCancellationRegistry: { register: async () => {}, unregister: async () => {} },
       getExecutionQueueBinding: () => ({ queue: queue(), events: {}, language: 'python' }),
       getExistingExecutionJob: async () => undefined,
     }));
@@ -46,18 +49,17 @@ async function probe(script: string, environment: Record<string, string>): Promi
       return routes.stack.find(layer => layer.route?.path === '/exec/programmatic').route.stack.at(-1).handle;
     }
     function request(body, userId = 'user', codeWorkerId, handle = handler) {
-      const listen = () => req;
-      const req = {
-        body, headers: {}, header: () => undefined, on: listen, once: listen, off: listen, removeListener: listen, originalUrl: '/v1/exec',
+      const req = Object.assign(new EventEmitter(), {
+        body, headers: {}, header: () => undefined, originalUrl: '/v1/exec',
         codeApiPrincipal: { userId, tenantId: 'tenant', principalSource: 'none', codeWorkerId },
         codeApiAuthContext: { userId, tenantId: 'tenant' },
-      };
-      const res = {
-        headers: {}, on: () => res, once: () => res, off: () => res, removeListener: () => res,
+      });
+      const res = Object.assign(new EventEmitter(), {
+        headers: {},
         setHeader(name, value) { this.headers[name.toLowerCase()] = value; },
         status(code) { this.statusCode = code; return this; },
         json(body) { this.body = body; return this; },
-      };
+      });
       return { res, done: handle(req, res) };
     }
     async function queued(count) {
@@ -113,6 +115,29 @@ test('a user with their limit of runs waiting or running is told to retry, in th
     for (const key of await connection.keys('exec:active:*')) {
       assert.equal(await connection.zcard(key), 0, 'nothing stays counted');
     }
+  `, { CODEAPI_EXEC_MAX_ACTIVE_PER_USER: '2', LOCAL_MODE: 'false' });
+}, 20000);
+
+test('a client that leaves gets its place back when its run no longer uses a sandbox', async () => {
+  await probe(`
+    env.RUNTIME_SESSION_MODE = 'affinity';
+    // A run that owns a session workspace is not stopped once it has started.
+    const kept = { ...run, runtime_session_hint: 'conversation' };
+    const running = request(kept);
+    await queued(1);
+    const waiting = request(kept);
+    await queued(2);
+    submitted[1].state = 'waiting';
+
+    running.res.emit('close');
+    waiting.res.emit('close');
+    await waiting.done;
+    await new Promise((done) => setTimeout(done, 50));
+    assert.equal(await connection.zcard('exec:active:tenant:user'), 1, 'only the queued run gave its place back');
+
+    submitted[0].end();
+    await running.done;
+    assert.equal(await connection.zcard('exec:active:tenant:user'), 0);
   `, { CODEAPI_EXEC_MAX_ACTIVE_PER_USER: '2', LOCAL_MODE: 'false' });
 }, 20000);
 

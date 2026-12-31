@@ -87,14 +87,15 @@ async function retryToolCallServerRequest<T>(
 **When client disconnects mid-execution:**
 
 ```typescript
-req.on('close', async () => {
-  // 1. Remove job from queue (if not started)
-  await job.remove();
-  
-  // 2. Cleanup execution state in Redis
-  // 3. Cleanup Tool Call Server session
-  await cleanupExecution(execution_id);
-});
+const { signal } = observeRequestDisconnect(req, res);
+
+// 1. Remove the job if it is still queued, otherwise tell its worker to stop.
+//    A result that was already committed is kept.
+await waitForJobWithCancellation({ job, signal, /* ... */ });
+
+// 2. Cleanup execution state in Redis
+// 3. Cleanup Tool Call Server session
+await cleanupExecution(execution_id, 'blocking');
 ```
 
 **Prevents:**
