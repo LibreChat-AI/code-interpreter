@@ -63,6 +63,7 @@ router.use(
     configuredWorkerId: env.BRIDGE_WORKER_ID,
     dynamicWorkers: env.BRIDGE_DYNAMIC_WORKERS,
     timeoutMs: env.JOB_TIMEOUT,
+    resultMaxBytes: env.BRIDGE_RESULT_MAX_BYTES,
     imports,
   }),
 );

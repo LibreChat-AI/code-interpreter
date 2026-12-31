@@ -14,12 +14,14 @@ import { BridgeStoreError } from '../bridge/store';
 import { checkServiceShutDown } from '../lifecycle';
 import {
   isWorkspaceToolRequest,
+  isWorkspaceReadImageRequest,
   isWorkspaceLifecycleOperation,
   isBridgeWorkspaceImportFileRequest,
   readBridgeCommandFailure,
   BRIDGE_WORKSPACE_COMMAND_DEFAULT_TIMEOUT_MS,
   BRIDGE_WORKSPACE_COMMAND_SETTLEMENT_RESERVE_MS,
   BRIDGE_WORKSPACE_IMPORT_FILE_TIMEOUT_MS,
+  BRIDGE_WORKSPACE_READ_IMAGE_MAX_BYTES,
 } from '../../../packages/code/src/protocol';
 import {
   CODEAPI_BRIDGE_WORKER_HEADER,
@@ -44,6 +46,8 @@ function statusForCaller(status: WorkspaceRequestStatus, acceptsResources: boole
 
 const MAX_WORKSPACE_QUEUE_WAIT_MS = 5 * 60_000;
 const DEFAULT_WORKSPACE_QUEUE_WAIT_MS = 30_000;
+/** Room for the fields around a picture's content: path, hash, lease. */
+const IMAGE_ANSWER_FIELDS_BYTES = 32 * 1024;
 const WORKSPACE_QUEUE_WAIT_HEADER = 'X-LibreChat-Workspace-Queue-Wait-Ms';
 
 interface WorkspaceToolsRouterOptions {
@@ -53,6 +57,8 @@ interface WorkspaceToolsRouterOptions {
   configuredWorkerId: string;
   dynamicWorkers: boolean;
   timeoutMs?: number;
+  /** The bridge's limit for one stored answer in bytes; 0 or absent is no limit. */
+  resultMaxBytes?: number;
   queueTimeoutMs?: number;
   isShuttingDown?: () => boolean;
   /** Present only when this Code API can mint egress grants for `import_file`. */
@@ -63,6 +69,12 @@ function asyncRoute(handler: (req: AuthenticatedRequest, res: Response) => Promi
   return (req, res, next) => {
     void handler(req as AuthenticatedRequest, res).catch(next);
   };
+}
+
+/** The largest picture whose base64 answer the bridge still stores, so a worker refuses it before sending. */
+function imageBytesWithin(resultMaxBytes = 0): number {
+  if (resultMaxBytes <= 0) return BRIDGE_WORKSPACE_READ_IMAGE_MAX_BYTES;
+  return Math.max(1, Math.floor((resultMaxBytes - IMAGE_ANSWER_FIELDS_BYTES) / 4) * 3);
 }
 
 export function bridgeStoreStatus(error: BridgeStoreError): number {
@@ -115,6 +127,12 @@ export function createWorkspaceToolsRouter(options: WorkspaceToolsRouterOptions)
       });
       return;
     }
+    if (durable && isWorkspaceReadImageRequest(req.body)) {
+      // Durable answers are kept for a day; a picture is only ever handed on.
+      outcome.errorCode = 'INVALID_WORKSPACE_TOOL_REQUEST';
+      res.status(400).json({ error: 'Pictures can only be read with /workspace-tools/execute', code: 'INVALID_WORKSPACE_TOOL_REQUEST' });
+      return;
+    }
     if (req.body.operation === 'import_file') {
       if (options.imports == null) {
         outcome.errorCode = 'IMPORT_UNAVAILABLE';
@@ -154,12 +172,18 @@ export function createWorkspaceToolsRouter(options: WorkspaceToolsRouterOptions)
           principalId: principal.userId,
         }),
       };
-    const request: WorkspaceToolRequest = principalRequest.operation === 'execute_command'
-      ? { ...principalRequest, timeoutMs: Math.min(
+    let request: WorkspaceToolRequest = principalRequest;
+    if (principalRequest.operation === 'execute_command') {
+      request = { ...principalRequest, timeoutMs: Math.min(
         principalRequest.timeoutMs ?? BRIDGE_WORKSPACE_COMMAND_DEFAULT_TIMEOUT_MS,
         options.timeoutMs ?? Number.MAX_SAFE_INTEGER,
-      ) }
-      : principalRequest;
+      ) };
+    } else if (isWorkspaceReadImageRequest(principalRequest)) {
+      request = { ...principalRequest, maxBytes: Math.min(
+        principalRequest.maxBytes ?? BRIDGE_WORKSPACE_READ_IMAGE_MAX_BYTES,
+        imageBytesWithin(options.resultMaxBytes),
+      ) };
+    }
     let executionBudgetMs = Math.min(options.timeoutMs ?? 30_000, 30_000);
     if (request.operation === 'execute_command') executionBudgetMs = request.timeoutMs! + BRIDGE_WORKSPACE_COMMAND_SETTLEMENT_RESERVE_MS;
     if (request.operation === 'import_file') {

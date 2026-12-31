@@ -15,6 +15,7 @@ import { applyPrincipal } from '../auth/principal';
 import { BridgeStoreError } from '../bridge/store';
 import { principalWorkspaceInstanceId } from '../bridge/workspace-instance';
 import { bridgeStoreStatus, createWorkspaceToolsRouter } from './router';
+import type { RedisWorkspaceRequests } from './requests';
 import type { WorkspaceToolRequest } from '../../../packages/code/src/protocol';
 
 let server: Server | undefined;
@@ -120,6 +121,46 @@ test.each<[WorkspaceToolRequest, number, number?, number?, number?]>([
   const expectedQueueBudget = Math.min(advertisedQueueWaitMs ?? 30_000, queueTimeoutMs ?? 300_000);
   expect(queueRemaining).toBeGreaterThan(expectedQueueBudget - 1000);
   expect(queueRemaining).toBeLessThanOrEqual(expectedQueueBudget);
+});
+
+test('reads pictures only on the direct route and never asks for more than the bridge stores', async () => {
+  const dispatched: WorkspaceToolRequest[] = [];
+  const submitted: unknown[] = [];
+  for (const resultMaxBytes of [undefined, 16 * 1024 * 1024, 1024 * 1024]) {
+    const app = express();
+    app.use(json());
+    app.use((req, _res, next) => {
+      applyPrincipal(req, { userId: 'user-1', tenantId: 'tenant-1', principalSource: 'librechat_jwt', codeWorkerId: 'user-worker' });
+      next();
+    });
+    app.use(createWorkspaceToolsRouter({
+      backend: 'remote-bridge', configuredWorkerId: 'user-worker', dynamicWorkers: false, resultMaxBytes,
+      requests: { submit: async (args: unknown) => { submitted.push(args); } } as unknown as RedisWorkspaceRequests,
+      store: { async dispatchWorkspaceTool(args) {
+        dispatched.push(args.request);
+        return { protocolVersion: 1, generation: 1, leaseToken: 'lease', incarnationId: 'incarnation', status: 'rejected', error: 'no picture', errorCode: 'NOT_AN_IMAGE' };
+      } },
+    }));
+    const listener = createServer(app);
+    await new Promise<void>(resolve => listener.listen(0, '127.0.0.1', resolve));
+    const address = listener.address();
+    if (address == null || typeof address === 'string') throw new Error('Missing listener');
+    const post = (route: string, extra = {}): Promise<Response> => fetch(`http://127.0.0.1:${address.port}/workspace-tools/${route}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ protocolVersion: 1, operation: 'read_file', workspaceId: 'primary', path: 'shot.png', encoding: 'base64', ...extra }),
+    });
+    const refused = await post('requests');
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toMatchObject({ error: expect.stringContaining('/workspace-tools/execute') });
+    const direct = await post('execute');
+    expect(direct.status).toBe(422);
+    expect(await direct.json()).toMatchObject({ code: 'NOT_AN_IMAGE' });
+    await (await post('execute', { maxBytes: 1000 })).json();
+    listener.close();
+  }
+  expect(submitted).toEqual([]);
+  const limits = dispatched.map(request => request.operation === 'read_file' ? request.maxBytes : undefined);
+  expect(limits).toEqual([10 * 1024 * 1024, 1000, 10 * 1024 * 1024, 1000, 761_856, 1000]);
 });
 
 test.each([0, 300_001, Number.POSITIVE_INFINITY])('rejects an unbounded queue override (%s)', (queueTimeoutMs) => {

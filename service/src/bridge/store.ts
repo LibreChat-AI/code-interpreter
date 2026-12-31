@@ -20,6 +20,7 @@ import {
     isWorkspaceDetachedCommandKey,
     isWorkspaceMutationOperation,
     isWorkspaceLifecycleOperation,
+    isWorkspaceReadImageRequest,
     isWorkspaceToolRequest,
     isWorkspaceToolResult,
     readBridgeCommandFailure,
@@ -292,6 +293,9 @@ function supportsWorkspaceTool(
       request.workspaceInstanceId === undefined &&
       workspace.operations?.includes(request.operation) === true;
   }
+  if (isWorkspaceReadImageRequest(request)) {
+    return capabilities.readFileFeatures?.includes('image') === true;
+  }
   if (request.operation === 'list_files' && request.afterPath !== undefined) {
     return capabilities?.listFileFeatures?.includes('after_path') === true;
   }
@@ -551,6 +555,21 @@ function settlementKey(assignmentId: string): string {
   return `${PREFIX}:assignment:${assignmentId}:settlement`;
 }
 
+/**
+ * What stays of a settlement whose picture was delivered. It is no answer, only the proof a
+ * worker's repeated settlement or cleanup acknowledgement needs until the assignment expires.
+ */
+function deliveredSettlement(serialized: string): string {
+  return JSON.stringify({ status: 'delivered', sha1: createHash('sha1').update(serialized).digest('hex') });
+}
+
+/** Whether a settlement holds a picture's bytes, by its own fields: it may still be invalid. */
+export function carriesPicture(settlement: CodeBridgeSettlement): boolean {
+  if (settlement.status !== 'fulfilled') return false;
+  const result: unknown = settlement.result;
+  return typeof result === 'object' && result !== null && 'encoding' in result && result.encoding === 'base64';
+}
+
 function assignmentDeadlineKey(assignmentId: string): string {
   return `${PREFIX}:assignment:${assignmentId}:deadline`;
 }
@@ -693,6 +712,7 @@ async function boundedCommand<T>(
 
 export class RedisBridgeStore {
   private readonly restoreDispatch?: RestoreDispatchEnrollment;
+  private pictureTransfers: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly redis: Redis,
@@ -770,6 +790,17 @@ export class RedisBridgeStore {
       this.assertDispatchActive(args.signal, args.deadlineAtMs);
       throw error;
     }
+  }
+
+  /**
+   * Runs the step that moves a picture into or out of Redis, one at a time in this process.
+   * A picture is up to 14 MB as base64 and is copied several times on its way, over the one
+   * connection every other command uses. Only that short step waits here, never a worker or caller.
+   */
+  async transferPicture<T>(step: () => Promise<T>): Promise<T> {
+    const turn = this.pictureTransfers.then(step);
+    this.pictureTransfers = turn.then(() => undefined, () => undefined);
+    return await turn;
   }
 
   private async leaseCommand<T>(
@@ -2281,6 +2312,7 @@ export class RedisBridgeStore {
       signal,
       'Bridge settlement existing read',
     );
+    if (existingSettlement != null && existingSettlement === deliveredSettlement(serializedSettlement)) return;
     if (existingSettlement != null && existingSettlement !== serializedSettlement) {
       // A retry of a committed settlement must stay recognizable whichever way this replica's
       // lane Git or command resources setting differs from the replica that committed it.
@@ -2492,6 +2524,15 @@ export class RedisBridgeStore {
         settlement = JSON.parse(committed) as AnyCodeBridgeSettlement;
         accepted = 2;
       }
+    }
+    if (accepted === -1 && settlement.status === 'fulfilled') {
+      // A concurrent delivery of the same answer may already have been committed and handed on.
+      const committed = await this.leaseCommand(
+        this.redis.get(settlementKey(assignmentId)),
+        signal,
+        'Bridge settlement concurrent read',
+      );
+      if (committed === deliveredSettlement(serializedSettlement)) accepted = 2;
     }
     if (accepted === -1) {
       logFenced('settle', workerId, assignmentId, 'different_result');
@@ -3117,7 +3158,27 @@ export class RedisBridgeStore {
     deadlineAtMs: number,
     signal: AbortSignal,
   ): Promise<CodeBridgeSettlement> {
-    return JSON.parse(await this.waitForSettlementBytes(assignment, deadlineAtMs, signal)) as CodeBridgeSettlement;
+    const receive = async (): Promise<CodeBridgeSettlement> => {
+      const raw = await this.waitForSettlementBytes(assignment, deadlineAtMs, signal);
+      const settlement = JSON.parse(raw) as CodeBridgeSettlement;
+      if (carriesPicture(settlement)) {
+        await this.forgetDeliveredSettlement(assignment.assignmentId, raw);
+      }
+      return settlement;
+    };
+    if (!isWorkspaceToolRequest(assignment.request) || !isWorkspaceReadImageRequest(assignment.request)) return receive();
+    // Only look for the answer here, so that waiting for the worker holds up no other picture.
+    while (!signal.aborted && Date.now() < deadlineAtMs) {
+      const settled = await boundedCommand(
+        this.redis.exists(settlementKey(assignment.assignmentId)),
+        this.redisCommandTimeoutMs,
+        'Bridge picture settlement poll',
+        signal,
+      ).catch(() => 0);
+      if (settled === 1) return await this.transferPicture(receive);
+      await delay(POLL_INTERVAL_MS, signal);
+    }
+    return receive();
   }
 
   private async waitForSettlementBytes(
@@ -3240,6 +3301,32 @@ export class RedisBridgeStore {
       'ASSIGNMENT_EXPIRED',
       'Bridge assignment exceeded its deadline',
     );
+  }
+
+  /**
+   * Replaces a stored answer this process now holds by its proof, keeping its expiry. A failure
+   * leaves the answer to that expiry and never costs the caller the result.
+   */
+  private async forgetDeliveredSettlement(assignmentId: string, raw: string): Promise<void> {
+    try {
+      await boundedCommand(
+        this.redis.eval(
+          [
+            "local ttl = redis.call('PTTL', KEYS[1])",
+            'if ttl < 1 then return 0 end',
+            "redis.call('SET', KEYS[1], ARGV[1], 'PX', ttl)",
+            'return 1',
+          ].join('\n'),
+          1,
+          settlementKey(assignmentId),
+          deliveredSettlement(raw),
+        ),
+        this.redisCommandTimeoutMs,
+        'Bridge delivered settlement removal',
+      );
+    } catch (error) {
+      logger.warn('Delivered picture stays in Redis until its assignment expires', { assignmentId, error });
+    }
   }
 
   /** Expiry of a detached command's fence or quarantine receipt; empty for a worktree fence, which never expires. */

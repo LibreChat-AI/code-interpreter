@@ -983,6 +983,7 @@ test('advertises workspace IDs and names without exposing host roots', async (t)
     operations: ['read_file', 'search_text', 'list_files'],
     workspaces: [{ id: 'primary', name: 'LibreChat' }],
     listFileFeatures: ['after_path'],
+    readFileFeatures: ['image'],
   });
   assert.equal(JSON.stringify(tools.capabilities).includes(root), false);
 });
@@ -1042,6 +1043,7 @@ test('writable workspaces create, replace, and exactly edit files', async (t) =>
     editFileModes: ['single', 'batch'],
     editFileFeatures: ['expected_base_sha256', 'tolerant_match', 'replace_all'],
     listFileFeatures: ['after_path'],
+    readFileFeatures: ['image'],
   });
   await tools.execute({
     protocolVersion: 1,

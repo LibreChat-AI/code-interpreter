@@ -11,6 +11,7 @@ import type { WorkspaceRootIdentity } from './root-identity.js';
 
 import {
   BRIDGE_PROTOCOL_VERSION,
+  BRIDGE_WORKSPACE_READ_IMAGE_MAX_BYTES,
   BRIDGE_WORKSPACE_READ_MAX_BYTES,
   BRIDGE_WORKSPACE_READ_MAX_LINES,
   BRIDGE_WORKSPACE_WRITE_MAX_BYTES,
@@ -22,10 +23,13 @@ import {
   isSafePortableRelativePath,
   isWorkspaceImportFilePath,
   isValidBridgeWorkspaceToolCapabilities,
+  isWorkspaceReadImageRequest,
   isWorkspaceToolRequest,
   isMeasuredWorkspaceToolResult,
   isWorkspaceToolResult,
   WORKSPACE_EDIT_FILE_FEATURES,
+  WORKSPACE_IMAGE_HEADER_BYTES,
+  workspaceImageMimeType,
   workspaceEditRequestReportsMatches,
 } from './protocol.js';
 import {
@@ -41,6 +45,7 @@ import type {
   BridgeWorkspaceToolCapabilities,
   WorkspaceReadFileRequest,
   WorkspaceReadFileResult,
+  WorkspaceReadImageResult,
   WorkspaceEditFileRequest,
   WorkspaceEditFileResult,
   WorkspacePreviewEditRequest,
@@ -195,6 +200,7 @@ const SEARCH_TIMEOUT_MS = 10_000;
 const LIST_TIMEOUT_MS = 10_000;
 const READ_TIMEOUT_MS = 10_000;
 const READ_CHUNK_BYTES = 64 * 1024;
+const IMAGE_READ_CHUNK_BYTES = 1024 * 1024;
 
 const READ_OPERATIONS = [
   'read_file',
@@ -345,6 +351,8 @@ function resolveWorkspacePath(root: string, requestedPath: string): string {
 
 interface WorkspaceReadControl {
   signal?: AbortSignal;
+  /** What a read that ran out of time tells the caller. */
+  timeoutMessage?: string;
   deadline: number;
   interrupted: boolean;
 }
@@ -447,7 +455,8 @@ function checkReadDeadline(control: WorkspaceReadControl): void {
   if (performance.now() >= control.deadline) {
     throw interruptRead(
       control,
-      'Workspace read exceeded its scan time limit; request an earlier startLine or use search_text to locate content',
+      control.timeoutMessage ??
+        'Workspace read exceeded its scan time limit; request an earlier startLine or use search_text to locate content',
       'READ_LIMIT_EXCEEDED',
     );
   }
@@ -485,7 +494,8 @@ async function readWorkspaceChunk(
             reject(
               interruptRead(
                 control,
-                'Workspace read exceeded its scan time limit; retry with an earlier startLine',
+                control.timeoutMessage ??
+                  'Workspace read exceeded its scan time limit; retry with an earlier startLine',
                 'READ_LIMIT_EXCEEDED',
               ),
             ),
@@ -640,6 +650,75 @@ async function readConfinedFile(
     };
   };
   return withConfinedFile(root, request.path, read, control);
+}
+
+/** Reads a whole picture under the same path rules as text. Its type comes from its bytes. */
+async function readConfinedImage(
+  root: string,
+  request: WorkspaceReadFileRequest,
+  signal?: AbortSignal,
+): Promise<WorkspaceReadImageResult> {
+  const maxBytes = request.maxBytes ?? BRIDGE_WORKSPACE_READ_IMAGE_MAX_BYTES;
+  const control: WorkspaceReadControl = {
+    signal,
+    timeoutMessage: 'Workspace picture could not be read in time',
+    deadline: performance.now() + READ_TIMEOUT_MS,
+    interrupted: false,
+  };
+  return withConfinedFile(
+    root,
+    request.path,
+    async (handle, size) => {
+      const fill = async (target: Buffer, position: number): Promise<number> => {
+        let filled = 0;
+        while (filled < target.length) {
+          const bytes = await readWorkspaceChunk(
+            handle,
+            target.subarray(filled),
+            Math.min(IMAGE_READ_CHUNK_BYTES, target.length - filled),
+            position + filled,
+            control,
+          );
+          if (bytes === 0) break;
+          filled += bytes;
+        }
+        return filled;
+      };
+      const header = Buffer.alloc(Math.min(size, WORKSPACE_IMAGE_HEADER_BYTES));
+      const headerBytes = await fill(header, 0);
+      const mimeType = workspaceImageMimeType(header);
+      if (mimeType === undefined) {
+        throw new WorkspaceToolError(
+          'Workspace file is not a PNG, JPEG, GIF or WebP picture',
+          'NOT_AN_IMAGE',
+        );
+      }
+      if (size > maxBytes) {
+        throw new WorkspaceToolError(
+          `Workspace picture has ${size} bytes; the limit is ${maxBytes} bytes`,
+          'READ_LIMIT_EXCEEDED',
+        );
+      }
+      // The size at admission is the extent: a file still being written is read up to it.
+      const buffer = Buffer.allocUnsafe(size);
+      header.copy(buffer);
+      const rest = await fill(buffer.subarray(headerBytes), headerBytes);
+      const content = buffer.subarray(0, headerBytes + rest);
+      checkReadDeadline(control);
+      return {
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        operation: 'read_file',
+        workspaceId: request.workspaceId,
+        path: request.path,
+        encoding: 'base64',
+        mimeType,
+        content: content.toString('base64'),
+        bytes: content.length,
+        sha256: createHash('sha256').update(content).digest('hex'),
+      };
+    },
+    control,
+  );
 }
 
 interface WorkspaceRoot {
@@ -2505,6 +2584,7 @@ export class LocalWorkspaceTools implements WorkspaceToolExecutor {
     editFileModes?: BridgeWorkspaceToolCapabilities['editFileModes'],
     editFileFeatures?: BridgeWorkspaceToolCapabilities['editFileFeatures'],
     listFileFeatures?: BridgeWorkspaceToolCapabilities['listFileFeatures'],
+    readFileFeatures?: BridgeWorkspaceToolCapabilities['readFileFeatures'],
     private readonly importer?: WorkspaceFileImporter,
   ) {
     this.capabilities = {
@@ -2515,6 +2595,7 @@ export class LocalWorkspaceTools implements WorkspaceToolExecutor {
       ...(editFileModes != null ? { editFileModes } : {}),
       ...(editFileFeatures != null ? { editFileFeatures } : {}),
       ...(listFileFeatures != null ? { listFileFeatures } : {}),
+      ...(readFileFeatures != null ? { readFileFeatures } : {}),
     };
   }
 
@@ -2599,6 +2680,7 @@ export class LocalWorkspaceTools implements WorkspaceToolExecutor {
         ? { editFileFeatures: [...WORKSPACE_EDIT_FILE_FEATURES] }
         : {}),
       listFileFeatures: ['after_path'],
+      readFileFeatures: ['image'],
     };
     if (!isValidBridgeWorkspaceToolCapabilities(capabilities)) {
       throw new WorkspaceToolError(
@@ -2614,6 +2696,7 @@ export class LocalWorkspaceTools implements WorkspaceToolExecutor {
       capabilities.editFileModes,
       capabilities.editFileFeatures,
       capabilities.listFileFeatures,
+      capabilities.readFileFeatures,
       anyImports ? options.importer : undefined,
     );
     tools.repositoryInstructions = options.repositoryInstructions === true;
@@ -2742,6 +2825,7 @@ export class LocalWorkspaceTools implements WorkspaceToolExecutor {
         path: request.path, content: snapshot.content, startLine: 1, endLine: snapshot.content.split('\n').length,
         truncated: snapshot.descriptor.truncated };
     }
+    if (isWorkspaceReadImageRequest(request)) return readConfinedImage(root, request, signal);
     const startLine = request.startLine ?? 1;
     const maxLines = request.maxLines ?? 200;
     if (
@@ -2797,6 +2881,9 @@ export class SandboxWorkspaceTools implements WorkspaceToolExecutor {
         : {}),
       ...(base.listFileFeatures != null
         ? { listFileFeatures: base.listFileFeatures }
+        : {}),
+      ...(base.readFileFeatures != null
+        ? { readFileFeatures: base.readFileFeatures }
         : {}),
       ...(options.commandFeatures?.length
         ? { commandFeatures: [...options.commandFeatures] }

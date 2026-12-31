@@ -12,6 +12,7 @@ import {
   isValidLinkedWorktreeName,
   isWorkspaceCommandResources,
   isWorkspaceMutationOperation,
+  isWorkspaceReadImageRequest,
   isWorkspaceToolResult,
   readBridgeCommandFailure,
   workspaceDetachedCommandKey,
@@ -280,6 +281,11 @@ function workspaceCapabilitiesMatch(
       (feature, index) => feature === executor.editFileFeatures?.[index],
     ) ??
       executor.editFileFeatures == null) &&
+    advertised.readFileFeatures?.length === executor.readFileFeatures?.length &&
+    (advertised.readFileFeatures?.every(
+      (feature, index) => feature === executor.readFileFeatures?.[index],
+    ) ??
+      executor.readFileFeatures == null) &&
     advertised.listFileFeatures?.length === executor.listFileFeatures?.length &&
     (advertised.listFileFeatures?.every(
       (feature, index) => feature === executor.listFileFeatures?.[index],
@@ -345,7 +351,8 @@ function registrationCompatibleCapabilities(
   const workspaceTools = capabilities.workspaceTools;
   if (
     workspaceTools == null ||
-    (workspaceTools.operations.every(
+    (workspaceTools.readFileFeatures == null &&
+      workspaceTools.operations.every(
       (operation) => operation === 'read_file' || operation === 'search_text',
     ) &&
       workspaceTools.workspaces.every(
@@ -391,6 +398,7 @@ function registrationCompatibleCapabilities(
     writeFileModes: _writeFileModes,
     editFileModes: _editFileModes,
     editFileFeatures: _editFileFeatures,
+    readFileFeatures: _readFileFeatures,
     listFileFeatures: _listFileFeatures,
     commandResultFeatures: _commandResultFeatures,
     commandFeatures: _commandFeatures,
@@ -488,6 +496,9 @@ function supportedWorkspaceCapabilities(
     registration.supportedWorkspaceEditFileFeatures?.includes(feature) &&
     (feature !== 'expected_base_sha256' || operations.includes('edit_file')),
   );
+  const readFileFeatures = desired.readFileFeatures?.filter((feature) =>
+    registration.supportedWorkspaceReadFileFeatures?.includes(feature),
+  );
   const listFileFeatures = desired.listFileFeatures?.filter((feature) =>
     registration.supportedWorkspaceListFileFeatures?.includes(feature),
   );
@@ -512,6 +523,7 @@ function supportedWorkspaceCapabilities(
     writeFileModes: _writeFileModes,
     editFileModes: _editFileModes,
     editFileFeatures: _editFileFeatures,
+    readFileFeatures: _readFileFeatures,
     listFileFeatures: _listFileFeatures,
     commandResultFeatures: _commandResultFeatures,
     commandFeatures: _commandFeatures,
@@ -536,6 +548,9 @@ function supportedWorkspaceCapabilities(
         : {}),
       ...(supportsEditRequests && editFileFeatures?.length
         ? { editFileFeatures }
+        : {}),
+      ...(operations.includes('read_file') && readFileFeatures?.length
+        ? { readFileFeatures }
         : {}),
       ...(operations.includes('list_files') && listFileFeatures?.length
         ? { listFileFeatures }
@@ -2233,6 +2248,14 @@ export class BridgeWorker {
               'Workspace edit feature is not advertised',
             );
           }
+        }
+        if (
+          isWorkspaceReadImageRequest(workspaceRequest) &&
+          !advertised.readFileFeatures?.includes('image')
+        ) {
+          throw new BridgeProtocolError(
+            'Workspace read feature is not advertised',
+          );
         }
         if (
           workspaceRequest.operation === 'list_files' &&

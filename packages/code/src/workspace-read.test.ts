@@ -54,7 +54,7 @@ async function fixture(t: TestContext, held = false) {
             isWorkspaceToolResult(request, result),
             'current protocol accepts the window'
         );
-        assert.equal(result.operation, 'read_file');
+        assert.ok(result.operation === 'read_file' && !('encoding' in result));
         return result;
     };
     const probe = await fs.open(join(root, 'file'), 'w+');
@@ -456,7 +456,7 @@ test('search, preview, edit, and digest-checked instruction limits remain separa
     };
     const result = await tools.execute(request);
     assert.ok(isWorkspaceToolResult(request, result));
-    assert.equal(result.operation, 'read_file');
+    assert.ok(result.operation === 'read_file' && !('encoding' in result));
     assert.equal(result.content, snapshot.content);
     assert.equal(result.truncated, true);
     assert.equal(result.nextStartLine, undefined);
