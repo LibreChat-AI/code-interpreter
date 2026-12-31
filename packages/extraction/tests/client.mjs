@@ -247,6 +247,15 @@ for (const operation of ['inspect', 'verify', 'change']) {
     assert.equal(status, 422);
     assert.equal(value.error.code, 'INVALID_PICTURE', operation);
 }
+// 48 megapixels are more than 100 MB of pixels. A job keeps them in memory, without a temporary file.
+const large = await plain(8064, 6048, '#48a')
+    .withMetadata({ orientation: 6 })
+    .jpeg()
+    .toBuffer();
+const whole = await change({ operation: 'verify' }, large);
+assert.equal(whole.status, 200, whole.value.error?.code);
+assert.deepEqual(whole.value.facts.upright, { width: 6048, height: 8064 });
+
 const largest = Buffer.alloc(picture.inputBytes);
 photo.copy(largest);
 assert.equal((await change({ operation: 'inspect' }, largest)).status, 200);
