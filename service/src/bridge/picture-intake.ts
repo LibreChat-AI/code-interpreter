@@ -30,6 +30,9 @@ export function pictureIntake(limit: number, arrivalMs: number): RequestHandler 
       next();
       return;
     }
+    // The sender may have left while its credential was checked. Its 'close' is over then, and
+    // nothing would give back a place it takes now.
+    if (res.closed || res.destroyed) return;
     // Without a usable length the body may be of any size, so it counts as all there is room for.
     const length = Number(req.header('Content-Length'));
     let begun = false;

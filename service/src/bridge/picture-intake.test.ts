@@ -9,15 +9,21 @@ import { BRIDGE_PICTURE_HEADER } from '../../../packages/code/src/protocol';
 import { pictureIntake } from './picture-intake';
 
 const LIMIT = 1000;
-const ARRIVAL_MS = 400;
+const ARRIVAL_MS = 1000;
+const CHECK_MS = 100;
 let server: Server;
 let port: number;
 let entered: string[];
+let checks: number;
 
 beforeEach(async () => {
   entered = [];
+  checks = 0;
   const app = express();
-  app.post('/:name', pictureIntake(LIMIT, ARRIVAL_MS), (req, _res, next) => { entered.push(String(req.params.name)); next(); }, json(), async (req, res) => {
+  app.post('/:name', async (req, _res, next) => {
+    if (req.params.name === 'checked') { checks += 1; await Bun.sleep(CHECK_MS); }
+    next();
+  }, pictureIntake(LIMIT, ARRIVAL_MS), (req, _res, next) => { entered.push(String(req.params.name)); next(); }, json(), async (req, res) => {
     if (req.params.name === 'slow') await Bun.sleep(ARRIVAL_MS * 1.5);
     res.json({ ok: true });
   });
@@ -72,6 +78,24 @@ test('a worker that goes away gives back its place', async () => {
   await reaches(['first', 'second']);
   expect(await second.finish()).toBe(200);
   expect(await send('third', 1000).finish()).toBe(200);
+});
+
+test('a worker that goes away before its turn is asked for takes no place, neither held nor waiting', async () => {
+  const leave = async (): Promise<void> => {
+    const seen = checks;
+    const gone = send('checked', LIMIT);
+    for (let i = 0; i < 100 && checks === seen; i += 1) await Bun.sleep(2);
+    gone.sent.destroy();
+    await Bun.sleep(CHECK_MS * 2);
+  };
+  await leave();
+  expect(await send('first', LIMIT).finish()).toBe(200);
+  const second = send('second', LIMIT);
+  await reaches(['first', 'second']);
+  await leave();
+  expect(await second.finish()).toBe(200);
+  expect(await send('third', LIMIT).finish()).toBe(200);
+  expect(entered).toEqual(['first', 'second', 'third']);
 });
 
 test('a body above the limit still gets its turn, alone', async () => {
