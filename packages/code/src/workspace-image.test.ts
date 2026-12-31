@@ -204,6 +204,8 @@ test('refuses an answer that is not exactly the announced picture', async t => {
   for (const change of refused) {
     assert.equal(isWorkspaceToolResult(sent, { ...result, ...change }), false, JSON.stringify(change));
   }
+  const { mimeType: _mimeType, ...untyped } = { ...result, ...refused.at(-1) };
+  assert.equal(isWorkspaceToolResult(sent, untyped), false, 'bytes without a type need no name to be refused');
   assert.equal(isWorkspaceToolResult({ ...sent, maxBytes: result.bytes - 1 }, result), false);
   assert.equal(isWorkspaceToolResult({ ...sent, encoding: undefined }, result), false, 'a text read never takes a picture');
 });

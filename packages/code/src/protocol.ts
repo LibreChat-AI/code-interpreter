@@ -2192,8 +2192,10 @@ function isWorkspaceReadImageResult(
     return false;
   }
   const content = Buffer.from(result.content, 'base64');
+  const mimeType = workspaceImageMimeType(content.subarray(0, WORKSPACE_IMAGE_HEADER_BYTES));
   return content.byteLength === result.bytes &&
-    workspaceImageMimeType(content.subarray(0, WORKSPACE_IMAGE_HEADER_BYTES)) === result.mimeType &&
+    mimeType !== undefined &&
+    mimeType === result.mimeType &&
     createHash('sha256').update(content).digest('hex') === result.sha256;
 }
 
