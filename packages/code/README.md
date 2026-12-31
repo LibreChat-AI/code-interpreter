@@ -66,6 +66,22 @@ container/NsJail profile. The worker connects outbound to Code API,
 long-polls for assignments, sends them to the local runtime, and returns fenced
 results. The VM does not need an inbound public port.
 
+## What changed in 0.4.0
+
+- **An agent can look at pictures in its folders.** It opens a screenshot, a
+  photo or a chart with `read_file`, like any other file, and sees it: PNG,
+  JPEG, GIF and WebP up to 10 MiB. The type comes from the file's content, not
+  its name. Which files it can reach is unchanged: only those that it could
+  already read as text.
+- **Code API and LibreChat have to support it too.** The worker offers pictures
+  only to a Code API that asks for them, so it can be updated first. With an
+  older Code API or LibreChat nothing changes.
+- **A slow connection does not block the folder.** If a picture cannot be sent
+  within the 30 seconds that a read has, the worker refuses the read. The agent
+  can then make a smaller copy and read that one.
+
+There is nothing to set up, and a worker that is already paired stays paired.
+
 ## What changed in 0.3.0
 
 What you will notice if you run a worker:
