@@ -558,9 +558,14 @@ function settlementKey(assignmentId: string): string {
 /**
  * What stays of a settlement whose picture was delivered. It is no answer, only the proof a
  * worker's repeated settlement or cleanup acknowledgement needs until the assignment expires.
+ * It names the owner, because the assignment itself is gone by then.
  */
-function deliveredSettlement(serialized: string): string {
-  return JSON.stringify({ status: 'delivered', sha1: createHash('sha1').update(serialized).digest('hex') });
+function deliveredSettlement(
+  serialized: string,
+  { workerId, workerIdentityId }: Pick<AssignmentOwnership, 'workerId' | 'workerIdentityId'>,
+): string {
+  const sha1 = createHash('sha1').update(serialized).digest('hex');
+  return JSON.stringify({ status: 'delivered', workerId, workerIdentityId, sha1 });
 }
 
 /** Whether a settlement holds a picture's bytes, by its own fields: it may still be invalid. */
@@ -2312,7 +2317,16 @@ export class RedisBridgeStore {
       signal,
       'Bridge settlement existing read',
     );
-    if (existingSettlement != null && existingSettlement === deliveredSettlement(serializedSettlement)) return;
+    /** A repeated answer is accepted only from the worker that owns the assignment. */
+    const wasDelivered = (stored: string | null): boolean =>
+      stored != null && stored === deliveredSettlement(serializedSettlement, { workerId, workerIdentityId: identityId });
+    if (wasDelivered(existingSettlement)) {
+      const current = await this.leaseCommand(this.registration(workerId), signal, 'Bridge settlement registration read');
+      const replaced = staleRegistration(current, settlement.incarnationId);
+      if (replaced == null) return;
+      logFenced('settle', workerId, assignmentId, replaced);
+      throw new BridgeStoreError('ASSIGNMENT_FENCED', 'Bridge assignment lease is stale');
+    }
     if (existingSettlement != null && existingSettlement !== serializedSettlement) {
       // A retry of a committed settlement must stay recognizable whichever way this replica's
       // lane Git or command resources setting differs from the replica that committed it.
@@ -2532,7 +2546,7 @@ export class RedisBridgeStore {
         signal,
         'Bridge settlement concurrent read',
       );
-      if (committed === deliveredSettlement(serializedSettlement)) accepted = 2;
+      if (wasDelivered(committed)) accepted = 2;
     }
     if (accepted === -1) {
       logFenced('settle', workerId, assignmentId, 'different_result');
@@ -3164,7 +3178,7 @@ export class RedisBridgeStore {
     const receive = async (): Promise<CodeBridgeSettlement> => {
       const raw = await this.waitForSettlementBytes(assignment, deadlineAtMs, signal);
       const settlement = JSON.parse(raw) as CodeBridgeSettlement;
-      if (settlement.status === 'fulfilled') await this.forgetDeliveredSettlement(assignment.assignmentId, raw);
+      if (settlement.status === 'fulfilled') await this.forgetDeliveredSettlement(assignment, raw);
       return settlement;
     };
     // Only look for the answer here, so that waiting for the worker holds up no other picture.
@@ -3309,7 +3323,8 @@ export class RedisBridgeStore {
    * Replaces a stored answer this process now holds by its proof, keeping its expiry. A failure
    * leaves the answer to that expiry and never costs the caller the result.
    */
-  private async forgetDeliveredSettlement(assignmentId: string, raw: string): Promise<void> {
+  private async forgetDeliveredSettlement(assignment: StoredAssignment, raw: string): Promise<void> {
+    const { assignmentId } = assignment;
     try {
       await boundedCommand(
         this.redis.eval(
@@ -3321,7 +3336,7 @@ export class RedisBridgeStore {
           ].join('\n'),
           1,
           settlementKey(assignmentId),
-          deliveredSettlement(raw),
+          deliveredSettlement(raw, assignment),
         ),
         this.redisCommandTimeoutMs,
         'Bridge delivered settlement removal',

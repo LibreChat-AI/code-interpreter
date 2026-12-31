@@ -14,6 +14,8 @@ export const BRIDGE_WORKSPACE_QUERY_MAX_LENGTH = 4096;
 export const BRIDGE_WORKSPACE_READ_MAX_BYTES = 1024 * 1024;
 /** Largest original an `encoding: 'base64'` picture read returns. */
 export const BRIDGE_WORKSPACE_READ_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
+/** Marks a settlement that carries a picture, so Code API can pace such bodies before it reads them. */
+export const BRIDGE_PICTURE_HEADER = 'X-LibreChat-Code-Picture';
 export const BRIDGE_WORKSPACE_WRITE_MAX_BYTES = 1024 * 1024;
 export const BRIDGE_WORKSPACE_EDIT_MAX_EDITS = 100;
 export const BRIDGE_WORKSPACE_READ_MAX_LINES = 500;

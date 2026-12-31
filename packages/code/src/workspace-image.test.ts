@@ -9,6 +9,7 @@ import type { FileHandle } from 'node:fs/promises';
 import { LocalWorkspaceTools, WorkspaceToolError } from './workspace.js';
 import { BridgeWorker } from './worker.js';
 import {
+  BRIDGE_PICTURE_HEADER,
   BRIDGE_WORKSPACE_READ_IMAGE_MAX_BYTES,
   isValidBridgeWorkspaceToolCapabilities,
   isWorkspaceToolRequest,
@@ -259,3 +260,59 @@ for (const offered of [undefined, ['image'], ['later']] as const) {
     assert.deepEqual(announced.at(-1), offered?.[0] === 'image' ? ['image'] : undefined);
   });
 }
+
+test('a worker marks only the settlement that carries a picture', async t => {
+  const { root, tools } = await fixture(t);
+  await Promise.all([fs.writeFile(join(root, 'shot.png'), PNG), fs.writeFile(join(root, 'note.txt'), 'text')]);
+  const capabilities = {
+    protocolVersion: 1 as const,
+    operations: ['read_file' as const],
+    workspaces: [{ id: 'primary' }],
+    readFileFeatures: ['image' as const],
+  };
+  const incarnationId = 'incarnation-00000001';
+  const settled: Array<[string, string | undefined]> = [];
+  const { encoding: _encoding, ...text } = request('note.txt');
+  const requests = [request('shot.png'), request('note.txt'), text];
+  const worker = new BridgeWorker({
+    codeApiUrl: 'https://code.example/v1',
+    token: 'worker-secret',
+    workerId: 'vm-1',
+    incarnationId,
+    sandboxEndpoint: 'http://127.0.0.1:2000/api/v2',
+    capabilities: { statefulWorkspace: false, sandboxProfile: 'nsjail', runtimes: ['bash'], workspaceTools: capabilities },
+    workspaceTools: { capabilities, execute: (sent, signal) => tools.execute(sent, signal) },
+    fetchImpl: async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/settle')) {
+        const { [BRIDGE_PICTURE_HEADER]: mark } = init?.headers as Record<string, string>;
+        settled.push([JSON.parse(String(init?.body)).status, mark]);
+        return Response.json({ protocolVersion: 1, accepted: true });
+      }
+      return Response.json({
+        protocolVersion: 1,
+        workerId: 'vm-1',
+        incarnationId,
+        registeredAt: new Date().toISOString(),
+        leaseTtlMs: 60_000,
+        supportedWorkspaceToolOperations: ['read_file'],
+        supportedWorkspaceReadFileFeatures: ['image'],
+      });
+    },
+  });
+  await worker.register();
+  for (const sent of requests) {
+    await worker.executeAndSettle({
+      protocolVersion: 1,
+      assignmentId: `assignment-${settled.length}`,
+      workerId: 'vm-1',
+      incarnationId,
+      generation: 1,
+      leaseToken: 'lease-token-that-is-long-enough-for-testing',
+      expiresAt: new Date(Date.now() + 5_000).toISOString(),
+      executionKind: 'workspace_tool',
+      request: sent,
+    });
+  }
+  assert.deepEqual(settled, [['fulfilled', '1'], ['rejected', undefined], ['fulfilled', undefined]]);
+});

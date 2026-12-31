@@ -53,9 +53,9 @@ for (const backend of ['mock', 'redis'] as const) {
       }
       return values;
     }
-    async function register(readFileFeatures?: ['image'], workspaceLeaseSlots?: number): Promise<void> {
+    async function register(readFileFeatures?: ['image'], workspaceLeaseSlots?: number, incarnation = incarnationId): Promise<void> {
       const generation = await worker.register({
-        protocolVersion: BRIDGE_PROTOCOL_VERSION, workerId, incarnationId,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION, workerId, incarnationId: incarnation,
         capabilities: {
           statefulWorkspace: true, sandboxProfile: 'nsjail', runtimes: ['bash'],
           ...(workspaceLeaseSlots ? { workspaceLeaseSlots, requiresReadyConfirmation: true } : {}),
@@ -65,7 +65,7 @@ for (const backend of ['mock', 'redis'] as const) {
           },
         },
       });
-      if (workspaceLeaseSlots) await worker.confirmReady(workerId, incarnationId, generation);
+      if (workspaceLeaseSlots) await worker.confirmReady(workerId, incarnation, generation);
     }
     async function start(slot?: number): Promise<{
       controller: AbortController; completion: Promise<CodeBridgeWorkspaceSettlement>; assignment: CodeBridgeAssignment;
@@ -98,7 +98,7 @@ for (const backend of ['mock', 'redis'] as const) {
 
       expect((await stored()).filter(value => value.includes(content))).toEqual([]);
       const left = await redis.get(settlementKey(assignment.assignmentId));
-      expect(JSON.parse(left!)).toEqual({ status: 'delivered', sha1: expect.stringMatching(/^[a-f0-9]{40}$/) });
+      expect(JSON.parse(left!)).toEqual({ status: 'delivered', workerId, sha1: expect.stringMatching(/^[a-f0-9]{40}$/) });
       expect(await redis.pttl(settlementKey(assignment.assignmentId))).toBeLessThanOrEqual(35_000);
 
       await worker.settle(workerId, assignment.assignmentId, answer(assignment));
@@ -124,6 +124,44 @@ for (const backend of ['mock', 'redis'] as const) {
       expect(following).toBeDefined();
       await worker.settle(workerId, following!.assignmentId, answer(following!));
       expect(await next).toMatchObject({ status: 'fulfilled' });
+    });
+
+    test('a repeated answer is accepted only from the worker that owns the assignment', async () => {
+      const { completion, assignment } = await start();
+      const sent = answer(assignment);
+      const repeat = (from = workerId, identityId?: string): Promise<void> =>
+        worker.settle(from, assignment.assignmentId, sent, undefined, identityId);
+      await repeat();
+      await completion;
+      await repeat();
+      await expect(repeat('other-worker')).rejects.toMatchObject({ code: 'ASSIGNMENT_FENCED' });
+      await expect(repeat(workerId, 'other-identity')).rejects.toMatchObject({ code: 'ASSIGNMENT_FENCED' });
+      await register(['image'], undefined, 'incarnation-00000002');
+      await expect(repeat()).rejects.toMatchObject({ code: 'ASSIGNMENT_FENCED' });
+    });
+
+    test('a repeat that overlaps the delivery follows the same rule', async () => {
+      const { completion, assignment } = await start(0);
+      await worker.settle(workerId, assignment.assignmentId, answer(assignment));
+      await completion;
+      const read = workerRedis.get.bind(workerRedis);
+      let commits = 0;
+      const evaluate = workerRedis.eval.bind(workerRedis);
+      workerRedis.eval = ((...args: Parameters<typeof evaluate>) => { commits += 1; return evaluate(...args); }) as Redis['eval'];
+      const overlap = (from: string): Promise<void> => {
+        // The first look comes before the picture is stored, the commit after it was handed on.
+        let first = true;
+        workerRedis.get = ((key: string) => {
+          if (!first || key !== settlementKey(assignment.assignmentId)) return read(key);
+          first = false;
+          return Promise.resolve(null);
+        }) as Redis['get'];
+        return worker.settle(from, assignment.assignmentId, answer(assignment));
+      };
+      await expect(overlap('other-worker')).rejects.toMatchObject({ code: 'WORKER_MISMATCH' });
+      expect(commits).toBe(0);
+      await overlap(workerId);
+      expect(commits).toBe(1);
     });
 
     test('is never kept when the caller left before the worker answered', async () => {

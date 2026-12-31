@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 
 import {
   BRIDGE_CANCELLED_WORKSPACE_SETTLEMENT_GRACE_MS,
+  BRIDGE_PICTURE_HEADER,
   BRIDGE_PROTOCOL_VERSION,
   BRIDGE_WORKSPACE_COMMAND_DEFAULT_TIMEOUT_MS,
   BRIDGE_WORKSPACE_COMMAND_MAX_TIMEOUT_MS,
@@ -3102,6 +3103,10 @@ export class BridgeWorker {
         (assignment.executionKind === 'workspace_tool' &&
           isWorkspaceToolRequest(assignment.request) &&
           isWorkspaceMutationOperation(assignment.request.operation)));
+    const picture =
+      settlement.status === 'fulfilled' &&
+      isWorkspaceToolRequest(assignment.request) &&
+      isWorkspaceReadImageRequest(assignment.request);
     if (signal?.aborted === true) {
       if (assignment.runtimeSessionId != null || fulfilledWorkspaceMutation) {
         throw await this.quarantineWorkspace(
@@ -3133,6 +3138,8 @@ export class BridgeWorker {
             this.assignmentUrl(assignment, 'settle'),
             settlement,
             settlementController.signal,
+            undefined,
+            picture ? { [BRIDGE_PICTURE_HEADER]: '1' } : undefined,
           );
           return;
         } catch (error) {
@@ -3295,11 +3302,13 @@ export class BridgeWorker {
     body: object,
     signal?: AbortSignal,
     onResponseHeaders?: (response: Response) => void,
+    headers?: Record<string, string>,
   ): Promise<T> {
     const requestBody = JSON.stringify(body);
     const response = await this.fetchImpl(url, {
       method: 'POST',
       headers: {
+        ...headers,
         ...this.authorizationHeaders(url, requestBody),
         'Content-Type': 'application/json',
       },

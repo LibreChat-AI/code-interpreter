@@ -22,6 +22,7 @@ import {
 } from '../../../packages/code/src/protocol';
 import { BridgePairingError, RedisBridgePairingStore } from './pairing';
 import { BridgeStoreError, RedisBridgeStore, carriesPicture } from './store';
+import { pictureIntake } from './picture-intake';
 import { aboveLimit, knownFields, tooLarge } from './settlement';
 import { splitCheckpointSettlement } from './checkpoint';
 import { parseCheckpointProofRequest } from './checkpoint-proof';
@@ -31,6 +32,8 @@ const MAX_LEASE_WAIT_MS = 30_000;
 /** Pairing, enrollment, recovery and operator requests are a few fields; so is most of what a worker sends. */
 const CONTROL_BODY_BYTES = 64 * 1024;
 const DEFAULT_WORK_BODY_LIMIT = '50mb';
+/** Bodies with pictures one process holds at a time: four of the largest, or many ordinary screenshots. */
+const PICTURE_INTAKE_BYTES = 64 * 1024 * 1024;
 /** A registration names at most 32 workspaces and a few lists of features. */
 const REGISTRATION_BODY_BYTES = 1024 * 1024;
 const BRIDGE_BINDING_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -183,6 +186,7 @@ export function createBridgeRouter(options: BridgeRouterOptions): Router {
   const work = json({ limit: options.bodyLimit ?? DEFAULT_WORK_BODY_LIMIT });
   const registration = json({ limit: REGISTRATION_BODY_BYTES });
   const resultMaxBytes = options.resultMaxBytes ?? 0;
+  const pictures = pictureIntake(PICTURE_INTAKE_BYTES);
 
   const bearerToken = (req: Request): string =>
     req
@@ -303,8 +307,8 @@ export function createBridgeRouter(options: BridgeRouterOptions): Router {
 
   const worker = (body: RequestHandler): RequestHandler[] =>
     options.authMode === 'paired'
-      ? [heldCredential, body, pairedWorkerAuth]
-      : [staticWorkerAuth, body];
+      ? [heldCredential, pictures, body, pairedWorkerAuth]
+      : [staticWorkerAuth, pictures, body];
   const workerAuth = worker(work);
 
   const browserEnrollmentEnabled = options.authMode === 'paired' &&

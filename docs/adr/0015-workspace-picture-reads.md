@@ -32,11 +32,15 @@ Extend `read_file` with an optional `encoding: 'base64'` under protocol version 
   24 hours, so `/workspace-tools/requests` refuses a picture.
 - **Retention.** Code API replaces the settlement by a hash as soon as it has
   read it. The hash keeps a worker's repeated settlement and its cleanup
-  acknowledgement valid. If the Code API process ends in between, the
+  acknowledgement valid; a repeated answer is accepted from the worker that owns
+  the assignment. If the Code API process ends in between, the
   settlement expires 30 seconds after the assignment's deadline.
-- **Memory.** Each Code API process moves one picture into or out of Redis at a
-  time. Waiting for a worker or a caller does not count. Without this, ten
-  10 MiB pictures at once made unrelated Redis commands time out.
+- **Memory.** Each Code API process holds bodies with pictures up to 64 MiB
+  together; the worker marks them with `X-LibreChat-Code-Picture`, and the rest
+  wait unread in order. It moves one picture into or out of Redis at a time.
+  Commands and text reads never wait for either. Without this, ten 10 MiB
+  pictures at once made unrelated Redis commands time out, and twenty slow
+  uploads used up the heap.
 - **Negotiation.** The worker announces `readFileFeatures: ['image']` only when
   the Code API lists it in `supportedWorkspaceReadFileFeatures`, and leaves it
   out of its first, compatible registration. LibreChat sends the request only
