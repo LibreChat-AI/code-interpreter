@@ -57,7 +57,7 @@ for (const backend of ['mock', 'redis'] as const) {
       const generation = await worker.register({
         protocolVersion: BRIDGE_PROTOCOL_VERSION, workerId, incarnationId,
         capabilities: {
-          statefulWorkspace: true, sandboxProfile: 'nsjail', runtimes: ['bash'], 
+          statefulWorkspace: true, sandboxProfile: 'nsjail', runtimes: ['bash'],
           ...(workspaceLeaseSlots ? { workspaceLeaseSlots, requiresReadyConfirmation: true } : {}),
           workspaceTools: {
             protocolVersion: BRIDGE_PROTOCOL_VERSION, operations: ['read_file'], workspaces: [{ id: 'primary' }, { id: 'second' }],
