@@ -3158,15 +3158,15 @@ export class RedisBridgeStore {
     deadlineAtMs: number,
     signal: AbortSignal,
   ): Promise<CodeBridgeSettlement> {
+    if (!isWorkspaceToolRequest(assignment.request) || !isWorkspaceReadImageRequest(assignment.request)) {
+      return JSON.parse(await this.waitForSettlementBytes(assignment, deadlineAtMs, signal)) as CodeBridgeSettlement;
+    }
     const receive = async (): Promise<CodeBridgeSettlement> => {
       const raw = await this.waitForSettlementBytes(assignment, deadlineAtMs, signal);
       const settlement = JSON.parse(raw) as CodeBridgeSettlement;
-      if (carriesPicture(settlement)) {
-        await this.forgetDeliveredSettlement(assignment.assignmentId, raw);
-      }
+      if (settlement.status === 'fulfilled') await this.forgetDeliveredSettlement(assignment.assignmentId, raw);
       return settlement;
     };
-    if (!isWorkspaceToolRequest(assignment.request) || !isWorkspaceReadImageRequest(assignment.request)) return receive();
     // Only look for the answer here, so that waiting for the worker holds up no other picture.
     while (!signal.aborted && Date.now() < deadlineAtMs) {
       const settled = await boundedCommand(
@@ -3174,11 +3174,13 @@ export class RedisBridgeStore {
         this.redisCommandTimeoutMs,
         'Bridge picture settlement poll',
         signal,
-      ).catch(() => 0);
+      ).catch(() => undefined);
       if (settled === 1) return await this.transferPicture(receive);
+      // Without an answer from Redis, or after an abort, the ordinary wait decides how this ends.
+      if (settled === undefined) break;
       await delay(POLL_INTERVAL_MS, signal);
     }
-    return receive();
+    return await receive();
   }
 
   private async waitForSettlementBytes(

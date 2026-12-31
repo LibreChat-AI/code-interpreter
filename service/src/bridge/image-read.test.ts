@@ -165,6 +165,15 @@ for (const backend of ['mock', 'redis'] as const) {
       warned.mockRestore();
     });
 
+    test('ends with the error when Redis fails during the wait, and holds up no other picture', async () => {
+      const { completion } = await start();
+      const failed = (): Promise<never> => Promise.reject(new Error('Redis is away'));
+      redis.exists = failed as unknown as Redis['exists'];
+      redis.get = failed as unknown as Redis['get'];
+      await expect(completion).rejects.toThrow('Redis is away');
+      expect(await store.transferPicture(async () => 'next')).toBe('next');
+    });
+
     test('a refusal is stored and repeated like any other', async () => {
       const { completion, assignment } = await start(0);
       const refusal: CodeBridgeWorkspaceSettlement = {
