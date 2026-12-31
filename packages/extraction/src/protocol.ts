@@ -8,7 +8,7 @@ export const limits = Object.freeze({
     maxSegments: 20_000,
 });
 
-/** What the service does, by path. */
+/** What the service does with documents, by path. */
 export const operations = Object.freeze({
     '/v1/extract-text': {
         operation: 'document.extract-text',
@@ -28,6 +28,12 @@ export const operations = Object.freeze({
 } as const);
 export type Path = keyof typeof operations;
 export type Format = typeof operations[Path]['formats'][number];
+
+/** What the service does with pictures. The job says what, the answer is the new picture. */
+export const picture = Object.freeze({
+    path: '/v1/picture',
+    operation: 'picture.process',
+});
 
 const office = 'application/vnd.openxmlformats-officedocument';
 export const mimeTypes: Readonly<Record<Format, string>> = Object.freeze({
@@ -54,6 +60,7 @@ const documentErrors = [
 ] as const;
 export type ErrorCode =
     | typeof documentErrors[number]
+    | 'INVALID_PICTURE'
     | 'INVALID_REQUEST'
     | 'OUTPUT_LIMIT'
     | 'RESOURCE_LIMIT'
@@ -75,6 +82,28 @@ export interface Request {
     /** Preview: limits for EMF and WMF pictures in presentations. */
     metafileLimits?: Record<string, number>;
 }
+/** A job for the picture program. It checks the details, and so does the client the answer. */
+export interface PictureRequest {
+    job: Record<string, unknown> & {
+        operation: typeof pictureOperations[number];
+    };
+    /** How many bytes at the end of the body are the overlay. */
+    overlayBytes: number;
+}
+export interface PictureFacts {
+    format?: string;
+    compression?: string;
+    width: number;
+    height: number;
+    upright: { width: number; height: number };
+    orientation: number;
+    pages: number;
+}
+export interface PictureContent {
+    facts: PictureFacts;
+    /** Missing when the picture is the one that came in. */
+    output?: Buffer;
+}
 export interface Segment {
     kind: 'page' | 'document';
     index: number;
@@ -85,11 +114,39 @@ export type Content =
     | { html: string }
     | { pages: number };
 
+const pictureOperations = ['inspect', 'verify', 'change'] as const;
+
 const invalid = (): never => {
     throw new ExtractionError('INVALID_DOCUMENT');
 };
 const isRecord = (value: unknown): value is Record<string, unknown> =>
     typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** Reads the job for a picture out of its header. */
+export function readPictureJob(value: string): PictureRequest {
+    const refused = () => new ExtractionError('INVALID_REQUEST');
+    let job: unknown;
+    try {
+        job = JSON.parse(value);
+    } catch {
+        throw refused();
+    }
+    if (!isRecord(job)) throw refused();
+    const { overlayBytes = 0, operation: name, ...rest } = job;
+    const operation = pictureOperations.find(known => known === name);
+    if (
+        !operation ||
+        typeof overlayBytes !== 'number' ||
+        !Number.isSafeInteger(overlayBytes) ||
+        overlayBytes < 0 ||
+        (overlayBytes && operation !== 'change')
+    )
+        throw refused();
+    return {
+        job: { ...rest, operation, hasOverlay: overlayBytes > 0 },
+        overlayBytes,
+    };
+}
 
 function readSegments(value: unknown, format: Format): Content {
     if (!Array.isArray(value) || !value.length) return invalid();
@@ -116,6 +173,59 @@ function readSegments(value: unknown, format: Format): Content {
     return { textBytes, segments };
 }
 
+function parse(bytes: Buffer): Record<string, unknown> | undefined {
+    try {
+        const result: unknown = JSON.parse(
+            new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+        );
+        return isRecord(result) ? result : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+/** Takes over what the picture program found out, under the same rule as `readResult`. */
+export function readPictureResult(bytes: Buffer): {
+    facts: PictureFacts;
+    changed: boolean;
+} {
+    const refused = () => new ExtractionError('INVALID_PICTURE');
+    const result = parse(bytes);
+    if (result?.ok !== true || !isRecord(result.facts)) throw refused();
+    const count = (value: unknown): number => {
+        if (
+            typeof value !== 'number' ||
+            !Number.isSafeInteger(value) ||
+            value < 1
+        )
+            throw refused();
+        return value;
+    };
+    const name = (value: unknown): string | undefined => {
+        if (value === undefined) return undefined;
+        if (typeof value !== 'string' || !/^[a-z0-9]{1,16}$/.test(value))
+            throw refused();
+        return value;
+    };
+    const { facts } = result;
+    if (!isRecord(facts.upright)) throw refused();
+    return {
+        facts: {
+            format: name(facts.format),
+            compression: name(facts.compression),
+            width: count(facts.width),
+            height: count(facts.height),
+            upright: {
+                width: count(facts.upright.width),
+                height: count(facts.upright.height),
+            },
+            orientation: count(facts.orientation),
+            pages: count(facts.pages),
+        },
+        changed: result.changed === true,
+    };
+}
+
 /**
  * Takes over what the document program left. That program read an unknown file, so nothing in its
  * result counts before it was checked here.
@@ -124,15 +234,8 @@ export function readResult(
     bytes: Buffer,
     { path, format }: Pick<Request, 'path' | 'format'>
 ): Content {
-    let result: unknown;
-    try {
-        result = JSON.parse(
-            new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-        );
-    } catch {
-        return invalid();
-    }
-    if (!isRecord(result)) return invalid();
+    const result = parse(bytes);
+    if (!result) return invalid();
     if (result.ok !== true) {
         const code = documentErrors.find(known => known === result.code);
         throw new ExtractionError(code ?? 'INVALID_DOCUMENT');

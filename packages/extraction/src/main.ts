@@ -6,6 +6,7 @@ import { RestrictedBackend } from './backend.js';
 import { extractionServer } from './server.js';
 
 const root = join(import.meta.dirname, '..');
+const { resolve } = createRequire(import.meta.url);
 const jobs = process.env.EXTRACTION_JOBS_DIR || '/jobs';
 
 try {
@@ -20,9 +21,8 @@ try {
             seal: join(root, 'native/seal.so'),
             sealed: join(root, 'native/sealed.cjs'),
             node: process.execPath,
-            program: createRequire(import.meta.url).resolve(
-                '@librechat/documents/worker'
-            ),
+            program: resolve('@librechat/documents/worker'),
+            pictures: resolve('@librechat/documents/pictures'),
         },
         options
     );
@@ -30,6 +30,8 @@ try {
     const server = extractionServer(backend, {
         verifier,
         concurrency: backend.concurrency,
+        pictureConcurrency: backend.pictureConcurrency,
+        pictureBytes: options.pictureMb * 1024 * 1024,
         deadlineMs: options.deadlineMs,
         isolation: { landlock: backend.landlock },
     });
@@ -40,7 +42,7 @@ try {
     server.listen(address, () => {
         console.log(
             backend.landlock
-                ? `Extraction service ready: Landlock ABI ${backend.landlock}, ${backend.concurrency} files at a time`
+                ? `Extraction service ready: Landlock ABI ${backend.landlock}, ${backend.concurrency} documents and ${backend.pictureConcurrency} pictures at a time`
                 : 'Extraction service ready: this kernel has no Landlock, so it reads one file at a time'
         );
     });

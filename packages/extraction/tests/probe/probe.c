@@ -112,9 +112,11 @@ __attribute__((constructor)) static void probe(void) {
         if (fstat(fd, &stat) || fd == fileno(input) || fd == fileno(report)) continue;
         if (S_ISSOCK(stat.st_mode) || (S_ISREG(stat.st_mode) && fd < 3)) fprintf(report, "descriptor %d was inherited\n", fd);
     }
+    /* Nothing of the service's environment. sealed.cjs itself names the fonts of the program. */
     extern char **environ;
     for (char **entry = environ; *entry; entry++) {
         if (strncmp(*entry, "LANG=", 5) && strncmp(*entry, "OPENSSL_CONF=", 13) &&
+            strcmp(*entry, "FONTCONFIG_FILE=/tests/fonts/fonts.conf") &&
             strcmp(*entry, "EXTRACTION_SEALED=1")) fprintf(report, "environment: %s\n", *entry);
     }
     own_limit("memory", RLIMIT_DATA, 2UL << 30);

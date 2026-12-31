@@ -9,6 +9,8 @@ assert.equal(process.pid, 1);
 const landlock = process.argv[2] !== 'without-landlock';
 const settings = {
     concurrency: 2,
+    pictureConcurrency: 1,
+    pictureMb: 128,
     deadlineMs: 10_000,
     heapMb: 1024,
     requireLandlock: false,
@@ -21,11 +23,12 @@ const runtime = {
     sealed: '/opt/extraction/native/sealed.cjs',
     node: process.execPath,
 };
-const program =
-    '/opt/extraction/node_modules/@librechat/documents/dist/worker.cjs';
+const documents = '/opt/extraction/node_modules/@librechat/documents/dist';
+const program = `${documents}/worker.cjs`;
+const pictures = `${documents}/pictures.cjs`;
 const start = async (options, changes) => {
     const backend = new RestrictedBackend(
-        { ...runtime, program, ...changes },
+        { ...runtime, program, pictures, ...changes },
         options
     );
     await backend.start();
@@ -33,10 +36,15 @@ const start = async (options, changes) => {
 };
 // What an earlier service left behind does not keep this one from starting.
 await mkdir('/jobs/job-left');
-const { landlock: abi, concurrency } = await start(settings);
+const {
+    landlock: abi,
+    concurrency,
+    pictureConcurrency,
+} = await start(settings);
 assert.deepEqual(await readdir('/jobs'), []);
 assert.equal(abi > 0, landlock);
 assert.equal(concurrency, landlock ? 2 : 1);
+assert.equal(pictureConcurrency, landlock ? 1 : 0);
 if (abi < 3)
     await assert.rejects(
         start({ ...settings, requireLandlock: true }),
@@ -48,18 +56,29 @@ async function run(
     name,
     input,
     signal = AbortSignal.timeout(30_000),
-    changes = {}
+    changes = {},
+    asPicture = false
 ) {
+    const probe = `/tests/probe/${name}.cjs`;
     const backend = new RestrictedBackend(
-        { ...runtime, program: `/tests/probe/${name}.cjs`, ...changes },
+        { ...runtime, program: probe, pictures: probe, ...changes },
         settings
     );
     backend.landlock = abi;
     const job = await backend.create();
     await writeFile(join(job, 'input'), input);
-    const result = await backend
-        .run(job, { path: '/v1/pdf-page-count', format: 'pdf' }, signal)
-        .catch(error => error);
+    const result = await (asPicture
+        ? backend.change(
+              job,
+              { job: { operation: 'verify' }, overlayBytes: 0 },
+              signal
+          )
+        : backend.run(
+              job,
+              { path: '/v1/pdf-page-count', format: 'pdf' },
+              signal
+          )
+    ).catch(error => error);
     const report = await readFile(join(job, 'report'), 'utf8').catch(() => '');
     await backend.cleanup(job);
     return { result, report };
@@ -83,8 +102,16 @@ if (landlock) {
         'r/run/extraction-verifier/token.sha256'
     );
 }
-const { report } = await run('worker', [abi, ...paths, ''].join('\n'));
-assert.equal(report, 'done\n');
+for (const asPicture of [false, true]) {
+    const { report } = await run(
+        'worker',
+        [abi, ...paths, ''].join('\n'),
+        undefined,
+        {},
+        asPicture
+    );
+    assert.equal(report, 'done\n');
+}
 if (landlock) assert.equal(await readFile(other, 'utf8'), 'of another job');
 // The token is not in the reach of a job because it is not in the container.
 assert.equal(existsSync('/run/extraction/token'), false);
@@ -102,10 +129,17 @@ for (const seal of [
 }
 assert.equal((await run('mark', '')).report, 'ran');
 
-for (const attempt of ['heap', 'memory', 'file']) {
-    const { result } = await run('limits', attempt);
-    assert.equal(result.code, 'RESOURCE_LIMIT', attempt);
-}
+for (const attempt of ['heap', 'memory', 'file'])
+    for (const asPicture of [false, true]) {
+        const { result } = await run(
+            'limits',
+            attempt,
+            undefined,
+            {},
+            asPicture
+        );
+        assert.equal(result.code, 'RESOURCE_LIMIT', attempt);
+    }
 for (const delay of [0, 300]) {
     const reason = new Error('CANCELLED');
     const controller = new AbortController();

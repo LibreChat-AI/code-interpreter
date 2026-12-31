@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { request } from 'node:http';
+import { createRequire } from 'node:module';
 import { deflateRawSync, crc32 } from 'node:zlib';
 
 const host = process.env.EXTRACTION_HOST ?? 'extraction';
@@ -11,6 +12,10 @@ const token = readFileSync(
     process.env.EXTRACTION_TOKEN_FILE ?? '/run/extraction/token',
     'ascii'
 );
+// The library of the picture program, to draw samples and to look at the results.
+const sharp = createRequire(
+    '/opt/extraction/node_modules/@librechat/documents/package.json'
+)('sharp');
 const fixture = name =>
     readFileSync(new URL(`fixtures/${name}`, import.meta.url));
 
@@ -39,12 +44,15 @@ function send(path, format, bytes, headers = {}) {
                 const chunks = [];
                 res.on('data', chunk => chunks.push(chunk));
                 res.on('error', reject);
-                res.on('end', () =>
+                res.on('end', () => {
+                    const body = Buffer.concat(chunks);
+                    const result = res.headers['x-extraction-result'];
                     resolve({
                         status: res.statusCode,
-                        value: JSON.parse(Buffer.concat(chunks).toString()),
-                    })
-                );
+                        value: JSON.parse(result ?? body.toString()),
+                        body,
+                    });
+                });
             }
         );
         req.on('error', reject);
@@ -85,9 +93,8 @@ function archive(name, size) {
 const errorOf = async (...args) => (await send(...args)).value.error?.code;
 
 const { value: capabilities } = await send('/v1/capabilities');
-for (const [operation, { path, formats }] of Object.entries(
-    capabilities.operations
-))
+const { 'picture.process': picture, ...documents } = capabilities.operations;
+for (const [operation, { path, formats }] of Object.entries(documents))
     for (const format of formats) {
         const bytes =
             format === 'csv'
@@ -160,6 +167,100 @@ const many = await Promise.all(
     Array.from({ length: 10 }, () => send(text, 'docx', fixture('sample.docx')))
 );
 assert.ok(many.every(({ status }) => status === 200));
+
+/** Sends a picture, and behind it the overlay where there is one. */
+const change = (job, input, overlay = Buffer.alloc(0)) =>
+    send(picture.path, undefined, Buffer.concat([input, overlay]), {
+        'X-Extraction-Format': [],
+        'X-Extraction-Picture': JSON.stringify({
+            ...job,
+            overlayBytes: overlay.length,
+        }),
+    });
+const plain = (width, height, background) =>
+    sharp({ create: { width, height, channels: 3, background } });
+const photo = await plain(1200, 900, '#48a')
+    .withMetadata({ orientation: 6 })
+    .jpeg()
+    .toBuffer();
+const upload = {
+    operation: 'change',
+    passes: [
+        { upright: true, fit: { to: 'high', longest: 2000 } },
+        { format: 'webp', unlessAlready: true },
+    ],
+};
+const uploaded = await change(upload, photo);
+assert.equal(uploaded.status, 200, uploaded.value.error?.code);
+assert.equal(uploaded.value.changed, true);
+assert.equal(
+    uploaded.value.inputSha256,
+    createHash('sha256').update(photo).digest('hex')
+);
+const { format, width, height } = await sharp(uploaded.body).metadata();
+assert.deepEqual([format, width, height], ['webp', 768, 1024]);
+assert.deepEqual(uploaded.value.facts.upright, { width, height });
+
+const inspected = await change({ operation: 'inspect' }, photo);
+assert.equal(inspected.value.changed, false);
+assert.equal(inspected.body.length, 0);
+assert.deepEqual(inspected.value.facts.upright, { width: 900, height: 1200 });
+
+// Every format that people upload, also the ones that are only converted.
+for (const name of ['png', 'jpeg', 'webp', 'gif', 'avif', 'tiff']) {
+    const input = await plain(64, 48, '#a40').toFormat(name).toBuffer();
+    const { status, value } = await change(
+        { operation: 'verify', format: 'png' },
+        input
+    );
+    assert.equal(status, 200, name);
+    assert.equal(value.facts.format, 'png', name);
+}
+// Without a font every letter would be the same empty box.
+const written = await Promise.all(
+    ['ill', 'WMW'].map(text =>
+        change(
+            { operation: 'change', passes: [{ format: 'png' }] },
+            Buffer.from(
+                `<svg xmlns="http://www.w3.org/2000/svg" width="90" height="30"><text y="20" font-family="Arial">${text}</text></svg>`
+            )
+        )
+    )
+);
+assert.ok(written.every(({ status }) => status === 200));
+assert.notDeepEqual(written[0].body, written[1].body);
+
+const overlay = await plain(8, 8, '#f00').png().toBuffer();
+const labelled = await change(
+    { operation: 'change', passes: [{ overlay: { left: 0, top: 0 } }] },
+    await plain(64, 48, '#00f').png().toBuffer(),
+    overlay
+);
+const [red, , blue] = await sharp(labelled.body).raw().toBuffer();
+assert.deepEqual([red, blue], [255, 0]);
+
+for (const operation of ['inspect', 'verify', 'change']) {
+    const { status, value } = await change(
+        { operation, ...(operation === 'change' && { passes: [{}] }) },
+        Buffer.from('no picture')
+    );
+    assert.equal(status, 422);
+    assert.equal(value.error.code, 'INVALID_PICTURE', operation);
+}
+const largest = Buffer.alloc(picture.inputBytes);
+photo.copy(largest);
+assert.equal((await change({ operation: 'inspect' }, largest)).status, 200);
+const beyond = Buffer.alloc(picture.inputBytes + 1);
+assert.equal((await change({ operation: 'inspect' }, beyond)).status, 413);
+
+// Ten at once, with documents in between.
+const mixed = await Promise.all([
+    ...Array.from({ length: 10 }, () => change(upload, photo)),
+    ...Array.from({ length: 4 }, () =>
+        send(text, 'docx', fixture('sample.docx'))
+    ),
+]);
+assert.ok(mixed.every(({ status }) => status === 200));
 console.log(
     `Every format of ${Object.keys(capabilities.operations).join(', ')} read`
 );

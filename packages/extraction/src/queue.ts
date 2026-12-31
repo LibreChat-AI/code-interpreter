@@ -4,6 +4,8 @@ import { ExtractionError } from './protocol.js';
 export class Queue {
     private active = 0;
     private readonly turns: (() => void)[] = [];
+    /** How many of the first turns are of jobs that go first. */
+    private ahead = 0;
 
     constructor(
         private readonly size: number,
@@ -11,8 +13,11 @@ export class Queue {
         private readonly waitMs: number
     ) {}
 
-    /** Resolves when it is this job's turn. Every turn must end with one `leave`. */
-    async enter(signal: AbortSignal): Promise<void> {
+    /**
+     * Resolves when it is this job's turn. Every turn must end with one `leave`.
+     * A job that goes `first` waits only for others that do.
+     */
+    async enter(signal: AbortSignal, first = false): Promise<void> {
         signal.throwIfAborted();
         if (this.active < this.size) {
             this.active++;
@@ -27,11 +32,13 @@ export class Queue {
             };
             const turn = () => {
                 settle();
+                if (first) this.ahead--;
                 resolve();
             };
             const drop = (error: unknown) => {
                 settle();
                 this.turns.splice(this.turns.indexOf(turn), 1);
+                if (first) this.ahead--;
                 reject(error);
             };
             const cancel = () => drop(signal.reason);
@@ -40,7 +47,11 @@ export class Queue {
                 this.waitMs
             );
             signal.addEventListener('abort', cancel, { once: true });
-            this.turns.push(turn);
+            this.turns.splice(
+                first ? this.ahead++ : this.turns.length,
+                0,
+                turn
+            );
         });
     }
 

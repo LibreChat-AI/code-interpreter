@@ -13,7 +13,7 @@ test('the service itself loads nothing but Node and its own files', async () => 
     }
 });
 
-test('the document program is the only dependency, in an exact version', async () => {
+test('the package of the programs is the only dependency, in an exact version', async () => {
     const { dependencies } = JSON.parse(
         await readFile(new URL('../package.json', import.meta.url), 'utf8')
     );
