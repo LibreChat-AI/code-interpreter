@@ -17,6 +17,9 @@ const capabilities: BridgeWorkspaceToolCapabilities = {
   workspaces: [{ id: 'primary', workspaceInstances: ['git_worktree'] }],
 };
 
+/** The last ordinary attempt may leave in the same moment as the deadline. Late ones are 100 ms apart. */
+const BOUNDARY_MS = 50;
+
 type Reply = (settlement: BridgeSettlement, signal: AbortSignal) => Response | Promise<Response>;
 
 const accept = (): Response => Response.json({ protocolVersion: 1, accepted: true });
@@ -51,7 +54,7 @@ async function settle(reply: Reply, { sent = request, fails = false } = {}) {
         settled.push({
           status: settlement.status,
           ...('errorCode' in settlement ? { errorCode: settlement.errorCode } : {}),
-          late: Date.now() >= expiresAt,
+          late: Date.now() >= expiresAt + BOUNDARY_MS,
         });
         return reply(settlement, init!.signal!);
       }
