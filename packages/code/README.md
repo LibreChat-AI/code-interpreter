@@ -66,6 +66,15 @@ container/NsJail profile. The worker connects outbound to Code API,
 long-polls for assignments, sends them to the local runtime, and returns fenced
 results. The VM does not need an inbound public port.
 
+## What changed in 0.4.1
+
+- **A read whose answer gets lost does not block the folder.** Reading, searching
+  and listing files and previewing an edit change nothing. If the answer cannot
+  be sent in time, the worker refuses the request, and the next one works. In
+  0.4.0 only pictures did this.
+
+There is nothing to set up, and a worker that is already paired stays paired.
+
 ## What changed in 0.4.0
 
 - **An agent can look at pictures in its folders.** It opens a screenshot, a
