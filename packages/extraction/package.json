@@ -15,7 +15,7 @@
         "format:check": "prettier --check src tests/*.mjs *.json compose.yaml ../../.github/workflows/extraction.yml"
     },
     "dependencies": {
-        "@librechat/documents": "0.1.21"
+        "@librechat/documents": "0.2.4"
     },
     "devDependencies": {
         "@types/node": "24.10.1",
