@@ -41,6 +41,12 @@ Extend `read_file` with an optional `encoding: 'base64'` under protocol version 
   Commands and text reads never wait for either. Without this, ten 10 MiB
   pictures at once made unrelated Redis commands time out, and twenty slow
   uploads used up the heap.
+- **Slow and stalled uploads.** An admitted body has 30 seconds to arrive, as
+  long as a read has in all. Then Code API answers 408 and admits the next one;
+  waiting for a turn does not use up that time. The worker stops sending 5
+  seconds before the read's deadline and refuses the read with
+  `EXECUTION_ABORTED`. Without that refusal the workspace would stay blocked,
+  because Code API cannot tell a lost answer from a lost change.
 - **Negotiation.** The worker announces `readFileFeatures: ['image']` only when
   the Code API lists it in `supportedWorkspaceReadFileFeatures`, and leaves it
   out of its first, compatible registration. LibreChat sends the request only

@@ -316,3 +316,64 @@ test('a worker marks only the settlement that carries a picture', async t => {
   }
   assert.deepEqual(settled, [['fulfilled', '1'], ['rejected', undefined], ['fulfilled', undefined]]);
 });
+
+for (const [label, arrived] of [
+  ['refuses a picture that it cannot send in time, so that the workspace stays free', false],
+  ['is done when such a picture had arrived after all', true],
+] as const) {
+  test(`a worker ${label}`, async t => {
+    const { root, tools } = await fixture(t);
+    await fs.writeFile(join(root, 'shot.png'), PNG);
+    const incarnationId = 'incarnation-0000000000000000';
+    const capabilities = { ...tools.capabilities, workspaces: [{ id: 'primary' }] };
+    const settled: Array<Record<string, unknown>> = [];
+    const worker = new BridgeWorker({
+      codeApiUrl: 'https://code.example/v1',
+      token: 'worker-secret',
+      workerId: 'vm-1',
+      incarnationId,
+      sandboxEndpoint: 'http://127.0.0.1:2000/api/v2',
+      capabilities: { statefulWorkspace: false, sandboxProfile: 'nsjail', runtimes: ['bash'], workspaceTools: capabilities },
+      workspaceTools: { capabilities, execute: (sent, signal) => tools.execute(sent, signal) },
+      fetchImpl: async (input, init) => {
+        if (String(input).endsWith('/settle')) {
+          const settlement = JSON.parse(String(init?.body));
+          settled.push(settlement);
+          if (settlement.status === 'fulfilled') {
+            return new Promise((_resolve, reject) => init?.signal?.addEventListener('abort', () => reject(init.signal?.reason)));
+          }
+          return arrived
+            ? Response.json({ error: 'Already settled', code: 'ASSIGNMENT_FENCED' }, { status: 409 })
+            : Response.json({ protocolVersion: 1, accepted: true });
+        }
+        return Response.json({
+          protocolVersion: 1,
+          workerId: 'vm-1',
+          incarnationId,
+          registeredAt: new Date().toISOString(),
+          leaseTtlMs: 60_000,
+          supportedWorkspaceToolOperations: ['read_file'],
+          supportedWorkspaceReadFileFeatures: ['image'],
+        });
+      },
+    });
+    await worker.register();
+    const expiresAt = Date.now() + 1_600;
+    await worker.executeAndSettle({
+      protocolVersion: 1,
+      assignmentId: 'assignment-slow',
+      workerId: 'vm-1',
+      incarnationId,
+      generation: 1,
+      leaseToken: 'lease-token-that-is-long-enough-for-testing',
+      expiresAt: new Date(expiresAt).toISOString(),
+      executionKind: 'workspace_tool',
+      request: request('shot.png'),
+    });
+    assert.ok(Date.now() < expiresAt, 'the refusal leaves before the deadline');
+    assert.deepEqual(settled.map(({ status, errorCode }) => [status, errorCode]), [
+      ['fulfilled', undefined],
+      ['rejected', 'EXECUTION_ABORTED'],
+    ]);
+  });
+}

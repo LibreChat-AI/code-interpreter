@@ -34,6 +34,8 @@ const CONTROL_BODY_BYTES = 64 * 1024;
 const DEFAULT_WORK_BODY_LIMIT = '50mb';
 /** Bodies with pictures one process holds at a time: four of the largest, or many ordinary screenshots. */
 const PICTURE_INTAKE_BYTES = 64 * 1024 * 1024;
+/** A read has 30 seconds in all, so a picture that takes longer to arrive comes too late anyway. */
+const PICTURE_ARRIVAL_MS = 30_000;
 /** A registration names at most 32 workspaces and a few lists of features. */
 const REGISTRATION_BODY_BYTES = 1024 * 1024;
 const BRIDGE_BINDING_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -186,7 +188,7 @@ export function createBridgeRouter(options: BridgeRouterOptions): Router {
   const work = json({ limit: options.bodyLimit ?? DEFAULT_WORK_BODY_LIMIT });
   const registration = json({ limit: REGISTRATION_BODY_BYTES });
   const resultMaxBytes = options.resultMaxBytes ?? 0;
-  const pictures = pictureIntake(PICTURE_INTAKE_BYTES);
+  const pictures = pictureIntake(PICTURE_INTAKE_BYTES, PICTURE_ARRIVAL_MS);
 
   const bearerToken = (req: Request): string =>
     req
