@@ -47,6 +47,8 @@ Extend `read_file` with an optional `encoding: 'base64'` under protocol version 
   seconds before the read's deadline and refuses the read with
   `EXECUTION_ABORTED`. Without that refusal the workspace would stay blocked,
   because Code API cannot tell a lost answer from a lost change.
+  The other operations that change nothing follow the same rule, see the worker
+  section of `packages/code/README.md`.
 - **Negotiation.** The worker announces `readFileFeatures: ['image']` only when
   the Code API lists it in `supportedWorkspaceReadFileFeatures`, and leaves it
   out of its first, compatible registration. LibreChat sends the request only

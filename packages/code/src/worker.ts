@@ -193,8 +193,15 @@ const REGISTRATION_RETRY_DELAY_MS = 100;
 const CONCURRENT_HEARTBEAT_RETRIES = 1;
 const CREDENTIAL_REFRESH_RETRY_DELAY_MS = 100;
 const SETTLEMENT_RETRY_DELAY_MS = 100;
-/** What a picture leaves of its read's time, so that the worker can still refuse it. */
-const PICTURE_REFUSAL_RESERVE_MS = 5_000;
+/** What an answer leaves of its read's time, so that the worker can still refuse it. */
+const READ_REFUSAL_RESERVE_MS = 5_000;
+/** Operations that change nothing. Every other one, also one added later, counts as a change. */
+const READ_OPERATIONS: ReadonlySet<BridgeWorkspaceToolOperation> = new Set([
+  'read_file',
+  'search_text',
+  'list_files',
+  'preview_edit',
+] as const);
 const REJECTION_ACK_GRACE_MS = 30_000;
 /**
  * Minimum drain wait: the command ceiling, its settlement reserve, and the retry window for an
@@ -245,9 +252,9 @@ function errorCode(value: object): string | undefined {
   return undefined;
 }
 
-/** Whether Code API answered that it does not want this, rather than being away or late. */
+/** Whether Code API answered that it does not want this, rather than that it is away or time is up. */
 function isRefusal(error: unknown): boolean {
-  return error instanceof BridgeProtocolError && error.status != null &&
+  return error instanceof BridgeProtocolError && error.code !== 'ASSIGNMENT_EXPIRED' && error.status != null &&
     error.status < 500 && error.status !== 408 && error.status !== 429;
 }
 
@@ -255,6 +262,19 @@ function carriesPicture(assignment: BridgeAssignment, settlement: BridgeSettleme
   return settlement.status === 'fulfilled' &&
     isWorkspaceToolRequest(assignment.request) &&
     isWorkspaceReadImageRequest(assignment.request);
+}
+
+/**
+ * Whether Code API may be told that nothing happened when this answer cannot be delivered. The
+ * first request in a conversation worktree creates it, also when that is a read. Only an answer
+ * proves that this is complete, so a failure there keeps its ordinary deadline.
+ */
+function mayRefuseLate(assignment: BridgeAssignment, settlement: BridgeSettlement): boolean {
+  return assignment.executionKind === 'workspace_tool' &&
+    assignment.runtimeSessionId == null &&
+    isWorkspaceToolRequest(assignment.request) &&
+    READ_OPERATIONS.has(assignment.request.operation) &&
+    (settlement.status === 'fulfilled' || assignment.request.workspaceInstanceId == null);
 }
 
 /** Edit conflicts can include source excerpts, so disclosure needs read or full-preview access. */
@@ -2750,8 +2770,8 @@ export class BridgeWorker {
           recoveryHeartbeatController.abort();
           await recoveryHeartbeat;
         }
-      } else if (carriesPicture(assignment, settlement)) {
-        await this.settlePicture(assignment, settlement, localDeadlineAtMs, signal);
+      } else if (mayRefuseLate(assignment, settlement)) {
+        await this.settleRead(assignment, settlement, localDeadlineAtMs, signal);
       } else {
         await this.settleWithRetry(
           assignment,
@@ -3106,37 +3126,46 @@ export class BridgeWorker {
   }
 
   /**
-   * On a slow connection a picture can take longer than its read has left. The read changed
-   * nothing, so the worker then refuses it: an answer that never arrives would block the workspace.
+   * On a bad connection an answer can take longer than its read has left. The read changed nothing,
+   * so the worker then refuses it: an answer that never arrives would block the workspace. Code API
+   * still accepts a refusal for a while after the deadline.
    */
-  private async settlePicture(
+  private async settleRead(
     assignment: BridgeAssignment,
     settlement: BridgeSettlement,
     deadlineAtMs: number,
     signal?: AbortSignal,
   ): Promise<void> {
-    const reserveMs = Math.min(PICTURE_REFUSAL_RESERVE_MS, Math.max(0, deadlineAtMs - Date.now()) / 4);
+    const answered = settlement.status === 'fulfilled';
+    const reserveMs = answered
+      ? Math.min(READ_REFUSAL_RESERVE_MS, Math.max(0, deadlineAtMs - Date.now()) / 4)
+      : 0;
     try {
       return await this.settleWithRetry(assignment, settlement, deadlineAtMs - reserveMs, signal);
     } catch (error) {
       if (signal?.aborted === true || isRefusal(error)) throw error;
     }
     const { protocolVersion, generation, leaseToken, incarnationId } = settlement;
-    try {
-      await this.settleWithRetry(
-        assignment,
-        {
+    const refusal: BridgeSettlement = answered
+      ? {
           protocolVersion, generation, leaseToken, incarnationId,
           status: 'rejected',
           errorCode: 'EXECUTION_ABORTED',
-          error: 'The picture took too long to send. Read a smaller copy of it.',
-        },
+          error: carriesPicture(assignment, settlement)
+            ? 'The picture took too long to send. Read a smaller copy of it.'
+            : 'The answer took too long to send. Try again, or ask for less at once.',
+        }
+      : settlement;
+    try {
+      await this.settleWithRetry(
+        assignment,
+        refusal,
         deadlineAtMs + (this.options.rejectionAckGraceMs ?? REJECTION_ACK_GRACE_MS),
         signal,
       );
     } catch (error) {
-      // Refused because the picture did arrive and only its receipt was lost.
-      if (!(error instanceof BridgeProtocolError && error.code === 'ASSIGNMENT_FENCED')) throw error;
+      // Refused because the answer did arrive and only its receipt was lost.
+      if (!(answered && error instanceof BridgeProtocolError && error.code === 'ASSIGNMENT_FENCED')) throw error;
     }
   }
 
