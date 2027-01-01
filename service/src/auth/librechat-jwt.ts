@@ -122,7 +122,9 @@ function parseAllowedAlgs(): Set<JwtAlg> {
 }
 
 function parseClockSkew(): number {
-  const parsed = Number(process.env.CODEAPI_JWT_CLOCK_SKEW_SECONDS);
+  const raw = process.env.CODEAPI_JWT_CLOCK_SKEW_SECONDS?.trim();
+  // Compose passes unset variables as '', which Number() reads as 0.
+  const parsed = raw == null || raw === '' ? NaN : Number(raw);
   if (!Number.isFinite(parsed) || parsed < 0) {
     return 30;
   }
