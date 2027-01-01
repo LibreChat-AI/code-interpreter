@@ -55,6 +55,10 @@ spec:
               value: {{ .Values.fileServer.metadataConcurrency | quote }}
             - name: CODEAPI_FILE_OBJECT_INDEX_ENABLED
               value: {{ .Values.fileServer.objectIndexEnabled | quote }}
+            - name: CODEAPI_FILE_RETENTION_ENABLED
+              value: {{ .Values.fileServer.retentionEnabled | quote }}
+            - name: CODEAPI_FILE_RETENTION_DAYS
+              value: {{ .Values.fileServer.retentionDays | quote }}
 {{ include "codeapi.otel.env" (dict "root" . "serviceName" "aiml-codeapi-file-server") | nindent 12 }}
             {{- if $useS3 }}
             # AWS S3 configuration (IRSA or static credentials)
